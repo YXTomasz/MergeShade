@@ -25,6 +25,7 @@ App「使用前准备」页会读取 `ro.mi.os.version.*` / `ro.miui.ui.version.
 ### 控制中心通知层
 - 控制中心左侧常驻通知列表：卡片、分组折叠、组合角标、入场动画、标题栏「全部清除」、历史通知入口
 - 触摸交互：滚动、越界拖动阻尼与带初速度的弹簧回弹、滑删补位、卡片拖动、长按管理菜单
+- 顶部越界下拉/回弹时，列表上方的「通知」标题栏（数量、历史通知图标、全部清除）与列表内容一起下移、一起回弹；底部越界不动标题栏
 - 长按管理圆片（等宽等距）：
   - 关闭频道通知 / 关闭应用通知（走系统隐藏 API）
   - **小窗打开**：解析通知 contentIntent 目标包，通过 `MiuiMultiWindowUtils.packageSupportFreeform` 判断能力；只有目标确实支持 freeform 时才显示
@@ -81,7 +82,7 @@ App「使用前准备」页会读取 `ro.mi.os.version.*` / `ro.miui.ui.version.
 - 记录内容：
   - 每个 `MotionEvent` 的 action、pointerId、raw/x/y 坐标、压力、size、toolType、edge/flags、downTime/eventTime
   - 逐层触摸传导：`OverlayController.interceptManageTouch` → `NotificationOverlayView.dispatchTouchEvent` → 子 View / `RowTouch.onTouch` → `BounceScrollView.onInterceptTouchEvent` → `onTouchEvent` / `handleMove`
-  - 关键帧：每次拖动位移 `d`、scrollY、translationY、overTop/overBottom、overAccum、速度、弹簧位置/速度；展开/折叠动画、面板 expansion/appearance、磁贴对齐事件
+  - 关键帧：每次拖动位移 `d`、scrollY、translationY、overTop/overBottom、overAccum、速度、弹簧位置/速度；展开/折叠动画、面板 expansion/appearance、磁贴对齐事件。连续关键帧 `BSV_MOVE` / `BSV_DRAG` / `BSV_SPRING_FRAME` / `BSV_FLING_FRAME` 统一限流到 **约 15fps（66ms 间隔）**，离散的传导层/函数激活事件仍逐条保留
   - 函数激活点：`ROW_VERTICAL_START`、`BSV_ROW_DOWN`、`BSV_OVER_START`、`BSV_SPRING_BACK`、`GROUP_TOGGLE`、`GROUP_ANIM_END` 等，并附带触摸后的 `BounceScrollView.traceState()` 状态快照
 - 日志读取：
 

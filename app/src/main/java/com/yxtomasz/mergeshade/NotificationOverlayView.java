@@ -363,6 +363,7 @@ public final class NotificationOverlayView extends FrameLayout {
         // 列表
         scrollView = new BounceScrollView(context);
         TouchTrace.bindScroll(scrollView);
+        scrollView.setOnOverscrollChangedListener(this::syncHeaderWithTopOverscroll);
         scrollView.setPadding(0, dp(2), 0, dp(18));
 
         listContainer = new LinearLayout(context);
@@ -370,6 +371,15 @@ public final class NotificationOverlayView extends FrameLayout {
         scrollView.addView(listContainer, new LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
         root.addView(scrollView, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+    }
+
+    /** 顶部越界下拉时，让通知标题栏（通知/数量/历史/全部清除）与列表内容一起位移并一起回弹。 */
+    private void syncHeaderWithTopOverscroll() {
+        float ty = listContainer != null ? listContainer.getTranslationY() : 0f;
+        float headerTy = Math.max(0f, ty);
+        if (header.getTranslationY() != headerTy) {
+            header.setTranslationY(headerTy);
+        }
     }
 
     boolean isBusy() {

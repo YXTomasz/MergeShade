@@ -57,6 +57,9 @@ final class TouchTrace {
     private static long sessionWall;
     private static long seq;
     private static boolean pendingReset;
+    private static long lastFrameUptime = -1L;
+    /** 连续关键帧（拖动每帧状态/弹簧每帧状态）统一限流到约 15fps，离散触摸事件仍逐条记录。 */
+    private static final long FRAME_INTERVAL_MS = 66L;
 
     private TouchTrace() {
     }
@@ -112,6 +115,7 @@ final class TouchTrace {
                 .format(new Date(sessionWall)) + ".log";
         savedPath = null;
         seq = 0;
+        lastFrameUptime = -1L;
         synchronized (LOCK) {
             BUFFER.setLength(0);
             pendingReset = true;
@@ -168,6 +172,15 @@ final class TouchTrace {
                 submitLocked();
             }
         }
+    }
+
+    /** 连续关键帧用：同一时刻只保留一条，约 15fps（66ms 间隔），显著缩短日志体积。 */
+    static void frame(String event, String fields) {
+        if (!recording) return;
+        long now = SystemClock.uptimeMillis();
+        if (lastFrameUptime >= 0L && now - lastFrameUptime < FRAME_INTERVAL_MS) return;
+        lastFrameUptime = now;
+        ev(event, fields);
     }
 
     private static void rawLine(String line) {

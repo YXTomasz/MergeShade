@@ -87,7 +87,7 @@ final class BounceScrollView extends ScrollView {
                 flingAccum = 0f; flingVel = 0f;
             }
             setContentTranslationY(overscrollToOffset(flingAccum));
-            TouchTrace.ev("BSV_FLING_FRAME", "flingAccum=" + TouchTrace.fmt(flingAccum)
+            TouchTrace.frame("BSV_FLING_FRAME", "flingAccum=" + TouchTrace.fmt(flingAccum)
                     + " flingVel=" + TouchTrace.fmt(flingVel)
                     + " trans=" + TouchTrace.fmt(contentTranslationY()));
             if (Math.abs(flingAccum) < 0.5f && Math.abs(flingVel) < 30f) {
@@ -238,7 +238,7 @@ final class BounceScrollView extends ScrollView {
             stepSpring(dt);
             if (Float.isNaN(animPos) || Float.isInfinite(animPos)) { animPos = 0f; animVel = 0f; animRunning = false; }
             setContentTranslationY(animPos);
-            TouchTrace.ev("BSV_SPRING_FRAME", "dt=" + TouchTrace.fmt(dt)
+            TouchTrace.frame("BSV_SPRING_FRAME", "dt=" + TouchTrace.fmt(dt)
                     + " pos=" + TouchTrace.fmt(animPos) + " vel=" + TouchTrace.fmt(animVel)
                     + " running=" + animRunning);
             if (animRunning) postOnAnimation(this);
@@ -733,7 +733,7 @@ final class BounceScrollView extends ScrollView {
             if (next >= 0f) {
                 overAccum = next;
                 setContentTranslationY(overscrollToOffset(next));
-                TouchTrace.ev("BSV_DRAG", "mode=TOP_LONG d=" + TouchTrace.fmt(d)
+                TouchTrace.frame("BSV_DRAG", "mode=TOP_LONG d=" + TouchTrace.fmt(d)
                         + " overAccum=" + TouchTrace.fmt(overAccum)
                         + " trans=" + TouchTrace.fmt(contentTranslationY()));
                 return;
@@ -744,7 +744,7 @@ final class BounceScrollView extends ScrollView {
             setContentTranslationY(0f);
             if (getParent() != null) getParent().requestDisallowInterceptTouchEvent(false);
             scrollBy(0, -Math.round(-next));
-            TouchTrace.ev("BSV_DRAG", "mode=TOP_RETURN d=" + TouchTrace.fmt(d)
+            TouchTrace.frame("BSV_DRAG", "mode=TOP_RETURN d=" + TouchTrace.fmt(d)
                     + " scrollY=" + getScrollY());
             return;
         }
@@ -754,7 +754,7 @@ final class BounceScrollView extends ScrollView {
             if (next <= 0f) {
                 overAccum = next;
                 setContentTranslationY(overscrollToOffset(next));
-                TouchTrace.ev("BSV_DRAG", "mode=BOTTOM_LONG d=" + TouchTrace.fmt(d)
+                TouchTrace.frame("BSV_DRAG", "mode=BOTTOM_LONG d=" + TouchTrace.fmt(d)
                         + " overAccum=" + TouchTrace.fmt(overAccum)
                         + " trans=" + TouchTrace.fmt(contentTranslationY()));
                 return;
@@ -764,7 +764,7 @@ final class BounceScrollView extends ScrollView {
             setContentTranslationY(0f);
             if (getParent() != null) getParent().requestDisallowInterceptTouchEvent(false);
             scrollBy(0, -Math.round(next));
-            TouchTrace.ev("BSV_DRAG", "mode=BOTTOM_RETURN d=" + TouchTrace.fmt(d)
+            TouchTrace.frame("BSV_DRAG", "mode=BOTTOM_RETURN d=" + TouchTrace.fmt(d)
                     + " scrollY=" + getScrollY());
             return;
         }
@@ -774,7 +774,7 @@ final class BounceScrollView extends ScrollView {
         super.onTouchEvent(ev);
         int after = getScrollY();
         boolean stuck = after == before;
-        TouchTrace.ev("BSV_MOVE", "d=" + TouchTrace.fmt(d) + " before=" + before + " after=" + after
+        TouchTrace.frame("BSV_MOVE", "d=" + TouchTrace.fmt(d) + " before=" + before + " after=" + after
                 + " stuck=" + stuck + " atTop=" + atTop() + " atBottom=" + atBottom());
 
         // 手指往下 (d > 0) 时内容应当向上滚（scrollY 减小）；在顶部且 ScrollView 这一帧没动 -> 顶部越界
