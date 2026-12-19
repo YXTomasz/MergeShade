@@ -1,129 +1,1540 @@
 package com.yxtomasz.mergeshade;
 
 import android.app.Activity;
+import android.animation.ValueAnimator;
+import android.animation.Animator;
+import android.animation.AnimatorListenerAdapter;
+import android.content.ContentValues;
 import android.content.Intent;
+import android.content.res.ColorStateList;
+import android.graphics.Typeface;
+import android.graphics.drawable.ColorDrawable;
+import android.graphics.drawable.Drawable;
+import android.graphics.drawable.GradientDrawable;
+import android.graphics.drawable.LayerDrawable;
+import android.net.Uri;
 import android.os.Bundle;
+import android.os.Environment;
+import android.os.Handler;
+import android.os.Looper;
+import android.provider.MediaStore;
+import android.text.InputFilter;
+import android.text.InputType;
+import android.util.DisplayMetrics;
+import android.util.TypedValue;
+import android.view.Gravity;
+import android.view.MotionEvent;
+import android.view.View;
 import android.view.ViewGroup;
+import android.view.Choreographer;
+import android.view.inputmethod.EditorInfo;
+import android.view.inputmethod.InputMethodManager;
+import android.view.animation.PathInterpolator;
+import android.widget.EditText;
+import android.widget.FrameLayout;
+import android.widget.ImageView;
 import android.widget.LinearLayout;
+import android.widget.PopupWindow;
+import android.widget.ScrollView;
+import android.widget.SeekBar;
 import android.widget.TextView;
+import android.widget.Toast;
 
 import org.json.JSONObject;
 
+import java.io.ByteArrayOutputStream;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.lang.reflect.Method;
+import java.text.SimpleDateFormat;
+import java.util.Date;
+import java.util.Iterator;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Locale;
+
 /**
- * 模块启动入口：初始化用户 data 配置文件。
+ * MergeShade App 设置入口（HyperOS 风格）：
+ *  1) 权限检测页：LSPosed 激活 / LSPosed 作用域（两项必选，无需 Root）；
+ *  2) 引导页：01 非 Root 引导检测（用户按提示横竖屏各展开一次）、02 导入 JSON、03 当前配置+开始使用；
+ *  3) 主设置页：保留并重新分组全部已有设置项。
  *
- * 首次启动 App 时写入 detect_requested=true 并通知 SystemUI：在横屏、竖屏各展开一次
- * 控制中心时各检测一次右侧卡片右边距，结果写入配置文件（不实时改变当前布局）。
- * 两个方向都记录完成后清除该标记并自动重启 SystemUI；SystemUI 只在启动时读取
- * 一次边距值并固定使用，之后不再随任何配置变化而改变位置，除非重启 SystemUI。
+ * 所有可修改项写入用户配置文件（ConfigStore），重启 SystemUI 后由模块读取生效。
  */
 public class MainActivity extends Activity {
-    private TextView tv;
-    private TextView detectBtn;
-    private android.widget.Switch headerToggle;
-    private TextView restartBtn;
-    private android.widget.Switch appNameToggle;
-    private final java.util.List<android.widget.Switch> richToggles = new java.util.ArrayList<>();
-    private boolean rendering;
+    private static final int PAGE_PERMISSION = 0;
+    private static final int PAGE_GUIDE = 1;
+    private static final int PAGE_MAIN = 2;
+    private static final int REQ_IMPORT_JSON = 4201;
+
+    private static final String[] RICH_KEYS = {
+            ConfigStore.KEY_RICH_BUTTON, ConfigStore.KEY_RICH_REPLY, ConfigStore.KEY_RICH_PICTURE,
+            ConfigStore.KEY_RICH_MEDIA, ConfigStore.KEY_RICH_PROGRESS, ConfigStore.KEY_RICH_INBOX,
+            ConfigStore.KEY_RICH_MESSAGING };
+    private static final String[] RICH_TITLES = {
+            "按钮通知", "回复通知", "图片通知", "播放控件通知", "进度条通知",
+            "多行通知（Inbox）", "聊天消息（Messaging）" };
+    private static final String[] RICH_GLYPHS = { "▣", "↩", "▧", "▶", "║", "≡", "◌" };
+
+    private final Handler handler = new Handler(Looper.getMainLooper());
+    private int page = PAGE_PERMISSION;
+    private boolean checking;
+    private boolean lsposedActive;
+    private boolean scopeChecked;
+    private boolean autoRunning;
+    private boolean startPending;
+    private boolean detectionRestartScheduled;
+    private String autoStatus = "";
+    private String versionLabel = "";
+    private String versionStatus = "未测试";
+    private String versionDetail = "";
+    private int versionLevel = 1;
+    private FrameLayout pageShell;
+    private ScrollView pageScroll;
+    private View pageLargeTitleBlock;
+    private final List<View> pageLargeTitleViews = new ArrayList<>();
+    private TextView topBarTitleView;
+    private GradientBlurView pageBlurView;
+    private PopupWindow restartPopup;
+    private LinearLayout restartMenu;
+    private ValueAnimator restartMenuAnimator;
+    private boolean restartMenuClosing;
+    private float restartMenuStartTx;
+    private float restartMenuStartTy;
+    private static final float RESTART_MENU_START_SCALE = 0.16f;
+    /** 整个二级卡片按需求缩小 30%（最终为原布局的 70%）。 */
+    private static final float RESTART_MENU_FINAL_SCALE = 0.70f;
+    private boolean topBarTitleVisible;
+    private float topBarTitleAlpha;
+    private float topBarTitleTrans;
+    private float topBarTitleVelAlpha;
+    private float topBarTitleVelTrans;
+    private float topBarTitleTargetAlpha;
+    private float topBarTitleTargetTrans;
+    private float topBarTitleOmega;
+    private long topBarTitleLastNanos;
+    private boolean topBarTitleAnimRunning;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        UiKit.configure(this);
+        try {
+            getWindow().setStatusBarColor(UiKit.BG);
+            getWindow().setNavigationBarColor(UiKit.BG);
+            int uiVis = View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR;
+            if (!UiKit.DARK) uiVis |= View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR;
+            getWindow().getDecorView().setSystemUiVisibility(uiVis);
+        } catch (Throwable ignored) {
+        }
         JSONObject cfg = ConfigStore.load(this);
         try {
             if (!cfg.optBoolean("app_started", false)) {
                 cfg.put("app_started", true);
                 cfg.put("app_started_at", System.currentTimeMillis());
-                cfg.put("version", ConfigStore.VERSION);
             }
+            cfg.put("version", ConfigStore.VERSION);
             ConfigStore.save(this, cfg);
         } catch (Throwable ignored) {
         }
-
-        tv = new TextView(this);
-        int pad = Math.round(20 * getResources().getDisplayMetrics().density);
-        tv.setPadding(pad, pad, pad, pad);
-        tv.setTextSize(15f);
-        tv.setLineSpacing(0f, 1.2f);
-
-        detectBtn = new TextView(this);
-        detectBtn.setText("检测（在横屏/竖屏各展开一次控制中心）");
-        detectBtn.setTextSize(15f);
-        detectBtn.setPadding(pad, pad, pad, pad);
-        detectBtn.setOnClickListener(v -> startDetect());
-
-        headerToggle = new android.widget.Switch(this);
-        headerToggle.setText("始终显示折叠通知标题栏");
-        headerToggle.setTextSize(15f);
-        headerToggle.setPadding(pad, pad, pad, pad);
-        headerToggle.setOnCheckedChangeListener((buttonView, isChecked) -> {
-            try {
-                JSONObject cfg2 = ConfigStore.load(this);
-                cfg2.put(ConfigStore.KEY_SHOW_GROUP_HEADER_ALWAYS, isChecked);
-                ConfigStore.save(this, cfg2);
-            } catch (Throwable ignored) {
-            }
-        });
-
-        LinearLayout box = new LinearLayout(this);
-        box.setOrientation(LinearLayout.VERTICAL);
-        box.addView(tv, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
-        box.addView(headerToggle, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
-        box.addView(detectBtn, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
-
-        appNameToggle = new android.widget.Switch(this);
-        appNameToggle.setText("长按通知时显示 APP 名称");
-        appNameToggle.setTextSize(15f);
-        appNameToggle.setPadding(pad, pad, pad, pad);
-        appNameToggle.setChecked(cfg.optBoolean(ConfigStore.KEY_SHOW_APP_NAME_ON_LONG_PRESS, true));
-        appNameToggle.setOnCheckedChangeListener((buttonView, isChecked) -> {
-            try {
-                JSONObject cfg3 = ConfigStore.load(this);
-                cfg3.put(ConfigStore.KEY_SHOW_APP_NAME_ON_LONG_PRESS, isChecked);
-                ConfigStore.save(this, cfg3);
-            } catch (Throwable ignored) {
-            }
-        });
-        box.addView(appNameToggle, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
-
-        // 富样式（实验性）开关：每支持一种通知样式一个开关，开/关都只写 JSON，重启 SystemUI 生效
-        addRichToggle(box, pad, "按钮通知的实现（实验性）", ConfigStore.KEY_RICH_BUTTON);
-        addRichToggle(box, pad, "回复通知的实现（实验性）", ConfigStore.KEY_RICH_REPLY);
-        addRichToggle(box, pad, "图片通知的实现（实验性）", ConfigStore.KEY_RICH_PICTURE);
-        addRichToggle(box, pad, "播放控件通知的实现（实验性）", ConfigStore.KEY_RICH_MEDIA);
-        addRichToggle(box, pad, "进度条通知的实现（实验性）", ConfigStore.KEY_RICH_PROGRESS);
-        addRichToggle(box, pad, "多行通知（Inbox）的实现（实验性）", ConfigStore.KEY_RICH_INBOX);
-        addRichToggle(box, pad, "聊天消息（Messaging）通知的实现（实验性）", ConfigStore.KEY_RICH_MESSAGING);
-
-        restartBtn = new TextView(this);
-        restartBtn.setText("重启 SystemUI");
-        restartBtn.setTextSize(15f);
-        restartBtn.setPadding(pad, pad, pad, pad);
-        restartBtn.setOnClickListener(v -> restartSystemUi());
-        box.addView(restartBtn, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
-        setContentView(box);
+        detectOsVersion();
+        page = cfg.optBoolean(ConfigStore.KEY_GUIDE_COMPLETED, false) ? PAGE_MAIN : PAGE_PERMISSION;
+        renderPage();
     }
 
-    private void syncRichToggles(JSONObject cfg) {
-        String[] keys = {
-                ConfigStore.KEY_RICH_BUTTON, ConfigStore.KEY_RICH_REPLY, ConfigStore.KEY_RICH_PICTURE,
-                ConfigStore.KEY_RICH_MEDIA, ConfigStore.KEY_RICH_PROGRESS, ConfigStore.KEY_RICH_INBOX,
-                ConfigStore.KEY_RICH_MESSAGING };
-        for (int i = 0; i < richToggles.size() && i < keys.length; i++) {
-            android.widget.Switch sw = richToggles.get(i);
-            boolean on = cfg.optBoolean(keys[i], true);
-            if (sw.isChecked() != on) sw.setChecked(on);
+    @Override
+    protected void onResume() {
+        super.onResume();
+        UiKit.configure(this);
+        if (page == PAGE_PERMISSION) {
+            if (!checking) runPermissionChecks();
+        } else {
+            renderPage();
         }
-        rendering = false;
     }
 
-    /** 重启 SystemUI：发广播给 SystemUI 侧（模块 hook 里注册的接收器）自己 kill 进程，系统会拉起。 */
-    private void restartSystemUi() {
+    /** 点击数字框以外的任何位置：先让当前数字框失焦（OnFocusChange 会保存），再执行点击。 */
+    @Override
+    public boolean dispatchTouchEvent(MotionEvent ev) {
+        // 重启卡片是非焦点 PopupWindow：卡片外的触摸会回到 Activity，在这里播放收起动画并吃掉这次点击。
+        if (restartPopup != null && restartPopup.isShowing()) {
+            if (ev.getActionMasked() == MotionEvent.ACTION_DOWN) closeRestartMenu(null);
+            return true;
+        }
+        if (ev.getActionMasked() == MotionEvent.ACTION_DOWN) {
+            View focused = getCurrentFocus();
+            if (focused instanceof EditText) {
+                int[] loc = new int[2];
+                focused.getLocationOnScreen(loc);
+                float x = ev.getRawX(), y = ev.getRawY();
+                boolean inside = x >= loc[0] && x < loc[0] + focused.getWidth()
+                        && y >= loc[1] && y < loc[1] + focused.getHeight();
+                if (!inside) {
+                    focused.clearFocus();
+                    hideKeyboard();
+                }
+            }
+        }
+        return super.dispatchTouchEvent(ev);
+    }
+
+    @Override
+    protected void onPause() {
+        if (restartPopup != null) {
+            if (restartMenuAnimator != null) restartMenuAnimator.cancel();
+            restartPopup.dismiss();
+        }
+        View focused = getCurrentFocus();
+        if (focused instanceof EditText) {
+            focused.clearFocus();
+            hideKeyboard();
+        }
+        super.onPause();
+    }
+
+    @Override
+    public void onBackPressed() {
+        if (restartPopup != null && restartPopup.isShowing()) {
+            closeRestartMenu(null);
+            return;
+        }
+        super.onBackPressed();
+    }
+
+    private void hideKeyboard() {
+        try {
+            InputMethodManager imm = (InputMethodManager) getSystemService(INPUT_METHOD_SERVICE);
+            if (imm != null) imm.hideSoftInputFromWindow(getWindow().getDecorView().getWindowToken(), 0);
+        } catch (Throwable ignored) {
+        }
+    }
+
+    /**
+     * 复刻 Miuix TopAppBar 的折叠标题逻辑：
+     * - largeTitleAlpha = 1 - clamp(collapsedFraction * 3, 0, 1)
+     * - 当 collapsedFraction * 3 >= 1（大字完全消失）才显示中间小标题；
+     * - 小标题显示用 damping=1.0 / response=0.30s 的弹簧淡入并从 20dp 上移到位；
+     *   隐藏用 damping=1.0 / response=0.15s 的弹簧。
+     */
+    private final Choreographer.FrameCallback topBarTitleFrame = new Choreographer.FrameCallback() {
+        @Override
+        public void doFrame(long frameTimeNanos) {
+            if (!topBarTitleAnimRunning || topBarTitleView == null) return;
+            if (topBarTitleLastNanos == 0L) {
+                topBarTitleLastNanos = frameTimeNanos;
+                Choreographer.getInstance().postFrameCallback(this);
+                return;
+            }
+            float dt = (frameTimeNanos - topBarTitleLastNanos) / 1_000_000_000f;
+            topBarTitleLastNanos = frameTimeNanos;
+            dt = Math.max(0.001f, Math.min(0.016f, dt));
+            double w = topBarTitleOmega;
+            double k = w * w;
+            double c = 2.0 * w; // ζ = 1.0 critical damping
+            topBarTitleVelAlpha += (float) ((-k * (topBarTitleAlpha - topBarTitleTargetAlpha)
+                    - c * topBarTitleVelAlpha) * dt);
+            topBarTitleAlpha += topBarTitleVelAlpha * dt;
+            topBarTitleVelTrans += (float) ((-k * (topBarTitleTrans - topBarTitleTargetTrans)
+                    - c * topBarTitleVelTrans) * dt);
+            topBarTitleTrans += topBarTitleVelTrans * dt;
+            topBarTitleView.setAlpha(Math.max(0f, Math.min(1f, topBarTitleAlpha)));
+            topBarTitleView.setTranslationY(topBarTitleTrans);
+            boolean settled = Math.abs(topBarTitleAlpha - topBarTitleTargetAlpha) < 0.001f
+                    && Math.abs(topBarTitleVelAlpha) < 0.01f
+                    && Math.abs(topBarTitleTrans - topBarTitleTargetTrans) < 0.05f
+                    && Math.abs(topBarTitleVelTrans) < 0.5f;
+            if (settled) {
+                topBarTitleAlpha = topBarTitleTargetAlpha;
+                topBarTitleTrans = topBarTitleTargetTrans;
+                topBarTitleVelAlpha = 0f;
+                topBarTitleVelTrans = 0f;
+                topBarTitleAnimRunning = false;
+                topBarTitleView.setAlpha(topBarTitleAlpha);
+                topBarTitleView.setTranslationY(topBarTitleTrans);
+            } else {
+                Choreographer.getInstance().postFrameCallback(this);
+            }
+        }
+    };
+
+    private void startTopBarTitleSpring(boolean show) {
+        if (topBarTitleView == null) return;
+        topBarTitleTargetAlpha = show ? 1f : 0f;
+        topBarTitleTargetTrans = show ? 0f : UiKit.dp(this, 20);
+        topBarTitleOmega = (float) (2.0 * Math.PI / (show ? 0.30f : 0.15f));
+        topBarTitleVelAlpha = 0f;
+        topBarTitleVelTrans = 0f;
+        topBarTitleAnimRunning = true;
+        topBarTitleLastNanos = 0L;
+        Choreographer.getInstance().removeFrameCallback(topBarTitleFrame);
+        Choreographer.getInstance().postFrameCallback(topBarTitleFrame);
+    }
+
+    private void updateTopBarTitleForScroll() {
+        if (topBarTitleView == null || pageLargeTitleBlock == null || pageLargeTitleViews.isEmpty()) return;
+        int blockH = pageLargeTitleBlock.getHeight();
+        if (blockH <= 0) {
+            pageScroll.post(this::updateTopBarTitleForScroll);
+            return;
+        }
+        int scrollY = pageScroll.getScrollY();
+        float frac = Math.max(0f, Math.min(1f, scrollY / (float) blockH));
+        float fade = Math.max(0f, Math.min(1f, frac * 3f));
+        for (View v : pageLargeTitleViews) v.setAlpha(1f - fade);
+        boolean show = frac * 3f >= 1f;
+        if (show != topBarTitleVisible) {
+            topBarTitleVisible = show;
+            startTopBarTitleSpring(show);
+        }
+    }
+
+    private void renderPage() {
+        if (page == PAGE_PERMISSION) buildPermissionPage();
+        else if (page == PAGE_GUIDE) buildGuidePage();
+        else buildMainPage();
+    }
+
+    private GradientDrawable pageBackground() {
+        GradientDrawable g = new GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM,
+                new int[]{ UiKit.BG, UiKit.BG });
+        return g;
+    }
+
+    private LinearLayout pageFrame() {
+        LinearLayout root = UiKit.vbox(this);
+        root.setBackground(null);
+        root.setPadding(UiKit.dp(this, 20), UiKit.dp(this, 14), UiKit.dp(this, 20), 0);
+        return root;
+    }
+
+    private int statusBarHeight() {
+        int statusBar = 0;
+        try {
+            int id = getResources().getIdentifier("status_bar_height", "dimen", "android");
+            if (id > 0) statusBar = getResources().getDimensionPixelSize(id);
+        } catch (Throwable ignored) {
+        }
+        return statusBar;
+    }
+
+    private static String sysProp(String key) {
+        try {
+            Class<?> c = Class.forName("android.os.SystemProperties");
+            Method m = c.getMethod("get", String.class);
+            Object v = m.invoke(null, key);
+            return v == null ? "" : String.valueOf(v);
+        } catch (Throwable ignored) {
+            return "";
+        }
+    }
+
+    /**
+     * 版本适配说明：模块依赖小米专有类 MiuiNotificationListener、
+     * miui.systemui.plugin.ControlCenterWindowViewImpl 和 MIUI 插件 ClassLoader，
+     * 所以非小米系统不可用；HyperOS 4 是本机实机验证环境；HyperOS 1-3 未测试；
+     * MIUI 的控制中心架构不同，保留「慎用」提醒。
+     */
+    private void detectOsVersion() {
+        String maker = (String.valueOf(android.os.Build.MANUFACTURER) + " "
+                + String.valueOf(android.os.Build.BRAND)).toLowerCase(Locale.US);
+        boolean xiaomi = maker.contains("xiaomi") || maker.contains("redmi") || maker.contains("poco");
+        String osCode = sysProp("ro.mi.os.version.code");
+        String osName = sysProp("ro.mi.os.version.name");
+        String miuiName = sysProp("ro.miui.ui.version.name");
+        if (!xiaomi) {
+            versionLabel = "非小米系统";
+            versionStatus = "不可用";
+            versionDetail = "本模块依赖小米 SystemUI 的 MiuiNotificationListener 与 HyperOS 控制中心插件，非小米系统无法使用";
+            versionLevel = 2;
+            return;
+        }
+        if (!osCode.isEmpty()) {
+            int major = -1;
+            try {
+                major = Integer.parseInt(osCode.trim());
+            } catch (Throwable ignored) {
+            }
+            if (major == 4) {
+                versionLabel = "HyperOS 4" + (osName.isEmpty() ? "" : "（" + osName + "）");
+                versionStatus = "可用";
+                versionDetail = "HyperOS 4 已在本机实机验证，模块所需的小米专有类与插件可用";
+                versionLevel = 0;
+            } else if (major >= 1 && major <= 3) {
+                versionLabel = "HyperOS " + major + (osName.isEmpty() ? "" : "（" + osName + "）");
+                versionStatus = "未测试";
+                versionDetail = "HyperOS 1–3 未实机验证；小米插件类可能随版本不同而无法工作";
+                versionLevel = 1;
+            } else {
+                versionLabel = "HyperOS " + (osCode.isEmpty() ? "?" : osCode)
+                        + (osName.isEmpty() ? "" : "（" + osName + "）");
+                versionStatus = "未测试";
+                versionDetail = "高于已验证的 HyperOS 4，尚未测试；小米专有类或插件结构可能已变化";
+                versionLevel = 1;
+            }
+        } else if (!miuiName.isEmpty()) {
+            versionLabel = "MIUI " + miuiName;
+            versionStatus = "慎用";
+            versionDetail = "MIUI 控制中心与 HyperOS 插件结构不同，未经验证，可能无法工作";
+            versionLevel = 1;
+        } else {
+            versionLabel = "无法识别的小米系统";
+            versionStatus = "未测试";
+            versionDetail = "未检测到 HyperOS / MIUI 版本属性，无法确认框架兼容性";
+            versionLevel = 1;
+        }
+    }
+
+    private ScrollView scrollContent(LinearLayout page) {
+        // 整个 App 页面（检测页 / 引导页 / 主设置页）复刻 KernelSU 使用的 Miuix overScrollVertical：
+        // 阻尼曲线 x-x²+x³/3（range=视口高度），临界阻尼弹簧 period=0.4s（高初速>5000 时 0.55s）。
+        BounceScrollView sv = new BounceScrollView(this);
+        sv.setMiuixOverscroll(true);
+        sv.setFillViewport(true);
+        sv.setClipToPadding(false);
+        sv.setOverScrollMode(View.OVER_SCROLL_NEVER);
+        sv.addView(page, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        return sv;
+    }
+
+    /** 把内容放进单一页面：全屏 ScrollView 可滚到顶部毛玻璃标题栏下方；底部可选固定操作条。 */
+    private void installPage(LinearLayout content, String barTitle, boolean showBack,
+                             boolean showRestart, View bottomBar) {
+        topBarTitleAnimRunning = false;
+        Choreographer.getInstance().removeFrameCallback(topBarTitleFrame);
+        topBarTitleView = null;
+        pageBlurView = null;
+        FrameLayout shell = new FrameLayout(this);
+        shell.setBackground(pageBackground());
+        int status = statusBarHeight();
+        int barH = status + UiKit.dp(this, 56);
+        boolean hasTitle = barTitle != null && !barTitle.isEmpty();
+        boolean hasBar = showBack || showRestart || hasTitle;
+        BounceScrollView sv = new BounceScrollView(this);
+        sv.setMiuixOverscroll(true);
+        sv.setFillViewport(true);
+        sv.setClipToPadding(false);
+        sv.setOverScrollMode(View.OVER_SCROLL_NEVER);
+        sv.setPadding(0, hasBar ? barH + UiKit.dp(this, 6) : status + UiKit.dp(this, 14), 0,
+                bottomBar != null ? UiKit.dp(this, 104) : UiKit.dp(this, 18));
+        sv.addView(content, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        shell.addView(sv, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        pageShell = shell;
+        pageScroll = sv;
+
+        if (hasBar) {
+            // 顶部半透明、自上而下逐渐模糊消失的标题栏（渐变 scrim 覆盖在滚动内容上）。
+            FrameLayout bar = new FrameLayout(this);
+            pageBlurView = new GradientBlurView(this);
+            bar.addView(pageBlurView, new FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+            GradientDrawable grad = new GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM,
+                    new int[]{ UiKit.BG, UiKit.alpha(UiKit.BG, 0.94f),
+                            UiKit.alpha(UiKit.BG, 0.62f), UiKit.alpha(UiKit.BG, 0f) });
+            bar.setBackground(grad);
+            int titleH = UiKit.dp(this, 56);
+            if (showBack) {
+                TextView back = UiKit.tv(this, "‹", 30f, UiKit.TEXT, false);
+                back.setGravity(Gravity.CENTER);
+                FrameLayout.LayoutParams blp = new FrameLayout.LayoutParams(UiKit.dp(this, 46), titleH);
+                blp.gravity = Gravity.TOP | Gravity.START;
+                blp.topMargin = status;
+                back.setOnClickListener(v -> {
+                    page = PAGE_PERMISSION;
+                    lsposedActive = false;
+                    scopeChecked = false;
+                    checking = false;
+                    renderPage();
+                    runPermissionChecks();
+                });
+                bar.addView(back, blp);
+            }
+            if (hasTitle) {
+                TextView title = UiKit.tv(this, barTitle, 17f, UiKit.TEXT, true);
+                title.setGravity(Gravity.CENTER);
+                title.setAlpha(0f);
+                title.setTranslationY(UiKit.dp(this, 20));
+                topBarTitleView = title;
+                FrameLayout.LayoutParams tlp = new FrameLayout.LayoutParams(
+                        ViewGroup.LayoutParams.WRAP_CONTENT, titleH);
+                tlp.gravity = Gravity.TOP | Gravity.CENTER_HORIZONTAL;
+                tlp.topMargin = status;
+                bar.addView(title, tlp);
+            }
+            if (showRestart) {
+                // 仅保留图标的右上角重启入口：使用 Android 自带的圆形刷新/重启图标，不再画灰色圆底。
+                ImageView restart = new ImageView(this);
+                restart.setImageResource(android.R.drawable.ic_popup_sync);
+                restart.setImageTintList(ColorStateList.valueOf(UiKit.TEXT));
+                restart.setScaleType(ImageView.ScaleType.CENTER_INSIDE);
+                restart.setPadding(UiKit.dp(this, 6), UiKit.dp(this, 6),
+                        UiKit.dp(this, 6), UiKit.dp(this, 6));
+                restart.setBackground(null);
+                restart.setContentDescription("重启菜单");
+                FrameLayout.LayoutParams rlp = new FrameLayout.LayoutParams(
+                        UiKit.dp(this, 40), UiKit.dp(this, 40));
+                rlp.gravity = Gravity.TOP | Gravity.END;
+                rlp.topMargin = status + UiKit.dp(this, 8);
+                rlp.rightMargin = UiKit.dp(this, 14);
+                restart.setOnClickListener(this::showRestartMenu);
+                bar.addView(restart, rlp);
+            }
+            FrameLayout.LayoutParams blp = new FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, barH + UiKit.dp(this, 30));
+            blp.gravity = Gravity.TOP;
+            shell.addView(bar, blp);
+        }
+
+        if (bottomBar != null) {
+            bottomBar.setPadding(UiKit.dp(this, 20), UiKit.dp(this, 22),
+                    UiKit.dp(this, 20), UiKit.dp(this, 22));
+            bottomBar.setBackground(new GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM,
+                    new int[]{ UiKit.alpha(UiKit.BG, 0f), UiKit.alpha(UiKit.BG, 0.92f), UiKit.BG }));
+            FrameLayout.LayoutParams olp = new FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            olp.gravity = Gravity.BOTTOM;
+            shell.addView(bottomBar, olp);
+        }
+        setContentView(shell);
+        if (pageBlurView != null) pageBlurView.attachSource(content, pageScroll);
+        sv.setOnOverscrollChangedListener(() -> {
+            if (pageBlurView != null) pageBlurView.requestUpdate();
+        });
+        if (topBarTitleView != null) {
+            topBarTitleVisible = false;
+            topBarTitleAlpha = 0f;
+            topBarTitleTrans = UiKit.dp(this, 20);
+        }
+        pageScroll.setOnScrollChangeListener((v, scrollX, scrollY, oldScrollX, oldScrollY) -> {
+            if (topBarTitleView != null) updateTopBarTitleForScroll();
+            if (pageBlurView != null) pageBlurView.requestUpdate();
+        });
+        pageScroll.post(() -> {
+            if (pageBlurView != null) pageBlurView.requestUpdate();
+            if (topBarTitleView != null) updateTopBarTitleForScroll();
+        });
+    }
+
+    private void showRestartMenu(View anchor) {
+        if (restartPopup != null && restartPopup.isShowing()) return;
+        final int menuWidth = UiKit.dp(this, 300);
+        final int shadowPad = UiKit.dp(this, 22);
+        final int yOff = UiKit.dp(this, 2);
+        final FrameLayout wrapper = new FrameLayout(this);
+        wrapper.setPadding(shadowPad, shadowPad, shadowPad, shadowPad);
+        wrapper.setClipToPadding(false);
+        wrapper.setClipChildren(false);
+
+        LinearLayout menu = UiKit.vbox(this);
+        // 参考图片：大圆角浅色卡片、加亮描边、柔和阴影、图标+标题+副标题（无右侧箭头）。
+        int border = UiKit.DARK ? UiKit.alpha(0xFFFFFFFF, 0.30f) : 0xFFFFFFFF;
+        menu.setBackground(UiKit.roundStroke(UiKit.CARD, border, 1.4f, 26f, this));
+        menu.setPadding(UiKit.dp(this, 8), UiKit.dp(this, 8), UiKit.dp(this, 8), UiKit.dp(this, 8));
+        menu.setElevation(UiKit.dp(this, 12));
+        wrapper.addView(menu, new FrameLayout.LayoutParams(
+                menuWidth, ViewGroup.LayoutParams.WRAP_CONTENT));
+        // 非焦点 Popup：卡片外触摸回到 Activity 的 dispatchTouchEvent，以便先播完收起动画再真正 dismiss；
+        // 返回键由 Activity.onBackPressed 同样走收起动画。
+        PopupWindow pop = new PopupWindow(wrapper, menuWidth + shadowPad * 2,
+                ViewGroup.LayoutParams.WRAP_CONTENT, false);
+        pop.setBackgroundDrawable(new ColorDrawable(0x00000000));
+        pop.setOutsideTouchable(false);
+        pop.setOnDismissListener(() -> {
+            if (restartMenuAnimator != null) {
+                restartMenuAnimator.cancel();
+                restartMenuAnimator = null;
+            }
+            if (restartPopup == pop) {
+                restartPopup = null;
+                restartMenu = null;
+                restartMenuClosing = false;
+            }
+        });
+        restartPopup = pop;
+        restartMenu = menu;
+        restartMenuClosing = false;
+
+        addRestartMenuItem(menu, android.R.drawable.ic_popup_sync, "重启 SystemUI",
+                "仅重启控制中心与通知界面", menuWidth, 0);
+        addRestartMenuItem(menu, android.R.drawable.ic_lock_power_off, "重启系统",
+                "重启整台设备", menuWidth, 1);
+
+        // 初始状态放在右上角图标位置：缩小、透明、平移到图标中心。
+        restartMenuStartTx = -anchor.getWidth() / 2f;
+        restartMenuStartTy = -anchor.getHeight() / 2f - yOff - shadowPad;
+        menu.setPivotX(menuWidth);
+        menu.setPivotY(0f);
+        menu.setScaleX(RESTART_MENU_START_SCALE);
+        menu.setScaleY(RESTART_MENU_START_SCALE);
+        menu.setAlpha(0f);
+        menu.setTranslationX(restartMenuStartTx);
+        menu.setTranslationY(restartMenuStartTy);
+
+        try {
+            pop.showAsDropDown(anchor, anchor.getWidth() - menuWidth - shadowPad, yOff);
+            // 从图标处展开，最终整张卡片缩为布局的 70%；cubic-bezier 非线性减速。
+            menu.post(() -> {
+                ValueAnimator anim = ValueAnimator.ofFloat(0f, 1f);
+                anim.setDuration(320L);
+                anim.setInterpolator(new PathInterpolator(0.16f, 0.92f, 0.24f, 1f));
+                anim.addUpdateListener(a -> {
+                    float t = (float) a.getAnimatedValue();
+                    float sc = RESTART_MENU_START_SCALE
+                            + (RESTART_MENU_FINAL_SCALE - RESTART_MENU_START_SCALE) * t;
+                    menu.setScaleX(sc);
+                    menu.setScaleY(sc);
+                    menu.setAlpha(Math.min(1f, t / 0.55f));
+                    menu.setTranslationX(restartMenuStartTx * (1f - t));
+                    menu.setTranslationY(restartMenuStartTy * (1f - t));
+                });
+                anim.addListener(new AnimatorListenerAdapter() {
+                    @Override
+                    public void onAnimationEnd(Animator animation) {
+                        if (restartMenuAnimator == animation) restartMenuAnimator = null;
+                    }
+                });
+                restartMenuAnimator = anim;
+                anim.start();
+            });
+        } catch (Throwable ignored) {
+        }
+    }
+
+    /** 收起动画：卡片从当前位置缩回右上角图标中心并淡出，结束后再 dismiss；点击菜单项时在结束后执行动作。 */
+    private void closeRestartMenu(Runnable afterClose) {
+        if (restartPopup == null || !restartPopup.isShowing()) {
+            if (afterClose != null) afterClose.run();
+            return;
+        }
+        if (restartMenuClosing || restartMenu == null) return;
+        restartMenuClosing = true;
+        if (restartMenuAnimator != null) restartMenuAnimator.cancel();
+        final LinearLayout menu = restartMenu;
+        final PopupWindow pop = restartPopup;
+        // 与展开完全同一条路径、同一条三次贝塞尔曲线的时间反演（0.16,0.92,0.24,1 → 0.76,0,0.84,0.08）。
+        // 状态参数 u: 1=完全展开，0=回到图标原始位置；scale/alpha/translation 的公式与展开动画完全一致。
+        ValueAnimator anim = ValueAnimator.ofFloat(1f, 0f);
+        anim.setDuration(320L);
+        anim.setInterpolator(new PathInterpolator(0.76f, 0f, 0.84f, 0.08f));
+        anim.addUpdateListener(a -> {
+            float u = (float) a.getAnimatedValue();
+            float sc = RESTART_MENU_START_SCALE
+                    + (RESTART_MENU_FINAL_SCALE - RESTART_MENU_START_SCALE) * u;
+            menu.setScaleX(sc);
+            menu.setScaleY(sc);
+            menu.setAlpha(Math.min(1f, u / 0.55f));
+            // 展开时 translation = startTx * (1 - u)，收起必须沿同一公式返回，否则首帧会先跳到 startTx。
+            menu.setTranslationX(restartMenuStartTx * (1f - u));
+            menu.setTranslationY(restartMenuStartTy * (1f - u));
+        });
+        anim.addListener(new AnimatorListenerAdapter() {
+            @Override
+            public void onAnimationEnd(Animator animation) {
+                if (restartMenuAnimator == animation) restartMenuAnimator = null;
+                if (pop.isShowing()) pop.dismiss();
+                if (afterClose != null) afterClose.run();
+            }
+        });
+        restartMenuAnimator = anim;
+        anim.start();
+    }
+
+    private void addRestartMenuItem(LinearLayout menu, int iconRes, String title, String subtitle,
+                                    int menuWidth, int idx) {
+        LinearLayout row = UiKit.hbox(this);
+        row.setClickable(true);
+        row.setFocusable(true);
+        row.setPadding(UiKit.dp(this, 18), UiKit.dp(this, 16),
+                UiKit.dp(this, 18), UiKit.dp(this, 16));
+        ImageView icon = new ImageView(this);
+        icon.setImageResource(iconRes);
+        icon.setImageTintList(ColorStateList.valueOf(UiKit.TEXT));
+        icon.setScaleType(ImageView.ScaleType.CENTER_INSIDE);
+        // 「重启 SystemUI」的圆形图标比原来缩小 10%（28dp → 25dp）。
+        int iconSize = idx == 0 ? UiKit.dp(this, 25) : UiKit.dp(this, 28);
+        LinearLayout.LayoutParams ilp = new LinearLayout.LayoutParams(
+                iconSize, iconSize);
+        ilp.rightMargin = UiKit.dp(this, 16);
+        row.addView(icon, ilp);
+
+        LinearLayout texts = UiKit.vbox(this);
+        TextView t = UiKit.tv(this, title, 19f, UiKit.TEXT, true);
+        texts.addView(t, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        TextView s = UiKit.tv(this, subtitle, 14.5f, UiKit.SUB, false);
+        s.setPadding(0, UiKit.dp(this, 4), 0, 0);
+        texts.addView(s, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        row.addView(texts, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        row.setOnClickListener(v -> {
+            closeRestartMenu(() -> {
+                if (idx == 0) restartSystemUi();
+                else restartEntireSystem();
+            });
+        });
+        menu.addView(row, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+    }
+
+    private void restartEntireSystem() {
+        try {
+            Intent i = new Intent(ConfigBridge.ACTION_REBOOT_SYSTEM);
+            i.setPackage("com.android.systemui");
+            sendBroadcast(i);
+            Toast.makeText(this, "正在重启系统…", Toast.LENGTH_SHORT).show();
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private void addHeader(LinearLayout content, String eyebrow, String title, String subtitle) {
+        if (eyebrow != null && !eyebrow.isEmpty()) {
+            TextView e = UiKit.tv(this, eyebrow, 13f, UiKit.SUB, true);
+            e.setLetterSpacing(0.06f);
+            content.addView(e, new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        }
+        TextView t = UiKit.tv(this, title, 30f, UiKit.TEXT, true);
+        LinearLayout.LayoutParams tlp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        tlp.topMargin = (eyebrow != null && !eyebrow.isEmpty()) ? UiKit.dp(this, 8) : 0;
+        content.addView(t, tlp);
+        if (subtitle != null && !subtitle.isEmpty()) {
+            TextView s = UiKit.tv(this, subtitle, 13f, UiKit.SUB, false);
+            s.setLineSpacing(0, 1.2f);
+            LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            slp.topMargin = UiKit.dp(this, 8);
+            content.addView(s, slp);
+        }
+    }
+
+    /** 主设置页的大标题区域：折叠时随滚动淡出，顶部中间小标题在它完全消失后才出现。 */
+    private void addMainHeader(LinearLayout content) {
+        LinearLayout block = UiKit.vbox(this);
+        TextView t = UiKit.tv(this, "MergeShade 设置", 30f, UiKit.TEXT, true);
+        block.addView(t, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        TextView s = UiKit.tv(this,
+                "控制中心通知层 · 所有修改都会写入用户配置文件，重启 SystemUI 后生效",
+                13f, UiKit.SUB, false);
+        s.setLineSpacing(0, 1.2f);
+        LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        slp.topMargin = UiKit.dp(this, 8);
+        block.addView(s, slp);
+        content.addView(block, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        pageLargeTitleBlock = block;
+        pageLargeTitleViews.clear();
+        pageLargeTitleViews.add(t);
+        pageLargeTitleViews.add(s);
+    }
+
+    // ================================================================ 1. 权限检测页
+
+    private void buildPermissionPage() {
+        LinearLayout content = pageFrame();
+        pageLargeTitleBlock = null;
+        pageLargeTitleViews.clear();
+        addHeader(content, null, "使用前准备", null);
+
+        content.addView(UiKit.sectionLabel(this, "权限检测"));
+        LinearLayout card = UiKit.card(this);
+
+        card.addView(permissionRow("L", "LSPosed 激活检测", "模块必须运行在已激活的 LSPosed 环境",
+                checking ? "检测中…" : lsposedActive ? "已激活" : "未激活",
+                checking ? UiKit.SUB : lsposedActive ? UiKit.GREEN : UiKit.RED));
+
+        card.addView(permissionRow("◎", "LSPosed 作用域勾选检测",
+                "在 LSPosed 中把本模块作用域勾选为「系统界面 com.android.systemui」",
+                checking ? "检测中…" : scopeChecked ? "已勾选" : "未勾选",
+                checking ? UiKit.SUB : scopeChecked ? UiKit.GREEN : UiKit.RED));
+
+        card.addView(permissionRow("M", "HyperOS / MIUI 版本",
+                "当前系统：" + versionLabel + " · " + versionDetail, versionStatus,
+                versionLevel == 0 ? UiKit.GREEN : versionLevel == 1 ? UiKit.AMBER : UiKit.RED));
+
+        content.addView(card);
+
+        boolean mandatoryOk = lsposedActive && scopeChecked && versionLevel != 2;
+        if (!checking && !mandatoryOk) {
+            TextView hint = UiKit.tv(this,
+                    versionLevel == 2 ? "当前系统不是小米/HyperOS，本模块依赖小米专有组件，无法继续使用。"
+                            : "完成两项必选检测后，底部会出现「继续」按钮。点击「重新检测」可再次探测。",
+                    12.5f, UiKit.SUB, false);
+            hint.setLineSpacing(0, 1.2f);
+            LinearLayout.LayoutParams hlp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            hlp.topMargin = UiKit.dp(this, 14);
+            content.addView(hint, hlp);
+        }
+        if (!checking) {
+            TextView retry = UiKit.button(this, "重新检测", false, true);
+            retry.setOnClickListener(v -> {
+                checking = false;
+                runPermissionChecks();
+            });
+            LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            rlp.topMargin = UiKit.dp(this, 16);
+            content.addView(retry, rlp);
+        }
+
+        LinearLayout bottom = null;
+        if (mandatoryOk) {
+            bottom = UiKit.vbox(this);
+            TextView next = UiKit.button(this, "继续", true, true);
+            next.setOnClickListener(v -> {
+                page = PAGE_GUIDE;
+                renderPage();
+            });
+            bottom.addView(next, new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        }
+        installPage(content, null, false, false, bottom);
+    }
+
+    private LinearLayout permissionRow(String glyph, String title, String subtitle,
+                                       String status, int statusColor) {
+        TextView badge = UiKit.badge(this, status, statusColor);
+        return UiKit.row(this, glyph, title, subtitle, badge, false);
+    }
+
+    /** 在后台探测模块响应（证明 LSPosed 激活且 SystemUI 作用域已勾选）；不再申请或检测 root。 */
+    private void runPermissionChecks() {
+        if (checking) return;
+        checking = true;
+        buildPermissionPage();
+        new Thread(() -> {
+            boolean foundPong = false;
+            long before = 0;
+            try {
+                before = ConfigStore.load(MainActivity.this).optLong(ConfigStore.KEY_MODULE_PONG_AT, 0L);
+                Intent ping = new Intent(ConfigBridge.ACTION_PING);
+                ping.setPackage("com.android.systemui");
+                sendBroadcast(ping);
+                for (int i = 0; i < 16; i++) {
+                    Thread.sleep(100);
+                    long now = ConfigStore.load(MainActivity.this).optLong(ConfigStore.KEY_MODULE_PONG_AT, 0L);
+                    if (now > before) {
+                        foundPong = true;
+                        break;
+                    }
+                }
+            } catch (Throwable ignored) {
+            }
+            final boolean fScope = foundPong;
+            runOnUiThread(() -> {
+                checking = false;
+                lsposedActive = fScope;
+                scopeChecked = fScope;
+                if (page == PAGE_PERMISSION) buildPermissionPage();
+            });
+        }).start();
+    }
+
+    // ================================================================ 2. 边距引导页
+
+    private void buildGuidePage() {
+        JSONObject cfg = ConfigStore.load(this);
+        LinearLayout content = pageFrame();
+        pageLargeTitleBlock = null;
+        pageLargeTitleViews.clear();
+        addHeader(content, null, "获取控制中心边距", null);
+
+        // 01 自动检测
+        content.addView(UiKit.sectionLabel(this, "01  自动检测"));
+        LinearLayout card1 = UiKit.card(this);
+        TextView autoTitle = UiKit.tv(this, "自动检测边距", 15.5f, UiKit.TEXT, true);
+        autoTitle.setPadding(0, UiKit.dp(this, 12), 0, 0);
+        card1.addView(autoTitle);
+        TextView autoDesc = UiKit.tv(this,
+                "点击后 App 会通知 SystemUI 开始测量。请先横屏展开一次控制中心，再转为竖屏展开一次；测完自动写入用户配置 JSON。",
+                12.5f, UiKit.SUB, false);
+        autoDesc.setLineSpacing(0, 1.2f);
+        autoDesc.setPadding(0, UiKit.dp(this, 6), 0, 0);
+        card1.addView(autoDesc);
+        if (autoStatus != null && !autoStatus.isEmpty()) {
+            TextView status = UiKit.tv(this, autoStatus, 13f, UiKit.TEXT, true);
+            status.setPadding(0, UiKit.dp(this, 9), 0, 0);
+            card1.addView(status);
+        }
+        TextView autoBtn = UiKit.button(this,
+                detectionRestartScheduled ? "即将重启 SystemUI…"
+                        : autoRunning ? "正在等待检测…" : "开始检测边距",
+                true, !autoRunning && !detectionRestartScheduled);
+        autoBtn.setOnClickListener(v -> startAutoAcquire());
+        LinearLayout.LayoutParams ablp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        ablp.topMargin = UiKit.dp(this, 13);
+        ablp.bottomMargin = UiKit.dp(this, 12);
+        card1.addView(autoBtn, ablp);
+        content.addView(card1);
+
+        // 02 导入配置文件
+        content.addView(UiKit.sectionLabel(this, "02  导入配置文件"));
+        LinearLayout card2 = UiKit.card(this);
+        TextView impTitle = UiKit.tv(this, "从已有 JSON 导入", 15.5f, UiKit.TEXT, true);
+        impTitle.setPadding(0, UiKit.dp(this, 12), 0, 0);
+        card2.addView(impTitle);
+        TextView impDesc = UiKit.tv(this,
+                "使用系统文件选择器选择已有的 mergeshade_config.json，导入其中的边距和全部可修改选项。",
+                12.5f, UiKit.SUB, false);
+        impDesc.setLineSpacing(0, 1.2f);
+        impDesc.setPadding(0, UiKit.dp(this, 6), 0, 0);
+        card2.addView(impDesc);
+        TextView impBtn = UiKit.button(this, "选择 JSON 文件", false, true);
+        impBtn.setOnClickListener(v -> pickConfigFile());
+        LinearLayout.LayoutParams iblp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        iblp.topMargin = UiKit.dp(this, 13);
+        iblp.bottomMargin = UiKit.dp(this, 12);
+        card2.addView(impBtn, iblp);
+        content.addView(card2);
+
+        // 03 当前配置并开始使用
+        content.addView(UiKit.sectionLabel(this, "03  当前配置并开始使用"));
+        LinearLayout card3 = UiKit.card(this);
+        TextView curTitle = UiKit.tv(this, "配置文件中的边距", 15.5f, UiKit.TEXT, true);
+        curTitle.setPadding(0, UiKit.dp(this, 12), 0, 0);
+        card3.addView(curTitle);
+        TextView land = UiKit.tv(this, marginSummary(cfg, true), 13f, UiKit.SUB, false);
+        land.setPadding(0, UiKit.dp(this, 9), 0, 0);
+        card3.addView(land);
+        TextView port = UiKit.tv(this, marginSummary(cfg, false), 13f, UiKit.SUB, false);
+        port.setPadding(0, UiKit.dp(this, 5), 0, 0);
+        card3.addView(port);
+
+        boolean complete = marginsComplete(cfg);
+        TextView ready = UiKit.tv(this,
+                complete ? "横屏和竖屏边距均已就绪，可以开始使用。"
+                        : "尚未获取完整边距：请使用上方「自动检测」或「选择 JSON 文件」。",
+                12.5f, UiKit.SUB, false);
+        ready.setPadding(0, UiKit.dp(this, 10), 0, 0);
+        ready.setLineSpacing(0, 1.2f);
+        card3.addView(ready);
+
+        TextView start = UiKit.button(this, "开始使用",
+                true, complete && !startPending && !autoRunning && !detectionRestartScheduled);
+        start.setOnClickListener(v -> beginUse());
+        LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        slp.topMargin = UiKit.dp(this, 15);
+        slp.bottomMargin = UiKit.dp(this, 12);
+        card3.addView(start, slp);
+        content.addView(card3);
+
+        TextView foot = UiKit.tv(this,
+                "所有可修改项保存在 /data/user/0/com.yxtomasz.mergeshade/files/mergeshade_config.json；SystemUI 重启后读取生效。",
+                11.5f, UiKit.SUB, false);
+        foot.setLineSpacing(0, 1.2f);
+        LinearLayout.LayoutParams flp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        flp.topMargin = UiKit.dp(this, 12);
+        flp.bottomMargin = UiKit.dp(this, 28);
+        content.addView(foot, flp);
+
+        installPage(content, null, true, false, null);
+    }
+
+    private static final String[] MARGIN_KEYS = {
+            ConfigStore.KEY_LANDSCAPE, ConfigStore.KEY_PORTRAIT,
+            ConfigStore.KEY_TOP_LANDSCAPE, ConfigStore.KEY_TOP_PORTRAIT,
+            ConfigStore.KEY_TILE_TOP_LANDSCAPE, ConfigStore.KEY_TILE_TOP_PORTRAIT };
+
+    private boolean marginsComplete(JSONObject cfg) {
+        for (String k : MARGIN_KEYS) if (cfg.optInt(k, -1) <= 0) return false;
+        return true;
+    }
+
+    private String valueOrMissing(int v) {
+        return v > 0 ? String.valueOf(v) : "--";
+    }
+
+    private String marginSummary(JSONObject cfg, boolean landscape) {
+        int left = cfg.optInt(landscape ? ConfigStore.KEY_LANDSCAPE : ConfigStore.KEY_PORTRAIT, -1);
+        int top = cfg.optInt(landscape ? ConfigStore.KEY_TOP_LANDSCAPE : ConfigStore.KEY_TOP_PORTRAIT, -1);
+        int tile = cfg.optInt(landscape ? ConfigStore.KEY_TILE_TOP_LANDSCAPE : ConfigStore.KEY_TILE_TOP_PORTRAIT, -1);
+        return (landscape ? "横屏" : "竖屏") + "　左边距 " + valueOrMissing(left)
+                + " px　上边距 " + valueOrMissing(top) + " px　磁贴上边距 " + valueOrMissing(tile) + " px";
+    }
+
+    /**
+     * 六项边距的合理范围（按设备短边像素自适应）：
+     * 左边距 1..短边/5；上边距 1..短边/2；磁贴上边距 1..短边*3/4。
+     * 例如本机 3200×2136 时分别为 1–427、1–1068、1–1602 px。
+     */
+    private int marginMaxFor(String key) {
+        DisplayMetrics dm = getResources().getDisplayMetrics();
+        int shortSide = Math.min(dm.widthPixels, dm.heightPixels);
+        if (ConfigStore.KEY_LANDSCAPE.equals(key) || ConfigStore.KEY_PORTRAIT.equals(key)) {
+            return Math.max(1, Math.round(shortSide / 5f));
+        }
+        if (ConfigStore.KEY_TOP_LANDSCAPE.equals(key) || ConfigStore.KEY_TOP_PORTRAIT.equals(key)) {
+            return Math.max(1, Math.round(shortSide / 2f));
+        }
+        return Math.max(1, Math.round(shortSide * 0.75f));
+    }
+
+    private void addMarginEditors(LinearLayout card, JSONObject cfg, String direction,
+                                  String keyLeft, String keyTop, String keyTile) {
+        TextView dir = UiKit.tv(this, direction, 13f, UiKit.SUB, true);
+        dir.setPadding(0, UiKit.dp(this, 12), 0, UiKit.dp(this, 2));
+        card.addView(dir);
+        addMarginField(card, "左边距", keyLeft, cfg);
+        addMarginField(card, "上边距", keyTop, cfg);
+        addMarginField(card, "磁贴上边距", keyTile, cfg);
+    }
+
+    private void addMarginField(LinearLayout card, String label, String key, JSONObject cfg) {
+        int value = cfg.optInt(key, -1);
+        int max = marginMaxFor(key);
+        TextView t = UiKit.tv(this, label + " (1–" + max + " px)", 15f, UiKit.TEXT, true);
+        EditText input = new EditText(this);
+        input.setText(value > 0 ? String.valueOf(value) : "");
+        input.setHint("--");
+        input.setInputType(InputType.TYPE_CLASS_NUMBER);
+        input.setFilters(new InputFilter[]{ new InputFilter.LengthFilter(5) });
+        input.setImeOptions(EditorInfo.IME_ACTION_DONE);
+        input.setSingleLine(true);
+        input.setSelectAllOnFocus(false);
+        input.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f);
+        input.setTextColor(UiKit.TEXT);
+        input.setHintTextColor(UiKit.SUB);
+        input.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        input.setGravity(Gravity.END | Gravity.CENTER_VERTICAL);
+        input.setPadding(UiKit.dp(this, 10), UiKit.dp(this, 7), UiKit.dp(this, 10), UiKit.dp(this, 7));
+        input.setBackground(UiKit.roundStroke(UiKit.CARD_ELEV, UiKit.DIVIDER, 1f, 12f, this));
+        input.setFocusable(true);
+        input.setFocusableInTouchMode(true);
+        input.setOnEditorActionListener((v, actionId, event) -> {
+            v.clearFocus();
+            hideKeyboard();
+            return true;
+        });
+        input.setOnFocusChangeListener((v, hasFocus) -> {
+            if (!hasFocus) commitMarginField((EditText) v, key);
+        });
+        LinearLayout row = UiKit.hbox(this);
+        row.setPadding(0, UiKit.dp(this, 7), 0, UiKit.dp(this, 7));
+        row.addView(t, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        LinearLayout.LayoutParams ilp = new LinearLayout.LayoutParams(
+                UiKit.dp(this, 104), UiKit.dp(this, 42));
+        ilp.leftMargin = UiKit.dp(this, 12);
+        row.addView(input, ilp);
+        card.addView(row, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+    }
+
+    /** 数字框失焦时校验并保存；非法值恢复原值。空值也视为非法，不写配置。 */
+    private void commitMarginField(EditText input, String key) {
+        String raw = input.getText().toString().trim();
+        JSONObject cfg = ConfigStore.load(this);
+        int old = cfg.optInt(key, -1);
+        int rawValue = -1;
+        boolean valid = false;
+        try {
+            rawValue = Integer.parseInt(raw);
+            valid = true;
+        } catch (Throwable ignored) {
+        }
+        if (!valid) {
+            if (raw.length() > 0) {
+                Toast.makeText(this, "请输入 1–99999 之间的整数像素值", Toast.LENGTH_SHORT).show();
+            }
+            input.setText(old > 0 ? String.valueOf(old) : "");
+            return;
+        }
+        int max = marginMaxFor(key);
+        int value = Math.max(1, Math.min(max, rawValue));
+        if (value != rawValue) {
+            Toast.makeText(this, "超出允许范围，已调整为 " + value + "（1–" + max + " px）",
+                    Toast.LENGTH_SHORT).show();
+        }
+        if (value != old) {
+            try {
+                cfg.put(key, value);
+                if (!ConfigStore.save(this, cfg)) {
+                    Toast.makeText(this, "保存失败，请重试", Toast.LENGTH_SHORT).show();
+                    input.setText(old > 0 ? String.valueOf(old) : "");
+                    return;
+                }
+            } catch (Throwable t) {
+                Toast.makeText(this, "保存失败：" + t.getMessage(), Toast.LENGTH_SHORT).show();
+                input.setText(old > 0 ? String.valueOf(old) : "");
+                return;
+            }
+        }
+        input.setText(String.valueOf(value));
+    }
+
+    /** 点击自动检测：写入测量请求并通知 SystemUI；用户按提示横/竖屏各展开一次，后台轮询配置直到测完。 */
+    private void startAutoAcquire() {
+        if (autoRunning || detectionRestartScheduled) return;
+        autoRunning = true;
+        autoStatus = "等待检测：请先横屏展开一次控制中心，再转为竖屏并展开一次…";
+        buildGuidePage();
+        final long detectStartAt = System.currentTimeMillis();
+        try {
+            JSONObject c = ConfigStore.load(this);
+            // 不把已有边距清成 -1：SystemUI 控制中心首次 attach 时若读到 -1，会按 fallback 布局
+            // 测量并保存错误的磁贴上边距。已有值保留，模块内部会重新记录两个方向。
+            c.put(ConfigStore.KEY_DETECT_REQUESTED, true);
+            ConfigStore.save(this, c);
+            Intent d = new Intent(ConfigBridge.ACTION_DETECT);
+            d.setPackage("com.android.systemui");
+            sendBroadcast(d);
+            Toast.makeText(this, "已开始检测：请横屏展开一次控制中心，再竖屏展开一次", Toast.LENGTH_LONG).show();
+        } catch (Throwable ignored) {
+        }
+        new Thread(() -> {
+            boolean ok = false;
+            boolean landToast = false;
+            boolean portToast = false;
+            try {
+                for (int i = 0; i < 200; i++) {
+                    Thread.sleep(300);
+                    JSONObject c = ConfigStore.load(MainActivity.this);
+                    if (!landToast && c.optLong(ConfigStore.KEY_MARGIN_LANDSCAPE_AT, 0L) >= detectStartAt) {
+                        landToast = true;
+                        runOnUiThread(() -> Toast.makeText(MainActivity.this,
+                                "横屏边距识别成功", Toast.LENGTH_SHORT).show());
+                    }
+                    if (!portToast && c.optLong(ConfigStore.KEY_MARGIN_PORTRAIT_AT, 0L) >= detectStartAt) {
+                        portToast = true;
+                        runOnUiThread(() -> Toast.makeText(MainActivity.this,
+                                "竖屏边距识别成功", Toast.LENGTH_SHORT).show());
+                    }
+                    if (marginsComplete(c) && landToast && portToast) {
+                        ok = true;
+                        break;
+                    }
+                }
+            } catch (Throwable ignored) {
+            }
+            final boolean done = ok;
+            runOnUiThread(() -> {
+                autoRunning = false;
+                if (done) {
+                    detectionRestartScheduled = true;
+                    autoStatus = "检测完成，边距已保存；3s 后重启 SystemUI…";
+                    if (page == PAGE_GUIDE) buildGuidePage();
+                    handler.postDelayed(() -> Toast.makeText(MainActivity.this,
+                            "检测完成，3s 后重启 SystemUI", Toast.LENGTH_SHORT).show(), 700);
+                    handler.postDelayed(() -> {
+                        detectionRestartScheduled = false;
+                        sendSystemUiRestartBroadcast();
+                    }, 3000);
+                } else {
+                    autoStatus = "等待超时，请点击「开始检测边距」后按提示完成横屏、竖屏各一次展开。";
+                    if (page == PAGE_GUIDE) buildGuidePage();
+                    Toast.makeText(MainActivity.this, autoStatus, Toast.LENGTH_SHORT).show();
+                }
+            });
+        }, "mergeshade-wait-margins").start();
+    }
+
+    private void pickConfigFile() {
+        try {
+            Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+            i.addCategory(Intent.CATEGORY_OPENABLE);
+            i.setType("*/*");
+            i.putExtra(Intent.EXTRA_MIME_TYPES, new String[]{ "application/json", "text/json", "text/plain", "*/*" });
+            startActivityForResult(i, REQ_IMPORT_JSON);
+        } catch (Throwable t) {
+            Toast.makeText(this, "无法打开文件选择器：" + t, Toast.LENGTH_LONG).show();
+        }
+    }
+
+    @Override
+    protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+        super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode != REQ_IMPORT_JSON || resultCode != RESULT_OK || data == null || data.getData() == null) return;
+        Uri uri = data.getData();
+        try (InputStream in = getContentResolver().openInputStream(uri)) {
+            if (in == null) throw new IllegalStateException("无法打开所选文件");
+            ByteArrayOutputStream bos = new ByteArrayOutputStream();
+            byte[] buf = new byte[8192];
+            int n;
+            while ((n = in.read(buf)) > 0) bos.write(buf, 0, n);
+            String text = new String(bos.toByteArray(), java.nio.charset.StandardCharsets.UTF_8);
+            JSONObject imported = new JSONObject(text);
+            JSONObject cfg = ConfigStore.load(this);
+            Iterator<String> it = imported.keys();
+            while (it.hasNext()) {
+                String k = it.next();
+                if ("version".equals(k) || "app_started".equals(k) || "app_started_at".equals(k)
+                        || "detect_requested".equals(k) || "guide_completed".equals(k)
+                        || "module_pong_at".equals(k) || "updated_at".equals(k)) continue;
+                cfg.put(k, imported.opt(k));
+            }
+            cfg.put(ConfigStore.KEY_DETECT_REQUESTED, false);
+            ConfigStore.save(this, cfg);
+            autoStatus = "已导入配置文件：" + uri.getLastPathSegment();
+            if (page == PAGE_GUIDE) buildGuidePage();
+            else if (page == PAGE_MAIN) buildMainPage();
+            Toast.makeText(this, "配置文件导入成功", Toast.LENGTH_SHORT).show();
+        } catch (Throwable t) {
+            Toast.makeText(this, "导入失败：" + t.getMessage(), Toast.LENGTH_LONG).show();
+        }
+    }
+
+    private void beginUse() {
+        if (startPending || autoRunning || detectionRestartScheduled) return;
+        JSONObject cfg = ConfigStore.load(this);
+        if (!marginsComplete(cfg)) return;
+        try {
+            cfg.put(ConfigStore.KEY_GUIDE_COMPLETED, true);
+            ConfigStore.save(this, cfg);
+        } catch (Throwable ignored) {
+        }
+        // 「开始使用」只进入主设置页，不再自动重启 SystemUI；如修改了设置，由用户在右上角手动重启生效。
+        Toast.makeText(this, "已进入设置；修改后可在右上角重启 SystemUI 使其生效", Toast.LENGTH_SHORT).show();
+        page = PAGE_MAIN;
+        renderPage();
+    }
+
+    // ================================================================ 3. 主设置页
+
+    private void buildMainPage() {
+        final JSONObject cfg = ConfigStore.load(this);
+        LinearLayout content = pageFrame();
+        addMainHeader(content);
+
+        // ---- 控制中心与边距
+        content.addView(UiKit.sectionLabel(this, "控制中心与边距"));
+        LinearLayout marginCard = UiKit.card(this);
+        addMarginEditors(marginCard, cfg, "横屏", ConfigStore.KEY_LANDSCAPE,
+                ConfigStore.KEY_TOP_LANDSCAPE, ConfigStore.KEY_TILE_TOP_LANDSCAPE);
+        addMarginEditors(marginCard, cfg, "竖屏", ConfigStore.KEY_PORTRAIT,
+                ConfigStore.KEY_TOP_PORTRAIT, ConfigStore.KEY_TILE_TOP_PORTRAIT);
+
+        TextView manualTrail = UiKit.tv(this, "开始", 14f, UiKit.SUB, true);
+        LinearLayout manualRow = UiKit.row(this, null, "手动检测边距",
+                "在横屏、竖屏各展开一次控制中心，测量六项边距并重启 SystemUI", manualTrail, true);
+        manualRow.setOnClickListener(v -> startManualDetect());
+        marginCard.addView(manualRow);
+
+        TextView guideTrail = UiKit.tv(this, "进入", 14f, UiKit.SUB, true);
+        LinearLayout guideRow = UiKit.row(this, null, "重新运行引导",
+                "权限检测 → 获取边距 → 开始使用", guideTrail, true);
+        guideRow.setOnClickListener(v -> {
+            try {
+                JSONObject c = ConfigStore.load(this);
+                c.put(ConfigStore.KEY_GUIDE_COMPLETED, false);
+                ConfigStore.save(this, c);
+            } catch (Throwable ignored) {
+            }
+            page = PAGE_PERMISSION;
+            lsposedActive = false;
+            scopeChecked = false;
+            renderPage();
+            runPermissionChecks();
+        });
+        marginCard.addView(guideRow);
+        content.addView(marginCard);
+
+        // ---- 交互与外观
+        content.addView(UiKit.sectionLabel(this, "交互与外观"));
+        LinearLayout uiCard = UiKit.card(this);
+        addSwitchRow(uiCard, "始终显示折叠通知标题栏", "关闭后折叠分组不显示标题栏，与原生一致",
+                ConfigStore.KEY_SHOW_GROUP_HEADER_ALWAYS, true);
+        addSwitchRow(uiCard, "长按通知时显示 APP 名称", "长按进入的管理态标题后追加 [APP名]",
+                ConfigStore.KEY_SHOW_APP_NAME_ON_LONG_PRESS, true);
+        addSwitchRow(uiCard, "未滑到底时，上滑不退出控制中心", "手势开始时列表还能下滑则本次只滚动；已到底部时仍可按原逻辑越界退出",
+                ConfigStore.KEY_BOTTOM_EXIT_ONLY_AT_BOTTOM, true);
+        addAvatarRow(uiCard, cfg);
+        content.addView(uiCard);
+
+        // ---- 回弹预览（与通知界面共用同一个 BounceScrollView；拖动参数实时生效）
+        content.addView(UiKit.sectionLabel(this, "回弹预览"));
+        LinearLayout previewCard = UiKit.card(this);
+        BounceScrollView preview = buildBouncePreviewView(cfg);
+        addDragFactorRow(previewCard, cfg, preview);
+        TextView previewHint = UiKit.tv(this,
+                "在下方预览区上下拖动，到尽头后继续拖动即可体验越界回弹；与通知界面使用同一套弹簧与阻尼，调整上面的系数会立即生效，不必先重启。",
+                12f, UiKit.SUB, false);
+        previewHint.setLineSpacing(0, 1.2f);
+        previewHint.setPadding(0, UiKit.dp(this, 11), 0, UiKit.dp(this, 8));
+        previewCard.addView(previewHint);
+        previewCard.addView(preview, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, UiKit.dp(this, 230)));
+        previewCard.addView(new View(this), new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, UiKit.dp(this, 10)));
+        content.addView(previewCard);
+
+        // ---- 通知样式
+        content.addView(UiKit.sectionLabel(this, "通知样式"));
+        LinearLayout richCard = UiKit.card(this);
+        for (int i = 0; i < RICH_KEYS.length; i++) {
+            // 已实现：按钮(0) / 回复(1) / 进度条(4)。
+            // 未实现：图片(2) / 播放控件(3) / Inbox(5) / Messaging(6) 强制关闭、灰色不可点击并标注（未实现）。
+            boolean implemented = !(i == 2 || i == 3 || i == 5 || i == 6);
+            addSwitchRow(richCard, RICH_TITLES[i], null, RICH_KEYS[i], true, implemented);
+        }
+        content.addView(richCard);
+
+        // ---- 配置文件导入 / 导出
+        content.addView(UiKit.sectionLabel(this, "配置文件"));
+        LinearLayout fileCard = UiKit.card(this);
+        TextView importTrail = UiKit.tv(this, "选择", 14f, UiKit.SUB, true);
+        LinearLayout importRow = UiKit.row(this, "⇩", "导入配置文件",
+                "使用系统文件选择器选择 JSON 文件并导入全部可修改项", importTrail, true);
+        importRow.setOnClickListener(v -> pickConfigFile());
+        fileCard.addView(importRow);
+        TextView exportTrail = UiKit.tv(this, "导出", 14f, UiKit.SUB, true);
+        LinearLayout exportRow = UiKit.row(this, "⇧", "导出配置文件",
+                "直接保存到 Download 文件夹，文件名 mergeshade_config_时间.json", exportTrail, true);
+        exportRow.setOnClickListener(v -> exportConfigToDownload());
+        fileCard.addView(exportRow);
+        content.addView(fileCard);
+
+        TextView foot = UiKit.tv(this,
+                "配置文件：/data/user/0/com.yxtomasz.mergeshade/files/mergeshade_config.json\n"
+                        + "所有可修改项保存在用户配置中；SystemUI 启动时读取一次，修改后重启生效。",
+                11.5f, UiKit.SUB, false);
+        foot.setLineSpacing(0, 1.2f);
+        LinearLayout.LayoutParams flp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        flp.topMargin = UiKit.dp(this, 16);
+        flp.bottomMargin = UiKit.dp(this, 30);
+        content.addView(foot, flp);
+
+        installPage(content, "MergeShade 设置", false, true, null);
+    }
+
+    private void addSwitchRow(LinearLayout card, String title, String subtitle, String key,
+                              boolean defaultValue) {
+        addSwitchRow(card, title, subtitle, key, defaultValue, true);
+    }
+
+    private void addSwitchRow(LinearLayout card, String title, String subtitle, String key,
+                              boolean defaultValue, boolean enabled) {
+        JSONObject cfg = ConfigStore.load(this);
+        HyperSwitch sw = new HyperSwitch(this);
+        String shownTitle = title;
+        if (!enabled) {
+            sw.setChecked(false);
+            sw.setEnabled(false);
+            shownTitle = title + "（未实现）";
+        } else {
+            sw.setChecked(cfg.optBoolean(key, defaultValue));
+            sw.setOnCheckedChangeListener(checked -> {
+                try {
+                    JSONObject c = ConfigStore.load(this);
+                    c.put(key, checked);
+                    ConfigStore.save(this, c);
+                } catch (Throwable ignored) {
+                }
+            });
+        }
+        LinearLayout row = UiKit.row(this, null, shownTitle, subtitle, sw, false);
+        if (!enabled) row.setAlpha(0.45f);
+        card.addView(row, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+    }
+
+    private void addDragFactorRow(LinearLayout card, JSONObject cfg, BounceScrollView preview) {
+        LinearLayout row = UiKit.vbox(this);
+        row.setPadding(0, UiKit.dp(this, 12), 0, UiKit.dp(this, 10));
+        LinearLayout head = UiKit.hbox(this);
+        TextView title = UiKit.tv(this, "越界拖动阻尼", 15.5f, UiKit.TEXT, true);
+        float init = (float) Math.max(0.20, Math.min(0.80,
+                cfg.optDouble(ConfigStore.KEY_OVERSCROLL_DRAG_FACTOR,
+                        ConfigStore.DEFAULT_OVERSCROLL_DRAG_FACTOR)));
+        if (preview != null) preview.setDragFactor(init);
+        TextView value = UiKit.tv(this, String.format(java.util.Locale.US, "%.2f", init),
+                13f, UiKit.SUB, true);
+        head.addView(title, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        head.addView(value);
+        row.addView(head);
+
+        TextView desc = UiKit.tv(this,
+                "通知移动 = 手指越界距离 × 系数；系统默认 0.40，越大越跟手、抵抗越小",
+                12f, UiKit.SUB, false);
+        desc.setPadding(0, UiKit.dp(this, 5), 0, UiKit.dp(this, 8));
+        desc.setLineSpacing(0, 1.15f);
+        row.addView(desc);
+
+        SeekBar seek = new SeekBar(this);
+        seek.setMax(30);
+        seek.setPadding(0, 0, 0, UiKit.dp(this, 2));
+        seek.setProgress(Math.round((init - 0.20f) / 0.02f));
+        tintSeekBar(seek);
+        seek.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+            @Override
+            public void onProgressChanged(SeekBar seekBar, int progress, boolean fromUser) {
+                float factor = 0.20f + progress * 0.02f;
+                value.setText(String.format(java.util.Locale.US, "%.2f", factor));
+                if (preview != null) preview.setDragFactor(factor);
+                if (!fromUser) return;
+                try {
+                    JSONObject c = ConfigStore.load(MainActivity.this);
+                    c.put(ConfigStore.KEY_OVERSCROLL_DRAG_FACTOR, (double) factor);
+                    ConfigStore.save(MainActivity.this, c);
+                } catch (Throwable ignored) {
+                }
+            }
+
+            @Override
+            public void onStartTrackingTouch(SeekBar seekBar) {
+            }
+
+            @Override
+            public void onStopTrackingTouch(SeekBar seekBar) {
+            }
+        });
+        row.addView(seek, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, UiKit.dp(this, 56)));
+        card.addView(row, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+    }
+
+    private void tintSeekBar(SeekBar seek) {
+        try {
+            // 加粗轨道与滑块、同时把整条滑条的可触控高度提升到 56dp，便于手指点按/拖动。
+            int trackH = UiKit.dp(this, 12);
+            GradientDrawable bg = UiKit.round(UiKit.SWITCH_OFF, 6f, this);
+            GradientDrawable fg = UiKit.round(UiKit.ACCENT, 6f, this);
+            LayerDrawable ld = new LayerDrawable(new Drawable[]{ bg, fg });
+            ld.setLayerHeight(0, trackH);
+            ld.setLayerHeight(1, trackH);
+            ld.setLayerGravity(0, Gravity.CENTER_VERTICAL);
+            ld.setLayerGravity(1, Gravity.CENTER_VERTICAL);
+            seek.setProgressDrawable(ld);
+            GradientDrawable thumb = new GradientDrawable();
+            thumb.setShape(GradientDrawable.OVAL);
+            thumb.setColor(0xFFFFFFFF);
+            thumb.setSize(UiKit.dp(this, 26), UiKit.dp(this, 26));
+            thumb.setStroke(UiKit.dp(this, 2), UiKit.ACCENT);
+            seek.setThumb(thumb);
+            seek.setThumbOffset(0);
+            seek.setSplitTrack(false);
+            seek.setPadding(0, UiKit.dp(this, 12), 0, UiKit.dp(this, 12));
+            seek.setMinimumHeight(UiKit.dp(this, 56));
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private void addAvatarRow(LinearLayout card, JSONObject cfg) {
+        LinearLayout row = UiKit.vbox(this);
+        row.setPadding(0, UiKit.dp(this, 12), 0, UiKit.dp(this, 12));
+        TextView title = UiKit.tv(this, "IM 头像显示方式", 15.5f, UiKit.TEXT, true);
+        row.addView(title);
+        TextView desc = UiKit.tv(this, "适用于带 largeIcon 的 QQ、微信、短信等消息通知；重启后生效",
+                12f, UiKit.SUB, false);
+        desc.setPadding(0, UiKit.dp(this, 4), 0, UiKit.dp(this, 10));
+        row.addView(desc);
+
+        LinearLayout seg = UiKit.hbox(this);
+        seg.setBackground(UiKit.round(UiKit.CARD_ELEV, 16f, this));
+        seg.setPadding(UiKit.dp(this, 4), UiKit.dp(this, 4), UiKit.dp(this, 4), UiKit.dp(this, 4));
+        final int[] modes = { ConfigStore.AVATAR_MODE_NONE, ConfigStore.AVATAR_MODE_ICON, ConfigStore.AVATAR_MODE_RIGHT };
+        final String[] labels = { "不显示", "APP图标位置", "右侧" };
+        final int current = cfg.optInt(ConfigStore.KEY_AVATAR_DISPLAY_MODE, ConfigStore.AVATAR_MODE_ICON);
+        final TextView[] opts = new TextView[3];
+        for (int i = 0; i < 3; i++) {
+            final int mode = modes[i];
+            final int idx = i;
+            TextView o = UiKit.tv(this, labels[i], 13.5f,
+                    current == mode ? 0xFFFFFFFF : UiKit.SUB, current == mode);
+            o.setGravity(Gravity.CENTER);
+            o.setPadding(UiKit.dp(this, 10), UiKit.dp(this, 9), UiKit.dp(this, 10), UiKit.dp(this, 9));
+            o.setBackground(current == mode ? UiKit.round(UiKit.ACCENT, 12f, this) : null);
+            o.setOnClickListener(v -> {
+                try {
+                    JSONObject c = ConfigStore.load(MainActivity.this);
+                    c.put(ConfigStore.KEY_AVATAR_DISPLAY_MODE, mode);
+                    ConfigStore.save(MainActivity.this, c);
+                } catch (Throwable ignored) {
+                }
+                for (int j = 0; j < 3; j++) {
+                    boolean sel = j == idx;
+                    opts[j].setTextColor(sel ? 0xFFFFFFFF : UiKit.SUB);
+                    opts[j].setTypeface(Typeface.create("sans-serif-medium", sel ? Typeface.BOLD : Typeface.NORMAL));
+                    opts[j].setBackground(sel ? UiKit.round(UiKit.ACCENT, 12f, MainActivity.this) : null);
+                }
+            });
+            opts[i] = o;
+            LinearLayout.LayoutParams olp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+            seg.addView(o, olp);
+        }
+        row.addView(seg, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        card.addView(row, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+    }
+
+    /** 主设置页里的回弹预览：直接复用通知界面的 BounceScrollView，只提供演示内容。 */
+    private BounceScrollView buildBouncePreviewView(JSONObject cfg) {
+        BounceScrollView preview = new BounceScrollView(this);
+        preview.setDisallowParentIntercept(true);
+        preview.setDragFactor((float) Math.max(0.20, Math.min(0.80,
+                cfg.optDouble(ConfigStore.KEY_OVERSCROLL_DRAG_FACTOR,
+                        ConfigStore.DEFAULT_OVERSCROLL_DRAG_FACTOR))));
+        preview.setBackground(UiKit.round(UiKit.BG, 18f, this));
+        preview.setPadding(UiKit.dp(this, 10), UiKit.dp(this, 10),
+                UiKit.dp(this, 10), UiKit.dp(this, 10));
+        LinearLayout list = UiKit.vbox(this);
+        String[] titles = { "微信", "短信", "QQ", "邮件", "日历", "下载" };
+        String[] bodies = { "预览通知 · 在尽头继续拖动体验回弹", "预览通知 · 松手查看弹簧回弹动画",
+                "预览通知 · 与通知界面使用同一套参数", "预览通知 · 调整阻尼系数会立即生效",
+                "预览通知 · 顶部与底部均可越界", "预览通知 · 此区域只用于预览效果" };
+        for (int i = 0; i < titles.length; i++) {
+            LinearLayout item = UiKit.vbox(this);
+            item.setBackground(UiKit.round(UiKit.CARD_ELEV, 16f, this));
+            item.setPadding(UiKit.dp(this, 14), UiKit.dp(this, 12),
+                    UiKit.dp(this, 14), UiKit.dp(this, 12));
+            TextView t = UiKit.tv(this, titles[i], 14f, UiKit.TEXT, true);
+            item.addView(t, new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+            TextView b = UiKit.tv(this, bodies[i], 12f, UiKit.SUB, false);
+            b.setPadding(0, UiKit.dp(this, 5), 0, 0);
+            item.addView(b, new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+            LinearLayout.LayoutParams ilp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            if (i > 0) ilp.topMargin = UiKit.dp(this, 8);
+            list.addView(item, ilp);
+        }
+        preview.addView(list, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        return preview;
+    }
+
+    /** 导出当前用户配置到系统 Download 文件夹（MediaStore，无需存储权限或 root）。 */
+    private void exportConfigToDownload() {
+        try {
+            JSONObject cfg = ConfigStore.load(this);
+            cfg.remove(ConfigStore.KEY_MODULE_PONG_AT);
+            cfg.put("updated_at", System.currentTimeMillis());
+            String stamp = new SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(new Date());
+            String name = "mergeshade_config_" + stamp + ".json";
+            ContentValues values = new ContentValues();
+            values.put(MediaStore.Downloads.DISPLAY_NAME, name);
+            values.put(MediaStore.Downloads.MIME_TYPE, "application/json");
+            values.put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS);
+            values.put(MediaStore.Downloads.IS_PENDING, 1);
+            Uri uri = getContentResolver().insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values);
+            if (uri == null) throw new IllegalStateException("无法创建 Download 文件");
+            try (OutputStream out = getContentResolver().openOutputStream(uri)) {
+                if (out == null) throw new IllegalStateException("无法写入 Download 文件");
+                out.write(cfg.toString(2).getBytes(java.nio.charset.StandardCharsets.UTF_8));
+                out.flush();
+            }
+            ContentValues done = new ContentValues();
+            done.put(MediaStore.Downloads.IS_PENDING, 0);
+            getContentResolver().update(uri, done, null, null);
+            Toast.makeText(this, "已导出到 Download/" + name, Toast.LENGTH_LONG).show();
+        } catch (Throwable t) {
+            Toast.makeText(this, "导出失败：" + t.getMessage(), Toast.LENGTH_LONG).show();
+        }
+    }
+
+    private void sendSystemUiRestartBroadcast() {
         try {
             Intent i = new Intent(ConfigBridge.ACTION_RESTART_SYSTEMUI);
             i.setPackage("com.android.systemui");
@@ -132,106 +1543,59 @@ public class MainActivity extends Activity {
         }
     }
 
-    /** 用户主动点击「检测」：重置边距并广播 SystemUI 进入检测状态（横/竖各展开一次后写配置并重启 SystemUI）。 */
-    private void startDetect() {
+    private void startManualDetect() {
+        final long detectStartAt = System.currentTimeMillis();
         try {
             JSONObject cfg = ConfigStore.load(this);
+            // 同自动检测：保留旧边距，只写检测请求。
             cfg.put(ConfigStore.KEY_DETECT_REQUESTED, true);
-            cfg.put(ConfigStore.KEY_LANDSCAPE, -1);
-            cfg.put(ConfigStore.KEY_PORTRAIT, -1);
-            cfg.put(ConfigStore.KEY_TOP_LANDSCAPE, -1);
-            cfg.put(ConfigStore.KEY_TOP_PORTRAIT, -1);
             ConfigStore.save(this, cfg);
             Intent i = new Intent(ConfigBridge.ACTION_DETECT);
             i.setPackage("com.android.systemui");
             sendBroadcast(i);
+            Toast.makeText(this, "已开始检测：请在横屏、竖屏各展开一次控制中心", Toast.LENGTH_LONG).show();
+            buildMainPage();
+            new Thread(() -> {
+                boolean ok = false;
+                boolean landToast = false;
+                boolean portToast = false;
+                try {
+                    for (int n = 0; n < 200; n++) {
+                        Thread.sleep(300);
+                        JSONObject c = ConfigStore.load(MainActivity.this);
+                        if (!landToast && c.optLong(ConfigStore.KEY_MARGIN_LANDSCAPE_AT, 0L) >= detectStartAt) {
+                            landToast = true;
+                            runOnUiThread(() -> Toast.makeText(MainActivity.this,
+                                    "横屏边距识别成功", Toast.LENGTH_SHORT).show());
+                        }
+                        if (!portToast && c.optLong(ConfigStore.KEY_MARGIN_PORTRAIT_AT, 0L) >= detectStartAt) {
+                            portToast = true;
+                            runOnUiThread(() -> Toast.makeText(MainActivity.this,
+                                    "竖屏边距识别成功", Toast.LENGTH_SHORT).show());
+                        }
+                        if (marginsComplete(c) && landToast && portToast) {
+                            ok = true;
+                            break;
+                        }
+                    }
+                } catch (Throwable ignored) {
+                }
+                if (ok) {
+                    runOnUiThread(() -> {
+                        handler.postDelayed(() -> Toast.makeText(MainActivity.this,
+                                "检测完成，3s 后重启 SystemUI", Toast.LENGTH_SHORT).show(), 700);
+                        handler.postDelayed(() -> {
+                            sendSystemUiRestartBroadcast();
+                        }, 3000);
+                    });
+                }
+            }, "mergeshade-manual-wait").start();
         } catch (Throwable ignored) {
         }
-        render();
     }
 
-    @Override
-    protected void onResume() {
-        super.onResume();
-        render();
-    }
-
-    private void addRichToggle(LinearLayout box, int pad, String label, String key) {
-        android.widget.Switch sw = new android.widget.Switch(this);
-        sw.setText(label);
-        sw.setTextSize(15f);
-        sw.setPadding(pad, pad, pad, pad);
-        sw.setChecked(ConfigStore.load(this).optBoolean(key, true));
-        sw.setOnCheckedChangeListener((buttonView, isChecked) -> {
-            if (rendering) return;
-            try {
-                JSONObject c = ConfigStore.load(this);
-                c.put(key, isChecked);
-                ConfigStore.save(this, c);
-            } catch (Throwable ignored) {
-            }
-        });
-        box.addView(sw, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
-        richToggles.add(sw);
-    }
-
-    private void render() {
-        rendering = true;
-        JSONObject cfg = ConfigStore.load(this);
-        int land = cfg.optInt(ConfigStore.KEY_LANDSCAPE, -1);
-        int port = cfg.optInt(ConfigStore.KEY_PORTRAIT, -1);
-        boolean pending = cfg.optBoolean(ConfigStore.KEY_DETECT_REQUESTED, false);
-        java.io.File f = ConfigStore.file(this);
-        String path = f != null ? f.getAbsolutePath() : "?";
-        StringBuilder sb = new StringBuilder();
-        sb.append("MergeShade 模块配置\n\n");
-        sb.append("配置文件：\n").append(path).append("\n\n");
-        int topLand = cfg.optInt(ConfigStore.KEY_TOP_LANDSCAPE, -1);
-        int topPort = cfg.optInt(ConfigStore.KEY_TOP_PORTRAIT, -1);
-        sb.append("横屏左边距：").append(land > 0 ? land + " px" : "未记录（默认值）").append("\n");
-        sb.append("竖屏左边距：").append(port > 0 ? port + " px" : "未记录（默认值）").append("\n");
-        sb.append("横屏上边距：").append(topLand > 0 ? topLand + " px" : "未记录（默认值）").append("\n");
-        sb.append("竖屏上边距：").append(topPort > 0 ? topPort + " px" : "未记录（默认值）").append("\n");
-        sb.append("检测状态：").append(pending
-                ? "等待检测（请在横屏、竖屏各展开一次控制中心）"
-                : "未在检测").append("\n\n");
-        sb.append("说明：\n");
-        sb.append("1. 复刻通知层的位置完全由上面四个配置值决定，SystemUI 启动时读取一次并固定；\n");
-        sb.append("2. 只有点击下方「检测」并分别在横屏/竖屏各展开一次控制中心后，才会重新测量并写入配置；\n");
-        sb.append("3. 两个方向都记录后自动重启 SystemUI，新位置才会生效；\n");
-        sb.append("4. 「始终显示折叠通知标题栏」「长按通知时显示 APP 名称」以及各「……通知的实现（实验性）」开关都只写入配置文件，SystemUI 重启后生效。");
-        tv.setText(sb.toString());
-        if (appNameToggle != null) {
-            boolean showApp = cfg.optBoolean(ConfigStore.KEY_SHOW_APP_NAME_ON_LONG_PRESS, true);
-            if (appNameToggle.isChecked() != showApp) {
-                appNameToggle.setOnCheckedChangeListener(null);
-                appNameToggle.setChecked(showApp);
-                appNameToggle.setOnCheckedChangeListener((buttonView, isChecked) -> {
-                    try {
-                        JSONObject c3 = ConfigStore.load(this);
-                        c3.put(ConfigStore.KEY_SHOW_APP_NAME_ON_LONG_PRESS, isChecked);
-                        ConfigStore.save(this, c3);
-                    } catch (Throwable ignored) {
-                    }
-                });
-            }
-        }
-        syncRichToggles(cfg);
-        if (headerToggle != null) {
-            boolean always = cfg.optBoolean(ConfigStore.KEY_SHOW_GROUP_HEADER_ALWAYS, true);
-            if (headerToggle.isChecked() != always) {
-                headerToggle.setOnCheckedChangeListener(null);
-                headerToggle.setChecked(always);
-                headerToggle.setOnCheckedChangeListener((buttonView, isChecked) -> {
-                    try {
-                        JSONObject c2 = ConfigStore.load(this);
-                        c2.put(ConfigStore.KEY_SHOW_GROUP_HEADER_ALWAYS, isChecked);
-                        ConfigStore.save(this, c2);
-                    } catch (Throwable ignored) {
-                    }
-                });
-            }
-        }
+    private void restartSystemUi() {
+        sendSystemUiRestartBroadcast();
+        Toast.makeText(this, "正在重启 SystemUI…", Toast.LENGTH_SHORT).show();
     }
 }

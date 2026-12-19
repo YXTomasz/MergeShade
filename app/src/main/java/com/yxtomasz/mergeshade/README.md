@@ -1,22 +1,35 @@
 # com.yxtomasz.mergeshade — 源码
 
-全部 Java 类都在这一个包里，分三层：
+全部 Java 类都在这一个包里，按职责分为四层：
 
-**挂载层（怎么把列表塞进控制中心）**
+## 挂载、控制与配置桥
+- `MergeShadeModule.java` — Xposed 入口（libxposed 102）；Hook `MiuiNotificationListener` 数据源与 `ControlCenterWindowViewImpl` 生命周期，监视插件 ClassLoader；监听器连接时提前注册 PING/重启广播接收器，使 SystemUI 重启后无需先展开控制中心即可进行权限检测。
+- `OverlayController.java` — 把通知层挂进控制中心窗口左侧；窗口尺寸/方向变化时更新布局；启动时经 ConfigBridge 读取并固定配置；执行独立横/竖屏边距检测（无 Root）；每个方向完成后写入时间戳；以稳定锚点（第一个顶层通知块）和连续两次一致的 `baseTop` 计算一次 `main_panel.translationY`，并处理广播：请求检测、重启 SystemUI、PING 回写、重启系统。
+- `ConfigBridge.java` — SystemUI 侧配置访问与广播 action 定义（请求检测 / 重启 SystemUI / PING / 重启系统）；`saveMargins` 经 Provider 写入左右、顶边距和磁贴上边距。
+- `ConfigProvider.java` — authority `com.yxtomasz.mergeshade.config` 的 ContentProvider：get_config、set_margins（同时写 `margin_landscape_at` / `margin_portrait_at` 成功时间戳）、mark_module_pong 等。
+- `ConfigStore.java` — App 进程内配置读写（`files/mergeshade_config.json`）：默认值、合并加载、临时文件 + 原子替换（失败回退直接写）；强制关闭未实现的富样式键（`rich_picture` / `rich_media` / `rich_inbox` / `rich_messaging`）。
 
-- `MergeShadeModule.java` — Xposed 入口；Hook `MiuiNotificationListener`（数据源）、监视插件 ClassLoader，在 `ControlCenterWindowViewImpl.onAttachedToWindow` 时挂载。
-- `OverlayController.java` — 控制中心窗口里的挂载与布局跟随、定时刷新。
-- `ConfigBridge.java` — SystemUI 侧读配置（启动时读一次固定使用）、检测边距/重启 SystemUI 的广播。
+## 通知数据
+- `DataStore.java` — 通知数据源：从系统 `NotificationListenerService` 读取活跃通知、分组/排序信息，处理点击/清除/忽略，`fireAction` 触发按钮与 RemoteInput 回复，维护大图/头像等字段。
 
-**UI 层（列表长什么样、怎么交互）**
+## 通知层 UI（SystemUI 内）
+- `NotificationOverlayView.java` — 核心视图（最大文件）：通知卡片、分组折叠摘要/展开、触摸滚动与越界透传、拖拽/滑删与补位、长按管理圆片、按钮/回复/进度条富样式正文与动作区、回复输入框与键盘高度跟随、小窗打开等。
+- `BounceScrollView.java` — 滚动与越界回弹容器：
+  - 通知列表模式：线性拖动阻尼（`overscroll_drag_factor`，默认 0.4）+ 自写弹簧（默认系统原生 damping 0.95 / response 0.35s；禁用会残留位移的 Folme ValueProperty 路径）。
+  - 页面模式（`setMiuixOverscroll(true)`）：复刻 Miuix `overScrollVertical` 阻尼 `range*(x-x²+x³/3)`、临界阻尼 ζ=1、普通周期 0.4s / 初速 >5000px/s 用 0.55s、接受手指/惯性撞边初速。
+- `AvatarView.java` — IM 头像视图：largeIcon 居中裁剪，圆形（APP 图标位置）与圆角方形（右侧样式）。
+- `ChevronView.java` — 分组标题折叠箭头（展开旋转 180°）。
+- `ExpandArrowView.java` — 按钮通知卡片的展开 V 图标。
+- `ReplyIconView.java` — 回复通知卡片右下角回复图标。
+- `PillIconView.java` — 长按管理圆片图标（关闭频道/关闭应用/更多设置等）。
+- `HistoryIconView.java` — 标题栏历史通知入口图标。
 
-- `NotificationOverlayView.java` — 核心视图：卡片、分组、滚动/拖拽/滑删、长按菜单、富样式正文与动作区。
-- `BounceScrollView.java` — 越界阻尼 + miuix Folme 弹簧回弹的滚动容器。
-- `ChevronView.java` / `HistoryIconView.java` / `PillIconView.java` — 自绘小图标（折叠箭头、历史入口、长按菜单图标）。
-
-**数据与配置层**
-
-- `DataStore.java` — 读系统通知监听器的活跃通知，点击/清除/忽略、`fireAction` 触发按钮与 RemoteInput 回复。
-- `ConfigStore.java` — 读写 `mergeshade_config.json`。
-- `ConfigProvider.java` — 给 SystemUI 进程的配置读写 ContentProvider。
-- `MainActivity.java` — App 设置界面（边距检测、各类开关、重启 SystemUI）。
+## 设置 App（原生 View 实现，无 Compose 依赖）
+- `MainActivity.java` — 三页流程与全部设置：
+  - 权限检测页：LSPosed 激活、作用域勾选（模块 PING/pong）、HyperOS/MIUI 版本兼容性；无 root 检测/申请。
+  - 边距引导页：无需 Root 的逐方向检测（分别 Toast「横屏/竖屏边距识别成功」，完成后提示并 3s 自动重启 SystemUI）；导入 JSON；六项边距齐全后「开始使用」（仅进主页、不重启）。
+  - 主设置页：六项可编辑边距（显示自适应范围，失焦保存，越界钳制、空/非法恢复旧值）、交互开关、越界阻尼加粗滑条、IM 头像分段、通知样式（4 项未实现灰显不可改）、导入/导出 JSON 到 Download、重启菜单（从右上角图标展开/原路收起、二级卡片 70% 大小）。
+  - Miuix 顶部折叠标题与滚动监听（大标题淡出 ↔ 小标题弹簧出现）。
+- `UiKit.java` — 原生 Miuix/HyperOS 风格主题与控件：按系统深/浅色切换背景/卡片/文字/蓝色控件/状态色；dp、圆角/描边 drawable、卡片、分组标题、按钮、徽章、行控件。
+- `HyperSwitch.java` — 自绘胶囊开关（160ms 动画、禁用状态）。
+- `GradientBlurView.java` — 顶部渐变模糊：内容顶部区域快照 → 缩小到 360px 宽 → 三次横向+三次纵向盒式模糊（近似高斯）→ DST_IN 垂直 alpha 渐变遮罩 → 主题色 scrim；随滚动、越界回弹刷新，支持深浅主题。

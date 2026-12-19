@@ -48,11 +48,17 @@ public class ConfigProvider extends ContentProvider {
                 boolean landscape = extras != null && extras.getBoolean("landscape", false);
                 int left = extras != null ? extras.getInt("left", -1) : -1;
                 int top = extras != null ? extras.getInt("top", -1) : -1;
+                int tileTop = extras != null ? extras.getInt("tile_top", -1) : -1;
                 boolean clearDetect = extras != null && extras.getBoolean("clear_detect", false);
                 JSONObject o = ConfigStore.load(ctx);
                 if (left > 0) o.put(landscape ? ConfigStore.KEY_LANDSCAPE : ConfigStore.KEY_PORTRAIT, left);
                 if (top > 0) o.put(landscape ? ConfigStore.KEY_TOP_LANDSCAPE : ConfigStore.KEY_TOP_PORTRAIT, top);
+                if (tileTop > 0) {
+                    o.put(landscape ? ConfigStore.KEY_TILE_TOP_LANDSCAPE : ConfigStore.KEY_TILE_TOP_PORTRAIT, tileTop);
+                }
                 if (clearDetect) o.put(ConfigStore.KEY_DETECT_REQUESTED, false);
+                o.put(landscape ? ConfigStore.KEY_MARGIN_LANDSCAPE_AT
+                        : ConfigStore.KEY_MARGIN_PORTRAIT_AT, System.currentTimeMillis());
                 o.put("version", ConfigStore.VERSION);
                 o.put("updated_at", System.currentTimeMillis());
                 out.putBoolean("ok", ConfigStore.save(ctx, o));
@@ -74,6 +80,13 @@ public class ConfigProvider extends ContentProvider {
                 boolean v = extras != null && extras.getBoolean("value", true);
                 JSONObject o = ConfigStore.load(ctx);
                 o.put(ConfigStore.KEY_SHOW_APP_NAME_ON_LONG_PRESS, v);
+                o.put("updated_at", System.currentTimeMillis());
+                out.putBoolean("ok", ConfigStore.save(ctx, o));
+            } else if ("mark_module_pong".equals(method)) {
+                JSONObject o = ConfigStore.load(ctx);
+                o.put(ConfigStore.KEY_MODULE_PONG_AT,
+                        extras != null ? extras.getLong("at", System.currentTimeMillis())
+                                : System.currentTimeMillis());
                 o.put("updated_at", System.currentTimeMillis());
                 out.putBoolean("ok", ConfigStore.save(ctx, o));
             } else if ("clear_detect_request".equals(method)) {

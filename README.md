@@ -1,59 +1,135 @@
 # MergeShade（合并通知栏）
 
-小米平板 **HyperOS 4** 的 LSPosed 模块：在控制中心页面左侧的空白区域，自绘一套通知列表，把「控制中心」和「通知中心」合并到同一页。
+小米平板 **HyperOS 4** 的 LSPosed 模块：在控制中心页面左侧的空白区域自绘一套通知列表，把「控制中心」和「通知中心」合并到同一页；同时提供一个原生 View 实现的 Miuix 风格设置 App，用于权限检测、边距测量和全部功能配置。
 
 - 包名：`com.yxtomasz.mergeshade`
-- 作用域：仅 `com.android.systemui`（见 `scope.list`）
+- 作用域：仅 `com.android.systemui`
 - Xposed API：libxposed 102（`io.github.libxposed:api:102.0.0`）
-- minSdk 29 / compileSdk 36 / Java 17
+- minSdk 29 / compileSdk 36 / targetSdk 36 / Java 17
+
+## 兼容性
+
+模块依赖小米 SystemUI 的 `MiuiNotificationListener`、HyperOS 控制中心插件 `miui.systemui.plugin` 中的 `ControlCenterWindowViewImpl`，以及 MIUI/HyperOS 的 `MiuiMultiWindowUtils.packageSupportFreeform` 等专有接口，因此仅适用于小米系统。
+
+| 系统 | 状态 |
+| --- | --- |
+| HyperOS 4（本机小米平板实机验证） | 可用 |
+| HyperOS 1–3 | 未测试 |
+| MIUI | 慎用（控制中心插件结构不同，可能无法工作） |
+| 非小米 / 非 HyperOS 系统 | 不可用 |
+
+App「使用前准备」页会读取 `ro.mi.os.version.*` / `ro.miui.ui.version.*` 和品牌属性显示上述兼容性检测结果。
 
 ## 功能
 
-- 控制中心左侧常驻通知列表：卡片、分组折叠、组合角标、入场动画
-- 触摸交互：滚动与越界阻尼回弹（miuix Folme 弹簧）、滑删补位、卡片拖动
-- 常驻通知长按菜单：关闭频道通知 / 关闭应用通知 / 更多设置（走系统隐藏 API 真正禁用）
-- 标题栏「全部清除」、历史通知入口
-- 富样式通知（实验性，可在 App 内逐项开关）：按钮、回复输入、大图、播放控件、进度条、多行（Inbox）、聊天消息（Messaging）
-- 位置配置驱动（左/右边距、顶边距，横竖屏分开），App 可一键重启 SystemUI 生效
+### 控制中心通知层
+- 控制中心左侧常驻通知列表：卡片、分组折叠、组合角标、入场动画、标题栏「全部清除」、历史通知入口
+- 触摸交互：滚动、越界拖动阻尼与带初速度的弹簧回弹、滑删补位、卡片拖动、长按管理菜单
+- 长按管理圆片（等宽等距）：
+  - 关闭频道通知 / 关闭应用通知（走系统隐藏 API）
+  - **小窗打开**：解析通知 contentIntent 目标包，通过 `MiuiMultiWindowUtils.packageSupportFreeform` 判断能力；只有目标确实支持 freeform 时才显示
+  - 更多设置
+- 点击通知：发送 `contentIntent`；带 `Notification.FLAG_AUTO_CANCEL` 的通知自动从列表清除
+- 带按钮通知：真实 `PendingIntent`；点击普通按钮不收起控制中心，应用更新/清除通知后卡片原位刷新
+- 回复通知：`RemoteInput` 输入框，真实通知实测可回复；由回复图标展开时自动弹软键盘，长按展开时不自动弹；键盘出现时卡片底边跟随，收起后回到原位置
+- 实时进度条：同一通知进度更新原位刷新
+- IM 头像消息（带 `largeIcon`）：支持三种显示方式——不显示（普通应用图标）/ APP 图标位置（圆形头像 + 右下角应用小图标）/ 右侧（左侧普通图标、时间下方圆角方形头像）
+- 富样式开关现状：
+  - 已实现并默认开启：**按钮通知、回复通知、进度条通知**
+  - 未实现（App 内标注「（未实现）」、开关强制关闭并灰显不可修改）：图片通知、播放控件通知、多行通知（Inbox）、聊天消息（Messaging）
+- 底部上滑退出策略（`bottom_exit_only_at_bottom`，默认 true）：手势开始时列表未滑到底时本次不退出，只滚动；已在底部或列表本来就短时才执行原底部越界退出
 
-## 环境要求
+### 越界回弹
+- 通知列表（`BounceScrollView` 普通模式）：拖动位移 = 手指越界距离 × `overscroll_drag_factor`（默认系统原生 `rubberBandFactor = 0.40`，可在 App 调 0.20–0.80）；松手使用临界/近临界二阶弹簧，参数默认来自系统 `overScrollConfig`（damping 0.95 / response 0.35s）
+- App 全部页面（权限检测 / 边距引导 / 主设置）复刻 KernelSU 管理器所用 Miuix `overScrollVertical` 物理：
+  - 拖动阻尼曲线 `range × (x − x² + x³/3)`，`x = min(|越界距离| / 视口高度, 1)`，单侧最大约视口高度 1/3
+  - 松手为临界阻尼弹簧（ζ=1），普通初速周期 0.4s，初速 `> 5000 px/s` 时 0.55s
+  - 初速来自手指速度或惯性滚动撞边时的瞬时速度；帧步长限制 1–16ms
+- 主设置页提供「回弹预览」：与通知列表同一套 `BounceScrollView` 和可调阻尼系数，拖动滑条立即生效，不必先重启
 
-- 小米平板 + HyperOS 4（控制中心为 `miui.systemui.plugin` 插件里的 `ControlCenterWindowViewImpl` 布局）
-- 已安装 LSPosed（Zygisk），并把本模块作用域勾选 `com.android.systemui` 后重启 SystemUI
+### HyperOS / Miuix 风格 App
+- 原生 View 实现，无 Compose/Miuix 运行时依赖；按 Miuix 源码对齐交互和视觉
+- 深色：黑底 + 深灰卡片；浅色：浅灰背景 + 白色卡片；仅控件使用蓝色，状态徽章用绿/黄/红，不出现彩色正文
+- 顶部标题栏：
+  - 半透明渐变 + 毛玻璃快照模糊：内容滚到标题栏下方时，顶部完整模糊并向下渐变恢复清晰；主题色 scrim 保证标题可读
+  - 滚动联动折叠标题：大标题按 `1 − clamp(collapsedFraction × 3, 0, 1)` 淡出，完全消失后顶部居中小标题才以临界阻尼弹簧淡入/上移出现；收起沿同一路径反向返回
+- 右上角重启入口：仅显示 Android 自带圆形刷新图标（`ic_popup_sync`），无圆形底色
+  - 展开卡片为 Miuix 参考风格：大圆角、加亮描边、阴影、图标 + 标题 + 副标题，无右侧小箭头
+  - 整张卡片缩小到 70% 显示；从右上角图标位置缩放、平移、渐显展开，320ms 三次贝塞尔非线性动画；点击外部 / 返回键 / 选项时沿原路径原速反向收起
+  - 选项：重启 SystemUI / 重启系统（模块在 SystemUI 进程内处理，无需 App 端 root）
+- 权限检测页（开始使用）：
+  - 检测 LSPosed 激活、作用域勾选（通过 `ACTION_PING` 让 SystemUI 内模块回写 `module_pong_at` 验证）、HyperOS/MIUI 版本
+  - **不再申请或检测 root**；全部检测通过后底部出现「继续」
+- 边距引导页：
+  - 01 自动检测边距：无需 root，点击后按提示横/竖屏各展开一次控制中心；每识别到一个方向分别弹出「横屏边距识别成功」/「竖屏边距识别成功」Toast；两个方向完成后延迟提示并 3 秒后自动重启 SystemUI
+  - 旋转屏幕不会重置当前页面或中断检测（Activity 声明 `configChanges`）
+  - 02 导入配置文件：系统文件选择器导入 JSON
+  - 03 当前配置并开始使用：六项边距齐全后可点「开始使用」，**只进入主设置页，不再自动重启 SystemUI**
+- 主设置页：
+  - 六项边距为可编辑数字框，标题直接显示允许范围（按设备短边自适应）：左边距 `1–短边/5`、上边距 `1–短边/2`、磁贴上边距 `1–短边×3/4`（本机短边 2136px 时为 1–427 / 1–1068 / 1–1602）
+  - 失去输入焦点或点击其他位置时自动保存；超出范围自动钳制到最小/最大值；空值或非数字恢复旧值
+  - 交互与外观：折叠标题栏常显、长按显示 APP 名、底部上滑退出策略、越界拖动阻尼（12dp 加粗轨道 + 26dp 滑块，56dp 触控高度）、IM 头像显示方式分段选择
+  - 通知样式：3 个可用开关 + 4 个未实现灰显开关
+  - 配置文件：导入 JSON / 导出 JSON 到系统 Download 文件夹（MediaStore，无需存储权限）
+  - 所有可修改项保存在应用私有 `files/mergeshade_config.json`
 
-## 目录结构
+### 边距检测与磁贴对齐（无需 Root）
+App 发起检测后，SystemUI 模块在面板完全展开时测量：
+
+| 项目 | 含义 |
+| --- | --- |
+| `right_margin_*` | 原生右侧控制中心卡片右边距，同时决定通知层左缘/宽度 |
+| `top_margin_*` | 通知列表顶部 Y，使通知标题中心与原生日期文本中心对齐 |
+| `tile_top_margin_*` | 原生 `main_panel` 第一块磁贴上边距目标，对齐第一个顶层通知块顶部 |
+
+磁贴对齐稳定性处理：
+- 只在 `panelAppearance && lastExpansion >= 0.999` 的完全展开态、且同一 `baseTop` 连续两次测量一致时才应用一次 `main_panel.setTranslationY`
+- 展开动画/慢速拖拽途中不写入，避免把动画中的 `baseTop`（例如 577/601）当作静止值产生 -250px 级错误位移
+- 每次展开锁定后不再反复调整，避免回弹/展开结束后的小跳动
+- 分组通知标题存在时，使用顶层通知块顶部（稳定为 331）作为参照，而不是被标题行下推的摘要卡顶部（433）
+
+## 项目结构
 
 ```
 MergeShade/
-├── build.gradle              根构建脚本：只声明 Android Gradle Plugin 8.10.1
+├── build.gradle              根构建脚本：Android Gradle Plugin 8.10.1
 ├── settings.gradle           工程设置：rootProject.name = MergeShade，包含 :app
-├── gradle.properties         Gradle 属性：JVM 参数、JDK 17 路径、androidx 开关
-├── .gitignore                忽略 build/、.gradle/、.idea/、local.properties 等
-└── app/                      唯一的 Gradle 模块（LSPosed 模块本体）
-    ├── build.gradle          应用配置：包名、SDK 版本、libxposed 编译依赖
+├── gradle.properties         Gradle JVM 参数与 AndroidX 开关
+├── .gitignore                忽略 build/、.gradle/、.idea/、local.properties
+├── README.md                 项目说明、目录结构、文件职责、配置字段、构建方式
+└── app/                      唯一的 Gradle 模块（LSPosed 模块本体 + 设置 App）
+    ├── build.gradle          包名、SDK 版本、libxposed 编译依赖
+    ├── README.md             app 模块目录与产物说明
     └── src/main/
-        ├── AndroidManifest.xml               声明 MainActivity 与 ConfigProvider
-        ├── java/com/yxtomasz/mergeshade/     全部 Java 源码（12 个类，见下表）
+        ├── AndroidManifest.xml               声明 MainActivity（含 configChanges）与 ConfigProvider
+        ├── java/com/yxtomasz/mergeshade/     全部 Java 源码（18 个类，见下表）与源码包 README
         ├── res/values/strings.xml            应用名与模块描述文案
-        └── resources/META-INF/xposed/        Xposed 模块元数据（入口/属性/作用域）
+        └── resources/META-INF/xposed/        Xposed 元数据（入口/属性/作用域/说明）
 ```
 
 ### Java 源码（`app/src/main/java/com/yxtomasz/mergeshade/`）
 
 | 文件 | 说明 |
 | --- | --- |
-| `MergeShadeModule.java` | Xposed 入口。Hook `MiuiNotificationListener` 拿通知监听器实例，监视插件 ClassLoader，在 `ControlCenterWindowViewImpl.onAttachedToWindow` 时挂载通知层 |
-| `OverlayController.java` | 把通知列表挂进控制中心窗口左侧，跟随窗口尺寸更新宽高，定时从 DataStore 刷新数据 |
-| `NotificationOverlayView.java` | 核心 UI（最大文件）：卡片渲染、分组折叠、触摸/滚动/拖拽/滑删、长按管理菜单、富样式正文与动作区 |
-| `DataStore.java` | 通知数据源：经系统通知监听器读取活跃通知，执行点击/清除/忽略，`fireAction` 触发通知按钮与 RemoteInput 回复 |
-| `BounceScrollView.java` | 通知列表滚动容器：越界跟手位移（阻尼饱和映射），松手用 miuix Folme 弹簧动画回弹 |
-| `MainActivity.java` | App 设置界面：配置文件初始化、边距检测、折叠标题/应用名开关、7 个富样式实验开关、重启 SystemUI 按钮 |
-| `ConfigStore.java` | App 进程内读写 `files/mergeshade_config.json`（版本 2，含边距与全部开关字段） |
-| `ConfigProvider.java` | ContentProvider（`com.yxtomasz.mergeshade.config`）：给 SystemUI 进程提供配置读写与边距检测回写通道 |
-| `ConfigBridge.java` | SystemUI 进程侧的配置访问封装：启动时读一次配置并固定使用；含「请求边距检测」「重启 SystemUI」广播 action |
-| `ChevronView.java` | 分组折叠箭头（自绘，展开时旋转 180°） |
-| `HistoryIconView.java` | 标题栏「历史通知」小图标（自绘） |
-| `PillIconView.java` | 长按菜单圆片图标：铃铛带斜杠（关闭）、三点（更多设置）、铃铛+六边形（设置） |
+| `MergeShadeModule.java` | Xposed 入口。Hook `MiuiNotificationListener`、监视插件 ClassLoader；在 `ControlCenterWindowViewImpl` 挂载时启动控制层；监听器连接时提前注册 `ACTION_PING`/重启广播接收器，使 SystemUI 重启后无需先展开控制中心即可完成权限探测 |
+| `OverlayController.java` | 控制中心通知层的挂载、布局跟随、启动配置固定、边距检测与 Toast 时间戳回写、磁贴稳定对齐、管理态外部触摸拦截、重启/探测广播处理 |
+| `NotificationOverlayView.java` | 通知层核心 UI（最大文件）：卡片渲染、分组折叠、滚动/拖拽/滑删、长按管理菜单、富样式正文与动作区、回复键盘跟随 |
+| `DataStore.java` | 通知数据源：经通知监听器读取活跃通知，点击/清除/忽略，`fireAction` 触发按钮与 RemoteInput 回复 |
+| `BounceScrollView.java` | 滚动 & 越界回弹容器。普通模式：可调线性拖动阻尼 + 自写弹簧（原生 damping/response 参数，可调拖动系数）；Miuix 页面模式：`overScrollVertical` 阻尼曲线、临界阻尼弹簧（0.4s/高初速 0.55s）、初速处理，供 App 各页面使用 |
+| `MainActivity.java` | App 三页流程与全部设置：权限检测、非 root 边距引导（逐方向 Toast、自动重启）、可编辑边距框与范围钳制、导入/导出、Miuix 折叠标题与渐变模糊、重启菜单展开/收起动画、深色/浅色切换 |
+| `UiKit.java` | 原生 Miuix/HyperOS 风格基础：按系统深/浅色配置主题色、dp、圆角/描边 drawable、标题/副标题/卡片/按钮/徽章/配置行/分割线辅助 |
+| `HyperSwitch.java` | 自绘胶囊开关（160ms 滑块动画，支持禁用灰显） |
+| `GradientBlurView.java` | 顶部渐变模糊层：内容快照缩小、三次横纵盒式模糊、DST_IN 垂直 alpha 遮罩 + 主题 scrim；随滚动/回弹刷新，兼容 minSdk 29 |
+| `ConfigStore.java` | App 进程内读写 `files/mergeshade_config.json`（默认值、合并加载、原子写入、未实现富样式强制关闭） |
+| `ConfigProvider.java` | ContentProvider（authority `com.yxtomasz.mergeshade.config`）：get_config、set_margins（含方向完成时间戳）、mark_module_pong 等 |
+| `ConfigBridge.java` | SystemUI 侧配置桥：启动 fetch、保存边距、markPong；广播 action：请求检测、重启 SystemUI、重启系统、PING |
+| `AvatarView.java` | IM 通知头像自绘/裁剪视图（圆形与圆角方形两种，largeIcon 居中裁剪） |
+| `ChevronView.java` | 分组折叠箭头（展开旋转 180°） |
+| `ExpandArrowView.java` | 按钮通知卡片右下角展开 V 箭头 |
+| `ReplyIconView.java` | 回复通知卡片右下角回复图标 |
+| `PillIconView.java` | 长按管理圆片图标（关闭频道/关闭应用/更多设置等；小窗图标改由 `NotificationOverlayView` 用 GradientDrawable 绘制） |
+| `HistoryIconView.java` | 标题栏历史通知图标 |
+| `README.md` | 本源码包的分层与类职责简表 |
 
 ### Xposed 元数据（`app/src/main/resources/META-INF/xposed/`）
 
@@ -62,32 +138,47 @@ MergeShade/
 | `java_init.list` | 模块入口类：`com.yxtomasz.mergeshade.MergeShadeModule` |
 | `module.prop` | `minApiVersion/targetApiVersion=102`、`staticScope=false`、`exceptionMode=protective` |
 | `scope.list` | 作用域：`com.android.systemui` |
+| `README.md` | 上述元数据字段说明 |
 
 ## 构建与安装
 
+需要 JDK 17、Android SDK 36、Gradle 8.11.x：
+
 ```bash
-# 需要 JDK 17 与 Gradle 8.11.x（本机路径写在 gradle.properties 的 org.gradle.java.home）
+# 可通过 JAVA_HOME 或本机 ~/.gradle/gradle.properties 指定 JDK 17
 gradle assembleDebug
 
 # 产物：app/build/outputs/apk/debug/app-debug.apk
 adb install -r app/build/outputs/apk/debug/app-debug.apk
-# LSPosed 勾选 com.android.systemui 作用域后，重启 SystemUI 生效
+# LSPosed 中启用模块并把作用域勾选为 com.android.systemui，然后重启 SystemUI
 ```
+
+首次使用 App 的「使用前准备」页会确认 LSPosed 已激活、作用域已勾选；不需要 Root。检测边距时按提示在横屏、竖屏各展开一次控制中心即可。
 
 ## 配置文件
 
-路径：`/data/user/0/com.yxtomasz.mergeshade/files/mergeshade_config.json`（由 App 写入、SystemUI 经 ConfigProvider 读取，重启 SystemUI 后生效）。
+路径：`/data/user/0/com.yxtomasz.mergeshade/files/mergeshade_config.json`（App 写入，SystemUI 启动时经 ConfigProvider 读取并固定；修改后重启 SystemUI 生效）。
 
 | 字段 | 含义 |
 | --- | --- |
-| `right_margin_landscape` / `right_margin_portrait` | 横/竖屏时右侧控制中心卡片的右边距（px） |
-| `top_margin_landscape` / `top_margin_portrait` | 横/竖屏时列表顶边距（px） |
-| `detect_requested` | App 首启置 true，请求 SystemUI 横竖屏各检测一次边距后自动重启 |
-| `show_group_header_always` | 分组标题栏是否常显（false = 仅展开时显示，同原生） |
+| `right_margin_landscape` / `right_margin_portrait` | 横/竖屏原生右侧控制中心卡片的右边距（px），同时决定通知层左缘与宽度 |
+| `top_margin_landscape` / `top_margin_portrait` | 横/竖屏通知列表顶边距（px），标题中心对齐原生日期中心 |
+| `tile_top_margin_landscape` / `tile_top_margin_portrait` | 横/竖屏原生磁贴上边距目标（px）；对齐第一个顶层通知块顶部，由 `main_panel.translationY` 实现 |
+| `overscroll_drag_factor` | 通知列表越界拖动阻尼系数：位移 = 手指越界距离 × 系数；默认 0.40，可调 0.20–0.80，越大越跟手。App 页面回弹使用固定 Miuix 物理，不受此值影响 |
+| `avatar_display_mode` | IM 头像显示方式：0 不显示 / 1 APP图标位置 / 2 右侧（时间下方圆角方形头像） |
+| `detect_requested` | 请求 SystemUI 检测横竖屏边距；App 发起检测时置 true，两个方向完成后模块清除 |
+| `show_group_header_always` | 分组标题栏是否常显（false = 仅展开时显示） |
 | `show_app_name_on_long_press` | 长按管理态标题后是否追加 `[APP名]` |
-| `rich_buttons` / `rich_reply` / `rich_picture` / `rich_media` / `rich_progress` / `rich_inbox` / `rich_messaging` | 富样式 7 个实验开关（按钮/回复/图片/播放控件/进度条/多行/聊天） |
+| `bottom_exit_only_at_bottom` | 底部上滑退出策略：true=手势开始时列表未到底则本次不退出（默认）；false=旧逻辑 |
+| `guide_completed` | 新手指引完成后为 true，App 启动直接进主设置页 |
+| `module_pong_at` | 权限页 PING 时 SystemUI 模块回写的时间戳；用于判断 LSPosed 激活 + 作用域勾选 |
+| `margin_landscape_at` / `margin_portrait_at` | 最近一次横屏/竖屏边距识别成功的时间戳；App 用于逐方向 Toast 和完成判断 |
+| `rich_buttons` / `rich_reply` / `rich_progress` | 已实现的富样式开关：按钮 / 回复 / 进度条（默认 true） |
+| `rich_picture` / `rich_media` / `rich_inbox` / `rich_messaging` | 未实现样式：图片 / 播放控件 / Inbox / Messaging；`ConfigStore.load` 强制 false，App 开关灰显不可改并标注（未实现） |
+| `version` / `app_started` / `app_started_at` / `updated_at` | 配置版本、首次启动标记与时间戳（内部字段） |
 
-## 已知问题
+**配置约定**：任何用户可改的选项/边距都必须写入上述用户配置文件（`ConfigStore`），App UI 只改 JSON；SystemUI 启动时经 `ConfigProvider`/`ConfigBridge` 读取一次并固定使用，修改后重启 SystemUI 生效（页面回弹预览/滑条为即时体验，其余重启生效）。新增选项要同步 `ConfigStore.defaults()/load()`、App 界面、`OverlayController` 启动读取及本 README 字段表。
 
-- 上下滑动动画逻辑仍有 bug（滚动惯性/回弹过渡），待排查。
-- 富样式已实现但尚未用带 `Notification.Action` 的真实通知全面实测（`cmd notification` 发不出带按钮的通知）。
+## 参考与致谢
+- 页面越界回弹与折叠标题行为参考 [compose-miuix-ui/miuix](https://github.com/compose-miuix-ui/miuix) 的 `Overscroll.kt`、`SpringUtils.kt`、`TopAppBar.kt`（Apache-2.0），本项目用 Java 原生 View 重写，不引入 Compose/Miuix 运行时依赖。
+- 顶部重启入口和展开卡片使用 Android 框架自带 `android.R.drawable.ic_popup_sync`、`android.R.drawable.ic_lock_power_off` 图标与原生视图绘制。

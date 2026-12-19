@@ -4,6 +4,7 @@ import android.content.Context;
 import android.graphics.Canvas;
 import android.graphics.Paint;
 import android.graphics.Path;
+import android.graphics.RectF;
 import android.view.View;
 
 /**
@@ -11,11 +12,13 @@ import android.view.View;
  *  - 0 = 关闭（铃铛带斜杠）
  *  - 1 = 更多设置（三个圆点）
  *  - 2 = 通知设置替代用：铃铛右下角一个空心小六边形，六边形中心一个圆点
+ *  - 3 = 小窗打开（空心的微圆角矩形，参考系统“迷你小窗”图标的主体，不带加号和内部小窗）
  */
 final class PillIconView extends View {
     static final int ICON_DISMISS = 0;
     static final int ICON_MORE = 1;
     static final int ICON_SETTINGS_BELL = 2;
+    static final int ICON_SMALL_WINDOW = 3;
 
     private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint fill = new Paint(Paint.ANTI_ALIAS_FLAG);
@@ -41,6 +44,19 @@ final class PillIconView extends View {
         float w = getWidth();
         float h = getHeight();
         if (w <= 0 || h <= 0) return;
+        if (icon == ICON_SMALL_WINDOW) {
+            // 空心的微圆角矩形：仅描边，无内部填充/小窗、无加号。
+            float left = w * 0.25f, top = h * 0.17f, right = w * 0.75f, bottom = h * 0.83f;
+            float radius = w * 0.055f;
+            // 用 addRoundRect + drawPath（与铃铛等描边图标同一绘制方式），确保只画白色边框，
+            // 中间透明露出圆片背景；边框粗细沿用同一个 paint（1.9dp）。
+            paint.setStyle(Paint.Style.STROKE);
+            paint.setColor(0xFFFFFFFF);
+            path.reset();
+            path.addRoundRect(new RectF(left, top, right, bottom), radius, radius, Path.Direction.CW);
+            canvas.drawPath(path, paint);
+            return;
+        }
         if (icon == ICON_MORE) {
             float r = w * 0.055f;
             float cy = h * 0.5f;

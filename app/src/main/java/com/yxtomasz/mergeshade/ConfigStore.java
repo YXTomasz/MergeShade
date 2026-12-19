@@ -23,6 +23,8 @@ import java.nio.charset.StandardCharsets;
  *                             清除该标记并自动重启 SystemUI，启动时读取固定值）
  *   right_margin_landscape    横屏时右侧控制中心卡片的右边距（px），-1 未记录
  *   right_margin_portrait     竖屏时同上，-1 未记录
+ *   tile_top_margin_portrait  竖屏磁贴上边距（px）= 通知列表第一个通知上边缘窗口 Y，-1 未记录
+ *   tile_top_margin_landscape 横屏同上
  *   updated_at                最近一次由控制中心写入的时间
  *
  * 后续若做自定义 UI，直接读写这个 JSON 即可。
@@ -35,11 +37,34 @@ final class ConfigStore {
     static final String KEY_PORTRAIT = "right_margin_portrait";
     static final String KEY_TOP_LANDSCAPE = "top_margin_landscape";
     static final String KEY_TOP_PORTRAIT = "top_margin_portrait";
+    /** 磁贴（右侧控制中心 main_panel 第一块磁贴）上边距：对齐通知列表第一个通知上边缘，横竖屏分开。 */
+    static final String KEY_TILE_TOP_LANDSCAPE = "tile_top_margin_landscape";
+    static final String KEY_TILE_TOP_PORTRAIT = "tile_top_margin_portrait";
     static final String KEY_DETECT_REQUESTED = "detect_requested";
     /** 折叠通知：是否始终显示折叠标题栏（true=现在效果；false=仅展开时显示，同原生）。 */
     static final String KEY_SHOW_GROUP_HEADER_ALWAYS = "show_group_header_always";
     /** 单条通知长按进入管理态时，标题后是否显示 " [APP名]"。 */
     static final String KEY_SHOW_APP_NAME_ON_LONG_PRESS = "show_app_name_on_long_press";
+    /**
+     * 底部上滑退出控制中心策略：true（默认新逻辑）= 手势开始时列表还能继续往下滚则本次手势不触发退出；
+     * false = 原有逻辑（底部越界达到阈值即可退出，不区分手势开始是否已在底部）。
+     */
+    static final String KEY_BOTTOM_EXIT_ONLY_AT_BOTTOM = "bottom_exit_only_at_bottom";
+    /** 越界拖动阻尼系数：通知实际移动距离 = 手指越界距离 × 该值；系统原生 0.4（越大越跟手、抵抗越小）。 */
+    static final String KEY_OVERSCROLL_DRAG_FACTOR = "overscroll_drag_factor";
+    static final double DEFAULT_OVERSCROLL_DRAG_FACTOR = 0.4d;
+    /** 新手引导是否已完成（权限检测 → 获取边距 → 开始使用）。 */
+    static final String KEY_GUIDE_COMPLETED = "guide_completed";
+    /** SystemUI 侧模块对 App 探测广播的最近一次回应时间（毫秒时间戳），用于检测 LSPosed 作用域。 */
+    static final String KEY_MODULE_PONG_AT = "module_pong_at";
+    /** 最近一次横屏 / 竖屏边距检测完成的时间戳（检测成功 Toast 与状态判断用）。 */
+    static final String KEY_MARGIN_LANDSCAPE_AT = "margin_landscape_at";
+    static final String KEY_MARGIN_PORTRAIT_AT = "margin_portrait_at";
+    /** IM 头像显示方式：0=不显示头像（普通应用图标），1=APP 图标位置（大头像+右下角应用角标），2=右侧（时间下方圆角方形头像）。 */
+    static final String KEY_AVATAR_DISPLAY_MODE = "avatar_display_mode";
+    static final int AVATAR_MODE_NONE = 0;
+    static final int AVATAR_MODE_ICON = 1;
+    static final int AVATAR_MODE_RIGHT = 2;
     /** 富样式开关（实验性，各自独立；只在 SystemUI 启动时读取一次）。 */
     static final String KEY_RICH_BUTTON = "rich_buttons";
     static final String KEY_RICH_REPLY = "rich_reply";
@@ -48,7 +73,7 @@ final class ConfigStore {
     static final String KEY_RICH_PROGRESS = "rich_progress";
     static final String KEY_RICH_INBOX = "rich_inbox";
     static final String KEY_RICH_MESSAGING = "rich_messaging";
-    static final int VERSION = 2;
+    static final int VERSION = 3;
 
     private ConfigStore() {
     }
@@ -67,17 +92,26 @@ final class ConfigStore {
             o.put(KEY_DETECT_REQUESTED, false);
             o.put(KEY_SHOW_GROUP_HEADER_ALWAYS, true);
             o.put(KEY_SHOW_APP_NAME_ON_LONG_PRESS, true);
+            o.put(KEY_BOTTOM_EXIT_ONLY_AT_BOTTOM, true);
+            o.put(KEY_OVERSCROLL_DRAG_FACTOR, DEFAULT_OVERSCROLL_DRAG_FACTOR);
+            o.put(KEY_GUIDE_COMPLETED, false);
+            o.put(KEY_MODULE_PONG_AT, 0L);
+            o.put(KEY_MARGIN_LANDSCAPE_AT, 0L);
+            o.put(KEY_MARGIN_PORTRAIT_AT, 0L);
+            o.put(KEY_AVATAR_DISPLAY_MODE, AVATAR_MODE_ICON);
             o.put(KEY_RICH_BUTTON, true);
             o.put(KEY_RICH_REPLY, true);
-            o.put(KEY_RICH_PICTURE, true);
-            o.put(KEY_RICH_MEDIA, true);
+        o.put(KEY_RICH_PICTURE, false);
+        o.put(KEY_RICH_MEDIA, false);
             o.put(KEY_RICH_PROGRESS, true);
-            o.put(KEY_RICH_INBOX, true);
-            o.put(KEY_RICH_MESSAGING, true);
+        o.put(KEY_RICH_INBOX, false);
+        o.put(KEY_RICH_MESSAGING, false);
             o.put(KEY_LANDSCAPE, -1);
             o.put(KEY_PORTRAIT, -1);
             o.put(KEY_TOP_LANDSCAPE, -1);
             o.put(KEY_TOP_PORTRAIT, -1);
+            o.put(KEY_TILE_TOP_LANDSCAPE, -1);
+            o.put(KEY_TILE_TOP_PORTRAIT, -1);
         } catch (Throwable ignored) {
         }
         return o;
@@ -106,15 +140,33 @@ final class ConfigStore {
             if (!o.has(KEY_PORTRAIT)) o.put(KEY_PORTRAIT, -1);
             if (!o.has(KEY_TOP_LANDSCAPE)) o.put(KEY_TOP_LANDSCAPE, -1);
             if (!o.has(KEY_TOP_PORTRAIT)) o.put(KEY_TOP_PORTRAIT, -1);
+            if (!o.has(KEY_TILE_TOP_LANDSCAPE)) o.put(KEY_TILE_TOP_LANDSCAPE, -1);
+            if (!o.has(KEY_TILE_TOP_PORTRAIT)) o.put(KEY_TILE_TOP_PORTRAIT, -1);
             if (!o.has(KEY_SHOW_GROUP_HEADER_ALWAYS)) o.put(KEY_SHOW_GROUP_HEADER_ALWAYS, true);
             if (!o.has(KEY_SHOW_APP_NAME_ON_LONG_PRESS)) o.put(KEY_SHOW_APP_NAME_ON_LONG_PRESS, true);
+            if (!o.has(KEY_BOTTOM_EXIT_ONLY_AT_BOTTOM)) o.put(KEY_BOTTOM_EXIT_ONLY_AT_BOTTOM, true);
+            if (!o.has(KEY_OVERSCROLL_DRAG_FACTOR)) {
+                o.put(KEY_OVERSCROLL_DRAG_FACTOR, DEFAULT_OVERSCROLL_DRAG_FACTOR);
+            }
+            if (!o.has(KEY_GUIDE_COMPLETED)) o.put(KEY_GUIDE_COMPLETED, false);
+            if (!o.has(KEY_MODULE_PONG_AT)) o.put(KEY_MODULE_PONG_AT, 0L);
+            if (!o.has(KEY_MARGIN_LANDSCAPE_AT)) o.put(KEY_MARGIN_LANDSCAPE_AT, 0L);
+            if (!o.has(KEY_MARGIN_PORTRAIT_AT)) o.put(KEY_MARGIN_PORTRAIT_AT, 0L);
+            // 清理已废弃的中间实验键（越界回弹曾用响应时间，后改为拖动阻尼 overscroll_drag_factor）。
+            o.remove("overscroll_response_ms");
+            if (!o.has(KEY_AVATAR_DISPLAY_MODE)) o.put(KEY_AVATAR_DISPLAY_MODE, AVATAR_MODE_ICON);
             if (!o.has(KEY_RICH_BUTTON)) o.put(KEY_RICH_BUTTON, true);
             if (!o.has(KEY_RICH_REPLY)) o.put(KEY_RICH_REPLY, true);
-            if (!o.has(KEY_RICH_PICTURE)) o.put(KEY_RICH_PICTURE, true);
-            if (!o.has(KEY_RICH_MEDIA)) o.put(KEY_RICH_MEDIA, true);
+            if (!o.has(KEY_RICH_PICTURE)) o.put(KEY_RICH_PICTURE, false);
+            if (!o.has(KEY_RICH_MEDIA)) o.put(KEY_RICH_MEDIA, false);
             if (!o.has(KEY_RICH_PROGRESS)) o.put(KEY_RICH_PROGRESS, true);
-            if (!o.has(KEY_RICH_INBOX)) o.put(KEY_RICH_INBOX, true);
-            if (!o.has(KEY_RICH_MESSAGING)) o.put(KEY_RICH_MESSAGING, true);
+            if (!o.has(KEY_RICH_INBOX)) o.put(KEY_RICH_INBOX, false);
+            if (!o.has(KEY_RICH_MESSAGING)) o.put(KEY_RICH_MESSAGING, false);
+            // 图片 / 播放控件 / Inbox / Messaging 尚未实现：强制关闭，旧配置里的 true 也不再生效。
+            o.put(KEY_RICH_PICTURE, false);
+            o.put(KEY_RICH_MEDIA, false);
+            o.put(KEY_RICH_INBOX, false);
+            o.put(KEY_RICH_MESSAGING, false);
         } catch (Throwable ignored) {
         }
         return o;

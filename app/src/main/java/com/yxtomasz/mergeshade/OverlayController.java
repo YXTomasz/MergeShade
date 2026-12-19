@@ -59,6 +59,12 @@ final class OverlayController {
     private volatile boolean showGroupHeaderAlways = true;
     /** 长按通知进入管理态时，标题后是否显示 " [APP名]"（配置项，启动读一次）。 */
     private volatile boolean showAppNameOnLongPress = true;
+    /** 底部退出策略：true=手势开始时未到底部的这次滑动不触发退出；false=原有底部越界即退出。 */
+    private volatile boolean bottomExitOnlyAtBottom = true;
+    /** 越界拖动阻尼系数（通知移动距离 / 手指越界距离），系统默认 0.4；越大越跟手。 */
+    private volatile float overscrollDragFactor = (float) ConfigStore.DEFAULT_OVERSCROLL_DRAG_FACTOR;
+    /** IM 头像显示方式：0=不显示 / 1=APP图标位置 / 2=右侧（启动读一次，改后重启 SystemUI 生效）。 */
+    private volatile int avatarDisplayMode = ConfigStore.AVATAR_MODE_ICON;
     /** 富样式实验开关（启动时读一次配置，固定使用）。 */
     private volatile boolean richButtons = true;
     private volatile boolean richReply = true;
@@ -69,7 +75,10 @@ final class OverlayController {
     private volatile boolean richMessaging = true;
     private int savedMarginLandscape = -1;
     private int savedMarginPortrait = -1;
+    private int savedTileTopLandscape = -1;
+    private int savedTileTopPortrait = -1;
     private int detectMarginRetries;
+    private int detectLayoutRetries;
     private Runnable detectMarginTask;
     private volatile boolean restartScheduled;
     private boolean detectReceiverRegistered;
@@ -86,6 +95,12 @@ final class OverlayController {
     // 启动时从配置文件读到的固定上边距（-1 表示还没固定过：此时才允许做一次对齐并写回）
     private int topMarginLandscape = -1;
     private int topMarginPortrait = -1;
+    /** 磁贴（右侧 main_panel 第一块 big_tile）上边距：对齐通知列表第一个通知上边缘，横竖屏各一份。 */
+    private int tileTopMarginLandscape = -1;
+    private int tileTopMarginPortrait = -1;
+    /** 磁贴对齐稳定检测：连续两次在稳定展开态测到同一 baseTop 才应用并锁定。 */
+    private int tileAlignCandidate = Integer.MIN_VALUE;
+    private boolean tileAlignDone;
     private int lastLayoutW = -1;
     private int lastLayoutH = -1;
 
@@ -114,6 +129,8 @@ final class OverlayController {
             if (w > 0 && h > 0 && (w != lastLayoutW || h != lastLayoutH)) {
                 lastLayoutW = w;
                 lastLayoutH = h;
+                tileAlignCandidate = Integer.MIN_VALUE;
+                tileAlignDone = false;
                 // 仅窗口尺寸/方向变化时更新布局位置（边距始终用启动时固定值，不会被配置改动触发）
                 updateLayout();
                 // 尺寸/方向变化：等布局稳定后重新对齐顶部；待检测时也在此后检测
@@ -174,6 +191,7 @@ final class OverlayController {
             loadConfigAtStartup(wv, ctx);
             registerDetectReceiver(wv, ctx);
             detectMarginRetries = 0;
+            detectLayoutRetries = 0;
             lastLayoutW = -1;
             lastLayoutH = -1;
             int id = 0;
@@ -215,6 +233,11 @@ final class OverlayController {
                 }
 
                 @Override
+                public void onOpenInSmallWindow(DataStore.Item item) {
+                    DataStore.openInSmallWindow(item);
+                }
+
+                @Override
                 public void onDisableChannel(DataStore.Item item) {
                     DataStore.disableChannel(item);
                     scheduleRefresh();
@@ -243,6 +266,9 @@ final class OverlayController {
             });
             overlay.setShowGroupHeaderAlways(showGroupHeaderAlways);
             overlay.setShowAppNameOnLongPress(showAppNameOnLongPress);
+            overlay.setBottomExitOnlyAtBottom(bottomExitOnlyAtBottom);
+            overlay.setOverscrollDragFactor(overscrollDragFactor);
+            overlay.setAvatarDisplayMode(avatarDisplayMode);
             overlay.setRichOptions(richButtons, richReply, richPicture, richMedia, richProgress, richInbox, richMessaging);
             overlay.resetHiddenState();
             panelExpanded = false;
@@ -298,6 +324,11 @@ final class OverlayController {
     void onExpansionChanged(final float expansion) {
         float prev = lastExpansion;
         lastExpansion = expansion;
+        if (panelAppearance && expansion >= 0.999f && prev < 0.999f) {
+            // 展开动画真正结束：等面板稳定后再对齐磁贴，不在仍随手指/弹簧移动时写 translationY。
+            main.removeCallbacks(realignTask);
+            main.postDelayed(realignTask, 260);
+        }
         if (prev >= 0.98f && expansion < 0.95f) {
             Log.i(TAG, "native expansion dropped " + prev + " -> " + expansion);
         }
@@ -307,6 +338,8 @@ final class OverlayController {
     /** 原生面板「出现态」切换（hook 回调，主线程）：true=真正展开显示，false=预拉/收起。 */
     void onAppearanceChanged(final boolean appearing) {
         panelAppearance = appearing;
+        tileAlignCandidate = Integer.MIN_VALUE;
+        tileAlignDone = false;
         Log.i(TAG, "panel appearance=" + appearing);
         if (appearing) {
             main.removeCallbacks(realignTask);
@@ -444,6 +477,7 @@ final class OverlayController {
             updateLayout();
         }
         maybeDetectMargin(wv);
+        applyTileTopMargin(wv);
     }
 
     /** 同步读取一次配置（仅 SystemUI 启动后第一次附加窗口时），此后本进程固定使用缓存值。 */
@@ -464,12 +498,18 @@ final class OverlayController {
             marginPortrait = cfg.optInt(ConfigStore.KEY_PORTRAIT, -1);
             topMarginLandscape = cfg.optInt(ConfigStore.KEY_TOP_LANDSCAPE, -1);
             topMarginPortrait = cfg.optInt(ConfigStore.KEY_TOP_PORTRAIT, -1);
+            tileTopMarginLandscape = cfg.optInt(ConfigStore.KEY_TILE_TOP_LANDSCAPE, -1);
+            tileTopMarginPortrait = cfg.optInt(ConfigStore.KEY_TILE_TOP_PORTRAIT, -1);
             savedMarginLandscape = marginLandscape;
             savedMarginPortrait = marginPortrait;
             // 只在 App 主动发过检测请求时才会进入检测；配置缺值不自动触发
             detectPending = cfg.optBoolean(ConfigStore.KEY_DETECT_REQUESTED, false);
             showGroupHeaderAlways = cfg.optBoolean(ConfigStore.KEY_SHOW_GROUP_HEADER_ALWAYS, true);
             showAppNameOnLongPress = cfg.optBoolean(ConfigStore.KEY_SHOW_APP_NAME_ON_LONG_PRESS, true);
+            bottomExitOnlyAtBottom = cfg.optBoolean(ConfigStore.KEY_BOTTOM_EXIT_ONLY_AT_BOTTOM, true);
+            overscrollDragFactor = (float) cfg.optDouble(ConfigStore.KEY_OVERSCROLL_DRAG_FACTOR,
+                    ConfigStore.DEFAULT_OVERSCROLL_DRAG_FACTOR);
+            avatarDisplayMode = cfg.optInt(ConfigStore.KEY_AVATAR_DISPLAY_MODE, ConfigStore.AVATAR_MODE_ICON);
             richButtons = cfg.optBoolean(ConfigStore.KEY_RICH_BUTTON, true);
             richReply = cfg.optBoolean(ConfigStore.KEY_RICH_REPLY, true);
             richPicture = cfg.optBoolean(ConfigStore.KEY_RICH_PICTURE, true);
@@ -478,7 +518,9 @@ final class OverlayController {
             richInbox = cfg.optBoolean(ConfigStore.KEY_RICH_INBOX, true);
             richMessaging = cfg.optBoolean(ConfigStore.KEY_RICH_MESSAGING, true);
             Log.i(TAG, "startup config fixed: left=" + marginLandscape
-                    + " top=" + topMarginLandscape + " detectPending=" + detectPending
+                    + " top=" + topMarginLandscape
+                    + " tileTop=" + tileTopMarginLandscape + "/" + tileTopMarginPortrait
+                    + " detectPending=" + detectPending
                     + " cost=" + (android.os.SystemClock.uptimeMillis() - t0) + "ms");
         } else {
             Log.w(TAG, "startup config unavailable: fixed fallback, no detection");
@@ -491,15 +533,43 @@ final class OverlayController {
         if (detectReceiverRegistered) return;
         detectReceiverRegistered = true;
         try {
-            View root = wv.getRootView();
-            Context base = root != null ? root.getContext() : ctx;
-            Context app = base.getApplicationContext() != null ? base.getApplicationContext() : base;
+            Context base = ctx;
+            if (wv != null) {
+                View root = wv.getRootView();
+                if (root != null) base = root.getContext();
+            }
+            Context app = null;
+            try {
+                app = base != null ? base.getApplicationContext() : null;
+            } catch (Throwable ignored) {
+                // onListenerConnected 早期的 NotificationListenerService 代理 Context 可能尚未 attach base。
+            }
+            if (app == null) {
+                try {
+                    Class<?> at = Class.forName("android.app.ActivityThread");
+                    java.lang.reflect.Method current = at.getDeclaredMethod("currentApplication");
+                    app = (Context) current.invoke(null);
+                } catch (Throwable ignored) {
+                }
+            }
+            if (app == null) app = base;
             android.content.BroadcastReceiver r = new android.content.BroadcastReceiver() {
                 @Override
                 public void onReceive(Context c, android.content.Intent intent) {
                     if (intent == null) return;
                     if (ConfigBridge.ACTION_DETECT.equals(intent.getAction())) {
                         onDetectRequested();
+                    } else if (ConfigBridge.ACTION_PING.equals(intent.getAction())) {
+                        // 权限页/作用域检测：模块在 SystemUI 内回写 pong 时间戳（证明已激活且在作用域内）。
+                        ConfigBridge.markPong(c, System.currentTimeMillis());
+                    } else if (ConfigBridge.ACTION_REBOOT_SYSTEM.equals(intent.getAction())) {
+                        try {
+                            android.os.PowerManager pm = (android.os.PowerManager)
+                                    c.getSystemService(Context.POWER_SERVICE);
+                            if (pm != null) pm.reboot("mergeshade_restart_system");
+                        } catch (Throwable t) {
+                            Log.e(TAG, "reboot system failed", t);
+                        }
                     } else if (ConfigBridge.ACTION_RESTART_SYSTEMUI.equals(intent.getAction())) {
                         Log.i(TAG, "restart SystemUI requested by app");
                         android.os.Process.killProcess(android.os.Process.myPid());
@@ -510,6 +580,8 @@ final class OverlayController {
             android.content.IntentFilter f = new android.content.IntentFilter();
             f.addAction(ConfigBridge.ACTION_DETECT);
             f.addAction(ConfigBridge.ACTION_RESTART_SYSTEMUI);
+            f.addAction(ConfigBridge.ACTION_PING);
+            f.addAction(ConfigBridge.ACTION_REBOOT_SYSTEM);
             if (android.os.Build.VERSION.SDK_INT >= 33) {
                 app.registerReceiver(r, f, Context.RECEIVER_EXPORTED);
             } else {
@@ -522,14 +594,30 @@ final class OverlayController {
         }
     }
 
+    /**
+     * 在通知监听器已连接时提前注册广播接收器（早于控制中心窗口首次 attach）：
+     * 这样权限检测页的 ACTION_PING、重启菜单在 SystemUI 重启后即可响应，无需先手动展开一次控制中心。
+     */
+    void registerEarlyReceiver(Context ctx) {
+        registerDetectReceiver(null, ctx);
+    }
+
     /** App 首次启动广播：进入待检测（横/竖屏各检测一次），不修改已固定的布局边距。 */
     private void onDetectRequested() {
         if (!startupConfigLoaded) return; // 窗口尚未附加：之后 loadConfigAtStartup 会从配置读到标记
         // App 首次启动会重置配置文件里的边距：本进程沿用启动时的固定值不动，重新记录两个方向
         savedMarginLandscape = -1;
         savedMarginPortrait = -1;
+        savedTileTopLandscape = -1;
+        savedTileTopPortrait = -1;
         detectMarginRetries = 0;
+        detectLayoutRetries = 0;
         restartScheduled = false;
+        // 检测由 App 在前台发起（此时控制中心已收起）：清掉旧进程残留的展开状态，
+        // 防止旋转/收起动画的旧值让测量在面板没有真正展开时触发。
+        lastExpansion = 0f;
+        panelAppearance = false;
+        panelExpanded = false;
         detectPending = true;
         Log.i(TAG, "detect requested by App: pending landscape & portrait (layout stays fixed="
                 + marginLandscape + "/" + marginPortrait + ")");
@@ -548,17 +636,18 @@ final class OverlayController {
 
     /**
      * 首次启动 App 后的边距检测：横屏、竖屏各测一次，只写入配置文件；
-     * 当前 SystemUI 布局保持启动时固定值不变。两个方向都记录后清除标记并重启 SystemUI。
+     * 当前 SystemUI 布局保持启动时固定值不变。两个方向都记录后清除标记；由 App 弹出 toast 并在 3s 后发出重启请求。
      */
     private void maybeDetectMargin(final View wv) {
         if (!detectPending || restartScheduled) return;
-        if (!panelAppearance && !panelExpanded) return;
+        if (!panelAppearance) return;
         if (wv.getWidth() <= 0 || wv.getHeight() <= 0) return;
         // 只在面板完全展开、没有越界跟手时测量（坐标稳定）
         if (lastExpansion < 0.99f) return;
         final boolean landscape = wv.getWidth() >= wv.getHeight();
         final int have = landscape ? savedMarginLandscape : savedMarginPortrait;
-        if (have > 0) {
+        final int haveTileTop = landscape ? savedTileTopLandscape : savedTileTopPortrait;
+        if (have > 0 && haveTileTop > 0) {
             detectMarginRetries = 0;
             return;
         }
@@ -576,13 +665,46 @@ final class OverlayController {
             }
             return;
         }
+        // 先让本进程的固定布局采用刚测到的 left/top，再重排通知层，等布局稳定后测
+        // 「第一张通知卡片顶部」作为磁贴上边距目标。否则首次安装（配置仍为 -1）时会在
+        // fallback 布局上测到错误的目标（例如 160），重启后原生磁贴就会整体上移压住状态栏。
+        boolean fixedChanged = false;
+        if (landscape) {
+            if (marginLandscape != left) { marginLandscape = left; fixedChanged = true; }
+            if (topMarginLandscape != top) { topMarginLandscape = top; fixedChanged = true; }
+        } else {
+            if (marginPortrait != left) { marginPortrait = left; fixedChanged = true; }
+            if (topMarginPortrait != top) { topMarginPortrait = top; fixedChanged = true; }
+        }
+        if (fixedChanged && ++detectLayoutRetries <= 5) {
+            Log.i(TAG, "detect: applied provisional left=" + left + " top=" + top
+                    + " to fixed layout before measuring tileTop");
+            updateLayout();
+            if (detectMarginTask != null) main.removeCallbacks(detectMarginTask);
+            detectMarginTask = () -> maybeDetectMargin(wv);
+            main.postDelayed(detectMarginTask, 450);
+            return;
+        }
+        detectLayoutRetries = 0;
+        int tileTop = measureTileTop(wv);
+        if (tileTop <= 0) {
+            if (++detectMarginRetries <= 8) {
+                if (detectMarginTask != null) main.removeCallbacks(detectMarginTask);
+                detectMarginTask = () -> maybeDetectMargin(wv);
+                main.postDelayed(detectMarginTask, 180);
+            }
+            return;
+        }
         detectMarginRetries = 0;
         if (landscape) savedMarginLandscape = left;
         else savedMarginPortrait = left;
-        final boolean complete = savedMarginLandscape > 0 && savedMarginPortrait > 0;
+        if (landscape) savedTileTopLandscape = tileTop;
+        else savedTileTopPortrait = tileTop;
+        final boolean complete = savedMarginLandscape > 0 && savedMarginPortrait > 0
+                && savedTileTopLandscape > 0 && savedTileTopPortrait > 0;
         if (complete) restartScheduled = true;
         Log.i(TAG, "detected margins (" + (landscape ? "landscape" : "portrait") + ") left=" + left
-                + " top=" + top + " maxRight=" + maxRight + " w=" + w
+                + " top=" + top + " tileTop=" + tileTop + " maxRight=" + maxRight + " w=" + w
                 + " (saved only; current layout fixed " + marginLandscape + "/" + topMarginLandscape + ")");
         final Context appCtx;
         try {
@@ -592,14 +714,14 @@ final class OverlayController {
             if (complete) restartScheduled = false;
             return;
         }
-        final int fLeft = left, fTop = top;
+        final int fLeft = left, fTop = top, fTileTop = tileTop;
         configIO.execute(() -> {
-            boolean ok = ConfigBridge.saveMargins(appCtx, landscape, fLeft, fTop, complete);
+            boolean ok = ConfigBridge.saveMargins(appCtx, landscape, fLeft, fTop, fTileTop, complete);
             Log.i(TAG, "save margins (" + (landscape ? "landscape" : "portrait")
-                    + ") left=" + fLeft + " top=" + fTop + " clearDetect=" + complete + " to config: " + ok);
+                    + ") left=" + fLeft + " top=" + fTop + " tileTop=" + fTileTop
+                    + " clearDetect=" + complete + " to config: " + ok);
             if (complete && ok) {
-                Log.i(TAG, "both directions detected, restarting SystemUI shortly");
-                main.postDelayed(OverlayController.this::restartSystemUi, 900);
+                Log.i(TAG, "both directions detected and saved; waiting for App to restart SystemUI after its 3s toast");
             }
         });
     }
@@ -638,6 +760,104 @@ final class OverlayController {
         } catch (Throwable t) {
             Log.w(TAG, "measureTopMargin failed", t);
             return -1;
+        }
+    }
+
+    /**
+     * 测磁贴上边距：通知列表第一张可见通知卡片的上边缘窗口 Y（px）。
+     * 该值写入横向/竖向各自的 tile_top_margin_*；SystemUI 下次启动后由 applyTileTopMargin 让
+     * 右侧 main_panel 第一块磁贴的上边缘对齐同一高度。
+     */
+    private int measureTileTop(View wv) {
+        try {
+            NotificationOverlayView ov = overlay;
+            if (ov == null) return -1;
+            // 用「第一个顶层通知块」的顶部而不是里面第一张摘要卡/展开卡：
+            // 分组通知带标题行时，摘要卡会额外下移约 100px；之前按卡片顶部测会得到 433 而不是 331，
+            // 导致原生右侧磁贴被 main_panel.setTranslationY 向下推，出现整块磁贴异常位移。
+            // 顶层块的顶部位置不随分组折叠/展开和通知数量变化，才是稳定的上边距参照。
+            int y = ov.getFirstCardTopContentWindowY();
+            if (y <= 0 || y >= wv.getHeight()) return -1;
+            Log.i(TAG, "measureTileTop firstListBlockTop=" + y
+                    + " landscape=" + (wv.getWidth() >= wv.getHeight()));
+            return y;
+        } catch (Throwable t) {
+            Log.w(TAG, "measureTileTop failed", t);
+            return -1;
+        }
+    }
+
+    /**
+     * 应用磁贴上边距：启动时从配置读到的 tileTopMarginLandscape/Portrait 是绝对窗口 Y。
+     * 用 main_panel 第一块可见磁贴当前未平移的顶部 Y 计算 translationY，使第一块磁贴上边距 = 配置值。
+     * 不改 RecyclerView 布局/滚动，因此不影响原生磁贴滑动和点击。
+     */
+    private void applyTileTopMargin(View wv) {
+        if (wv == null) return;
+        try {
+            boolean landscape = wv.getWidth() >= wv.getHeight();
+            int target = landscape ? tileTopMarginLandscape : tileTopMarginPortrait;
+            NotificationOverlayView ovRef = overlay;
+            if (ovRef != null) {
+                Log.i(TAG, "tileTop reference listBlockTop=" + ovRef.getFirstCardTopContentWindowY()
+                        + " firstCardTop=" + ovRef.getFirstNotificationTopWindowY()
+                        + " landscape=" + landscape + " target=" + target);
+            }
+            if (target <= 0) return;
+            // 关键保护：慢速拖拽展开时原生 main_panel 仍在窗口里移动，baseTop 会从 348 变成
+            // 584/620，若立刻写 translationY=target-baseTop 会得到 -250~-300 的大位移并留在
+            // 屏幕上（越界拖得越久越明显）。只允许完全展开态测量，并且同一 baseTop 连续两次
+            // 出现（稳定）才应用一次；本次展开锁定后不再反复调整，避免回弹结束的小跳动。
+            if (!panelAppearance || lastExpansion < 0.999f || tileAlignDone) return;
+            View panel = findMainPanel(wv);
+            if (!(panel instanceof ViewGroup)) return;
+            ViewGroup vg = (ViewGroup) panel;
+            View first = null;
+            for (int i = 0; i < vg.getChildCount(); i++) {
+                View c = vg.getChildAt(i);
+                if (c.getHeight() > 0 && c.getVisibility() == View.VISIBLE) {
+                    first = c;
+                    break;
+                }
+            }
+            if (first == null) return;
+            int[] loc = new int[2];
+            first.getLocationInWindow(loc);
+            float cur = panel.getTranslationY();
+            int baseTop = loc[1] - Math.round(cur);
+            if (baseTop != tileAlignCandidate) {
+                tileAlignCandidate = baseTop;
+                main.removeCallbacks(realignTask);
+                main.postDelayed(realignTask, 260);
+                Log.i(TAG, "tile top align waiting stable: baseTop=" + baseTop
+                        + " target=" + target + " landscape=" + landscape);
+                return;
+            }
+            float wanted = target - baseTop;
+            if (Math.abs(cur - wanted) > 0.5f) {
+                panel.setTranslationY(wanted);
+                Log.i(TAG, "tile top align landscape=" + landscape + " baseTop=" + baseTop
+                        + " target=" + target + " translationY=" + wanted);
+            }
+            tileAlignDone = true;
+        } catch (Throwable t) {
+            Log.w(TAG, "applyTileTopMargin failed", t);
+        }
+    }
+
+    private View findMainPanel(View wv) {
+        try {
+            Context ctx = wv.getContext();
+            int panelId = ctx.getResources().getIdentifier("main_panel", "id", PLUGIN_PKG);
+            if (panelId == 0) return null;
+            View panel = panelContainer != null ? panelContainer.findViewById(panelId) : null;
+            if (panel == null) {
+                View root = wv.getRootView();
+                panel = root != null ? root.findViewById(panelId) : null;
+            }
+            return panel;
+        } catch (Throwable t) {
+            return null;
         }
     }
 
@@ -691,14 +911,7 @@ final class OverlayController {
     /** 右侧面板 main_panel 可见子视图的最右边缘（相对 wv 左边）。仅首次检测时调用一次。 */
     private int findPanelMaxRight(View wv) {
         try {
-            Context ctx = wv.getContext();
-            int panelId = ctx.getResources().getIdentifier("main_panel", "id", PLUGIN_PKG);
-            View panel = panelContainer != null && panelId != 0
-                    ? panelContainer.findViewById(panelId) : null;
-            if (panel == null && panelId != 0) {
-                View root = wv.getRootView();
-                panel = root != null ? root.findViewById(panelId) : null;
-            }
+            View panel = findMainPanel(wv);
             if (!(panel instanceof ViewGroup)) return -1;
             ViewGroup vg = (ViewGroup) panel;
             // 用布局坐标（getLeft/getRight 链，不含动画 translation/scale）：

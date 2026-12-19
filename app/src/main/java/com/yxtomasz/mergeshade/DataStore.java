@@ -1,7 +1,9 @@
 package com.yxtomasz.mergeshade;
 
 import android.app.Notification;
+import android.app.PendingIntent;
 import android.content.Context;
+import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.graphics.drawable.Drawable;
 import android.os.Build;
@@ -29,6 +31,7 @@ final class DataStore {
     private static final String EXTRA_PROGRESS_INDETERMINATE = "android.progressIndeterminate";
     private static final String EXTRA_PICTURE = "android.picture";
     private static final String EXTRA_LARGE_ICON = "android.largeIcon";
+    private static final String EXTRA_LARGE_ICON_BIG = "android.largeIcon.big";
     private static final String EXTRA_TEXT_LINES = "android.textLines";
     private static final String EXTRA_MESSAGES = "android.messages";
     private static final String EXTRA_HAS_REMOTE_INPUT = "android.hasRemoteInput";
@@ -43,6 +46,8 @@ final class DataStore {
         String key;
         String pkg;
         String appLabel;
+        /** 通知 category（IM 消息通常为 android.category.msg）。 */
+        String category;
         String title;
         String text;
         long time;
@@ -192,6 +197,7 @@ final class DataStore {
     /** 从 Notification 里提取富样式数据（按钮/图片/回复/进度/媒体/多行）。 */
     private static void fillRich(Item item, Notification n, Bundle ex) {
         try {
+            item.category = n.category;
             item.contentView = n.contentView;
             item.bigContentView = n.bigContentView;
             CharSequence bt = ex.getCharSequence(EXTRA_TITLE_BIG);
@@ -212,9 +218,12 @@ final class DataStore {
                         }
                     }
                 }
-                sig.append('|').append(ex.getInt(EXTRA_PROGRESS, -1))
-                        .append('/').append(ex.getInt(EXTRA_PROGRESS_MAX, -1))
-                        .append('/').append(ex.getBoolean(EXTRA_PROGRESS_INDETERMINATE, false));
+                // 只把“是否显示进度条”纳入结构签名；当前值/最大值/确定态属于实时内容，
+                // 由 NotificationOverlayView 原位刷新，不能因为进度数字变化就重建整张列表。
+                int pv0 = ex.getInt(EXTRA_PROGRESS, -1);
+                int pm0 = ex.getInt(EXTRA_PROGRESS_MAX, 0);
+                boolean ind0 = ex.getBoolean(EXTRA_PROGRESS_INDETERMINATE, false);
+                sig.append("|prog=").append(pv0 >= 0 && (pm0 > 0 || ind0));
                 CharSequence[] ls0 = ex.getCharSequenceArray(EXTRA_TEXT_LINES);
                 sig.append('|').append(ls0 == null ? 0 : ls0.length);
                 if (ls0 != null) for (CharSequence c : ls0) sig.append(c).append('\n');
@@ -222,15 +231,26 @@ final class DataStore {
                 sig.append('|').append(ex.get(EXTRA_MESSAGES) != null);
                 Object p0 = ex.get(EXTRA_PICTURE);
                 if (p0 instanceof android.graphics.Bitmap) sig.append(((android.graphics.Bitmap) p0).getGenerationId());
+                // 头像（大图标）变化时需要重建，才能把新头像换到主图标位；generationId 能感知 Bitmap 被改写。
+                Object li0 = ex.get(EXTRA_LARGE_ICON_BIG);
+                if (li0 == null) li0 = ex.get(EXTRA_LARGE_ICON);
+                sig.append("|li=");
+                if (li0 instanceof android.graphics.Bitmap) {
+                    sig.append(((android.graphics.Bitmap) li0).getGenerationId());
+                } else if (li0 != null) {
+                    sig.append(li0.getClass().getName()).append('@').append(System.identityHashCode(li0));
+                }
+                sig.append("|cat=").append(n.category);
                 item.styleSig = sig.toString();
             }
             CharSequence tpl = ex.getCharSequence(EXTRA_TEMPLATE);
             item.template = tpl != null ? tpl.toString() : "";
             item.progressMax = ex.getInt(EXTRA_PROGRESS_MAX, 0);
             item.progress = ex.getInt(EXTRA_PROGRESS, 0);
-            item.progressIndeterminate = ex.getBoolean(EXTRA_PROGRESS_INDETERMINATE, false)
-                    || (ex.containsKey(EXTRA_PROGRESS_MAX)
-                        && item.progressMax == 0 && ex.containsKey(EXTRA_PROGRESS));
+            // 与原生 handleProgressBar 一致：hasProgress = progressMax != 0 || indeterminate。
+            // 不少应用会带 progress=0/progressMax=0/indeterminate=false 的占位 extras，
+            // 这种不能当成不确定进度条（否则 QQ 等普通通知底部会多出一根假进度条）。
+            item.progressIndeterminate = ex.getBoolean(EXTRA_PROGRESS_INDETERMINATE, false);
             if (!ex.containsKey(EXTRA_PROGRESS)) {
                 item.progress = -1;
                 item.progressMax = 0;
@@ -238,15 +258,20 @@ final class DataStore {
             // 图片
             Object pic = ex.get(EXTRA_PICTURE);
             if (pic instanceof android.graphics.Bitmap) item.bigPicture = (android.graphics.Bitmap) pic;
-            if (ex.containsKey(EXTRA_LARGE_ICON)) {
-                Object li = ex.get(EXTRA_LARGE_ICON);
+            // 优先取展开态大图标（android.largeIcon.big）；原生通知右侧头像/大图多来自这里。
+            Object li = ex.get(EXTRA_LARGE_ICON_BIG);
+            if (li == null) li = ex.get(EXTRA_LARGE_ICON);
+            if (li != null) {
                 if (li instanceof android.graphics.Bitmap) item.largeIcon = (android.graphics.Bitmap) li;
                 else if (li instanceof android.graphics.drawable.Icon) {
                     try {
                         Context cx = context;
-                        if (cx != null) item.largeIcon = ((android.graphics.drawable.Icon) li).loadDrawable(cx) instanceof
-                                android.graphics.drawable.BitmapDrawable
-                                ? ((android.graphics.drawable.BitmapDrawable) ((android.graphics.drawable.Icon) li).loadDrawable(cx)).getBitmap() : null;
+                        if (cx != null) {
+                            Drawable dw = ((android.graphics.drawable.Icon) li).loadDrawable(cx);
+                            if (dw instanceof android.graphics.drawable.BitmapDrawable) {
+                                item.largeIcon = ((android.graphics.drawable.BitmapDrawable) dw).getBitmap();
+                            }
+                        }
                     } catch (Throwable ignored) {
                     }
                 }
@@ -312,6 +337,7 @@ final class DataStore {
                 item.mediaText = item.text;
             }
             Log.i(TAG, "rich " + item.key + " tpl=" + item.template
+                    + " cat=" + n.category + " largeIcon=" + (item.largeIcon != null)
                     + " actions=" + (item.actions == null ? 0 : item.actions.size())
                     + " reply=" + item.hasReply + " big=" + (item.bigPicture != null)
                     + " prog=" + item.progress + "/" + item.progressMax
@@ -343,6 +369,9 @@ final class DataStore {
         try {
             Notification n = item.sbn.getNotification();
             android.app.PendingIntent pi = n.contentIntent;
+            Log.i(TAG, "open notification key=" + item.key + " pkg=" + item.pkg
+                    + " flags=0x" + Integer.toHexString(n.flags)
+                    + " autoCancel=" + ((n.flags & Notification.FLAG_AUTO_CANCEL) != 0));
             if (pi != null) {
                 // SystemUI 处于后台态直接 PendingIntent.send() 会被 Android 14+ 的
                 // 后台 Activity 启动限制（BAL）拦截：需显式用 ActivityOptions 标记允许。
@@ -369,27 +398,200 @@ final class DataStore {
         } catch (Throwable t) {
             Log.e(TAG, "contentIntent.send failed", t);
         }
+        // 复刻原生「点击自动清除」：直接 send contentIntent 绕过了系统通知点击处理，
+        // 需要自己按 Notification.FLAG_AUTO_CANCEL 取消通知（如应用商店的下载/更新通知）。
+        try {
+            Notification n = item.sbn == null ? null : item.sbn.getNotification();
+            if (n != null && (n.flags & Notification.FLAG_AUTO_CANCEL) != 0) cancel(item);
+        } catch (Throwable t) {
+            Log.w(TAG, "auto-cancel notification failed", t);
+        }
         collapsePanels();
     }
 
-    /** 点击通知按钮：有 RemoteInput 的走回复流程（由调用方弹输入框），否则直接发 action 的 PendingIntent。 */
-    static void fireAction(Item item, Item.ActionInfo ai, android.app.RemoteInput[] inputs, String replyText) {
+    /**
+     * 该通知的目标是否真的能用小窗打开。
+     * 优先用 MIUI/HyperOS 框架的 {@code MiuiMultiWindowUtils.packageSupportFreeform(Context, pkg)}
+     * （内部会检查 freeform 黑名单、Activity resizeable 能力、横屏游戏/异常窗口策略等）。
+     * 关键：目标包要从 contentIntent 解析（比如 Android 系统通知虽然来自 "android"，
+     * 但打开目标是 com.android.settings，设置并不支持小窗，不能按通知包名判断）。
+     */
+    static boolean canOpenInSmallWindow(Item item) {
+        if (item == null) return false;
+        Context ctx = context;
+        if (ctx == null) return false;
+        String targetPkg = resolveSmallWindowTargetPackage(ctx, item);
+        if (targetPkg == null || targetPkg.isEmpty()) return false;
+        try {
+            Class<?> cls = Class.forName("android.util.MiuiMultiWindowUtils");
+            java.lang.reflect.Method m = cls.getMethod("packageSupportFreeform", Context.class, String.class);
+            Object r = m.invoke(null, ctx, targetPkg);
+            boolean ok = Boolean.TRUE.equals(r);
+            Log.i(TAG, "smallWindow capability notifyPkg=" + item.pkg + " target=" + targetPkg + " support=" + ok);
+            return ok;
+        } catch (Throwable t) {
+            Log.w(TAG, "MiuiMultiWindowUtils capability check failed: " + t);
+        }
+        // 反射失败时的保守回退：解析目标 Activity 的 resizeable 标记，系统设置/SystemUI 一律不显示。
+        try {
+            Intent intent = smallWindowTargetIntent(ctx, item);
+            android.content.pm.ResolveInfo ri = intent == null ? null
+                    : ctx.getPackageManager().resolveActivity(intent, PackageManager.MATCH_DEFAULT_ONLY);
+            if (ri == null || ri.activityInfo == null) return false;
+            String apkg = ri.activityInfo.packageName;
+            if ("com.android.settings".equals(apkg) || "com.android.systemui".equals(apkg)
+                    || "android".equals(apkg)) return false;
+            // ActivityInfo.FLAG_RESIZEABLE_FOR_SCREENS = 1 << 12（SDK 桩中未公开该常量）
+            return (ri.activityInfo.flags & 0x00001000) != 0;
+        } catch (Throwable t) {
+            Log.w(TAG, "small window fallback capability check failed", t);
+            return false;
+        }
+    }
+
+    private static Intent smallWindowTargetIntent(Context ctx, Item item) {
+        try {
+            PendingIntent pi = item.sbn != null && item.sbn.getNotification() != null
+                    ? item.sbn.getNotification().contentIntent : null;
+            if (pi != null) {
+                // PendingIntent.getIntent() 是 @SystemApi，SDK 桩不可见，反射读取基础 Intent。
+                java.lang.reflect.Method gi = PendingIntent.class.getMethod("getIntent");
+                Object intent = gi.invoke(pi);
+                if (intent instanceof Intent) return (Intent) intent;
+            }
+        } catch (Throwable ignored) {
+        }
+        try {
+            if (item.pkg != null) return ctx.getPackageManager().getLaunchIntentForPackage(item.pkg);
+        } catch (Throwable ignored) {
+        }
+        return null;
+    }
+
+    private static String resolveSmallWindowTargetPackage(Context ctx, Item item) {
+        try {
+            Intent intent = smallWindowTargetIntent(ctx, item);
+            if (intent != null) {
+                android.content.pm.ResolveInfo ri = ctx.getPackageManager()
+                        .resolveActivity(intent, PackageManager.MATCH_DEFAULT_ONLY);
+                if (ri != null && ri.activityInfo != null) return ri.activityInfo.packageName;
+                if (intent.getPackage() != null) return intent.getPackage();
+                if (intent.getComponent() != null) return intent.getComponent().getPackageName();
+            }
+        } catch (Throwable t) {
+            Log.w(TAG, "resolve small window target failed", t);
+        }
+        return item.pkg;
+    }
+
+    /**
+     * 管理菜单「小窗打开」：优先用通知 contentIntent，在 freeform/小窗窗口模式 + 指定 bounds 下启动；
+     * 无 contentIntent 时回退为应用的 Launcher Intent。启动后收起控制中心。
+     * setLaunchWindowingMode 是 @SystemApi（SDK 桩里没有），这里反射设置；即使失败，setLaunchBounds
+     * 仍会让支持多窗口的应用以指定窗口尺寸打开。
+     */
+    static void openInSmallWindow(Item item) {
+        if (item == null) return;
+        Context ctx = context;
+        Bundle opts = smallWindowOptions(ctx);
+        Intent fillIn = new Intent();
+        fillIn.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_MULTIPLE_TASK);
+        boolean launched = false;
+        try {
+            PendingIntent pi = item.sbn != null && item.sbn.getNotification() != null
+                    ? item.sbn.getNotification().contentIntent : null;
+            if (pi != null && ctx != null) {
+                if (opts != null) pi.send(ctx, 0, fillIn, null, null, null, opts);
+                else pi.send(ctx, 0, fillIn, null, null, null);
+                launched = true;
+            }
+        } catch (Throwable t) {
+            Log.w(TAG, "small window contentIntent failed", t);
+        }
+        if (!launched) {
+            try {
+                if (ctx != null && item.pkg != null) {
+                    Intent launch = ctx.getPackageManager().getLaunchIntentForPackage(item.pkg);
+                    if (launch != null) {
+                        launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_MULTIPLE_TASK);
+                        if (opts != null) ctx.startActivity(launch, opts);
+                        else ctx.startActivity(launch);
+                        launched = true;
+                    }
+                }
+            } catch (Throwable t) {
+                Log.e(TAG, "small window launcher fallback failed", t);
+            }
+        }
+        Log.i(TAG, "openInSmallWindow pkg=" + item.pkg + " launched=" + launched);
+        collapsePanels();
+    }
+
+    private static Bundle smallWindowOptions(Context ctx) {
+        if (ctx == null) return null;
+        try {
+            android.util.DisplayMetrics dm = ctx.getResources().getDisplayMetrics();
+            int sw = Math.max(1, dm.widthPixels);
+            int sh = Math.max(1, dm.heightPixels);
+            int w = Math.round(sw * 0.42f);
+            int h = Math.round(sh * 0.62f);
+            int left = Math.round((sw - w) * 0.5f);
+            int top = Math.round((sh - h) * 0.28f);
+            android.app.ActivityOptions ao = android.app.ActivityOptions.makeBasic();
+            if (Build.VERSION.SDK_INT >= 34) {
+                ao.setPendingIntentBackgroundActivityStartMode(
+                        android.app.ActivityOptions.MODE_BACKGROUND_ACTIVITY_START_ALLOWED);
+            }
+            try {
+                ao.setLaunchBounds(new android.graphics.Rect(left, top, left + w, top + h));
+            } catch (Throwable t) {
+                Log.w(TAG, "setLaunchBounds failed", t);
+            }
+            try {
+                java.lang.reflect.Method m = android.app.ActivityOptions.class
+                        .getMethod("setLaunchWindowingMode", int.class);
+                m.invoke(ao, 5); // WindowConfiguration.WINDOWING_MODE_FREEFORM = 5
+            } catch (Throwable t) {
+                Log.w(TAG, "setLaunchWindowingMode reflection failed: " + t);
+            }
+            return ao.toBundle();
+        } catch (Throwable t) {
+            Log.w(TAG, "build small window options failed", t);
+            return null;
+        }
+    }
+
+    /**
+     * 点击通知按钮。replyInput 非空 = 输入框发送的 RemoteInput 结果；否则是普通 action。
+     * 流程对照原生 RemoteInputViewControllerImpl$onSendRemoteInputListener$1：
+     * 新 Intent + FLAG_ACTIVITY_NEW_TASK → 只回填选中的 resultKey → RemoteInput.addResultsToIntent
+     * → PendingIntent.send(..., ActivityOptions(BAL allowed))。
+     */
+    static void fireAction(Item item, Item.ActionInfo ai, android.app.RemoteInput replyInput, String replyText) {
         if (item == null || ai == null) return;
         try {
-            Log.i(TAG, "fireAction key=" + item.key + " title=" + ai.title + " reply=" + (inputs != null));
-            if (inputs != null && inputs.length > 0) {
-                android.content.Intent clip = new android.content.Intent();
+            Log.i(TAG, "fireAction key=" + item.key + " title=" + ai.title + " reply=" + (replyInput != null));
+            if (ai.pi == null) {
+                Log.w(TAG, "fireAction: action PendingIntent is null");
+            } else if (replyInput != null) {
+                android.content.Intent fillIn = new android.content.Intent();
+                fillIn.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK);
                 android.os.Bundle res = new android.os.Bundle();
-                for (android.app.RemoteInput ri : inputs) {
-                    if (ri == null) continue;
-                    res.putCharSequence(ri.getResultKey(), replyText == null ? "" : replyText);
+                res.putString(replyInput.getResultKey(), replyText == null ? "" : replyText);
+                if (ai.remoteInputs != null && ai.remoteInputs.length > 0) {
+                    android.app.RemoteInput.addResultsToIntent(ai.remoteInputs, fillIn, res);
+                } else {
+                    android.app.RemoteInput.addResultsToIntent(
+                            new android.app.RemoteInput[]{replyInput}, fillIn, res);
                 }
-                android.app.RemoteInput.addResultsToIntent(inputs, clip, res);
-                // 先把结果放进 Intent 的 clipData 再发 PendingIntent（等效 RemoteInput.addResultsToIntent + send）
+                android.app.RemoteInput.setResultsSource(fillIn, 0);
                 Context ctx = context;
-                if (ctx != null) ai.pi.send(ctx, 0, clip);
-                else ai.pi.send();
-            } else if (ai.pi != null) {
+                if (ctx != null) {
+                    ai.pi.send(ctx, 0, fillIn, null, null, null, actionOptions());
+                } else {
+                    ai.pi.send();
+                }
+            } else {
                 Context ctx = context;
                 if (ctx != null) ai.pi.send(ctx, 0, null, null, null, null, actionOptions());
                 else ai.pi.send();
@@ -397,7 +599,8 @@ final class DataStore {
         } catch (Throwable t) {
             Log.e(TAG, "fireAction failed", t);
         }
-        collapsePanels();
+        // 点击通知按钮（普通 action 或 RemoteInput 回复）都不主动收起控制中心，
+        // 由应用更新/清除通知后由列表刷新接管；避免用户点一下按钮面板就消失。
     }
 
     /** 与点击通知一致：允许从后台启动 Activity（Android 14+ BAL），否则按钮跳转会被拦。 */

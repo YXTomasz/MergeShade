@@ -20,6 +20,10 @@ final class ConfigBridge {
     static final String ACTION_DETECT = "com.yxtomasz.mergeshade.ACTION_DETECT";
     /** App 请求重启 SystemUI（模块侧收广播后自己结束 SystemUI 进程，系统会重新拉起来）。 */
     static final String ACTION_RESTART_SYSTEMUI = "com.yxtomasz.mergeshade.ACTION_RESTART_SYSTEMUI";
+    /** App 权限/引导页探测 SystemUI 内模块是否已加载并勾选作用域。 */
+    static final String ACTION_PING = "com.yxtomasz.mergeshade.ACTION_PING";
+    /** 主设置页右上角菜单「重启系统」：由 SystemUI 进程执行 PowerManager.reboot（避免 App 需要 Root）。 */
+    static final String ACTION_REBOOT_SYSTEM = "com.yxtomasz.mergeshade.ACTION_REBOOT_SYSTEM";
 
     private ConfigBridge() {
     }
@@ -49,14 +53,16 @@ final class ConfigBridge {
         }
     }
 
-    /** 一次写入某个方向（横/竖）的 left/right margin + top margin。 */
-    static boolean saveMargins(Context ctx, boolean landscape, int left, int top, boolean clearDetect) {
+    /** 一次写入某个方向（横/竖）的 left/right margin + top margin + 磁贴上边距。 */
+    static boolean saveMargins(Context ctx, boolean landscape, int left, int top, int tileTop,
+                               boolean clearDetect) {
         if (ctx == null) return false;
         try {
             Bundle in = new Bundle();
             in.putBoolean("landscape", landscape);
             in.putInt("left", left);
             in.putInt("top", top);
+            in.putInt("tile_top", tileTop);
             in.putBoolean("clear_detect", clearDetect);
             Bundle out = appCtx(ctx).getContentResolver()
                     .call(URI, "set_margins", null, in);
@@ -96,6 +102,21 @@ final class ConfigBridge {
             return out != null && out.getBoolean("ok", false);
         } catch (Throwable t) {
             Log.w(TAG, "save config failed: " + t);
+            return false;
+        }
+    }
+
+    /** 模块收到 App 的探测广播后写回 pong 时间戳，证明模块已在 SystemUI 进程生效（LSPosed 作用域已勾选）。 */
+    static boolean markPong(Context ctx, long at) {
+        if (ctx == null) return false;
+        try {
+            Bundle in = new Bundle();
+            in.putLong("at", at);
+            Bundle out = appCtx(ctx).getContentResolver()
+                    .call(URI, "mark_module_pong", null, in);
+            return out != null && out.getBoolean("ok", false);
+        } catch (Throwable t) {
+            Log.w(TAG, "mark pong failed: " + t);
             return false;
         }
     }

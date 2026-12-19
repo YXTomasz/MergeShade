@@ -6,21 +6,25 @@ import android.animation.ValueAnimator;
 import android.content.Context;
 import android.content.res.Configuration;
 import android.graphics.Bitmap;
+import android.graphics.Rect;
 import android.graphics.Typeface;
 import android.graphics.drawable.BitmapDrawable;
 import android.graphics.drawable.Drawable;
 import android.graphics.drawable.GradientDrawable;
-import android.app.AlertDialog;
 import android.app.Notification;
 import android.app.RemoteInput;
 import android.os.Bundle;
 import android.widget.EditText;
 import android.os.Handler;
 import android.os.Looper;
+import android.text.Editable;
 import android.text.SpannableStringBuilder;
 import android.text.Spanned;
 import android.text.TextUtils;
+import android.text.TextWatcher;
 import android.text.style.StyleSpan;
+import android.text.InputType;
+import android.util.Log;
 import android.util.TypedValue;
 import android.view.GestureDetector;
 import android.view.Gravity;
@@ -31,9 +35,11 @@ import android.view.View;
 import android.view.ViewConfiguration;
 import android.view.ViewGroup;
 import android.view.ViewParent;
+import android.view.WindowManager;
 import android.view.animation.AccelerateInterpolator;
 import android.view.animation.DecelerateInterpolator;
 import android.view.animation.OvershootInterpolator;
+import android.view.inputmethod.EditorInfo;
 import android.widget.FrameLayout;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
@@ -42,6 +48,7 @@ import android.widget.TextView;
 
 import java.text.SimpleDateFormat;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Date;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -79,6 +86,9 @@ public final class NotificationOverlayView extends FrameLayout {
 
         void onOpenNotificationSettings(String pkg);
 
+        /** 长按管理菜单「小窗打开」：以悬浮小窗方式打开通知内容/应用。 */
+        void onOpenInSmallWindow(DataStore.Item item);
+
         /** 长按管理菜单「关闭频道通知」：只禁用该通知所在通道。 */
         void onDisableChannel(DataStore.Item item);
 
@@ -115,9 +125,30 @@ public final class NotificationOverlayView extends FrameLayout {
     private boolean showGroupHeaderAlways = true;
     /** 长按进入管理态时，标题后是否显示 " [APP名]"（配置项，启动时读一次，重启 SystemUI 才变）。 */
     private boolean showAppNameOnLongPress = true;
+    /** 底部退出策略：true=手势开始时列表未到底部则本次滑动不触发退出；false=原有底部越界即退出。 */
+    private boolean bottomExitOnlyAtBottom = true;
+    /** 越界拖动阻尼系数（通知移动距离 / 手指越界距离），系统默认 0.4；越大越跟手。 */
+    private float overscrollDragFactor = (float) ConfigStore.DEFAULT_OVERSCROLL_DRAG_FACTOR;
+    /** IM 头像显示方式：0=不显示 / 1=APP图标位置 / 2=右侧（时间下方圆角方形）。 */
+    private int avatarDisplayMode = ConfigStore.AVATAR_MODE_ICON;
 
     void setShowAppNameOnLongPress(boolean show) {
         showAppNameOnLongPress = show;
+    }
+
+    void setBottomExitOnlyAtBottom(boolean only) {
+        bottomExitOnlyAtBottom = only;
+    }
+
+    void setOverscrollDragFactor(float factor) {
+        overscrollDragFactor = Math.max(0.20f, Math.min(0.80f, factor));
+        if (scrollView != null) scrollView.setDragFactor(overscrollDragFactor);
+    }
+
+    void setAvatarDisplayMode(int mode) {
+        avatarDisplayMode = mode == ConfigStore.AVATAR_MODE_NONE
+                || mode == ConfigStore.AVATAR_MODE_RIGHT
+                ? mode : ConfigStore.AVATAR_MODE_ICON;
     }
 
     void setShowGroupHeaderAlways(boolean show) {
@@ -186,6 +217,14 @@ public final class NotificationOverlayView extends FrameLayout {
     private boolean managedOriginFocusable;
     private View managedPlaceholder;
     private float managedLiftPx;
+    // 管理态的静态定位基准：卡片/圆片原 topMargin、折叠/展开高度、当前因输入法上移量（px）。
+    private int managedBaseRowTop;
+    private int managedBasePillsTop;
+    private int managedCollapsedHeight;
+    private int managedExpandedHeight;
+    private int managedImeShift;
+    private boolean managedImeTracking;
+    private ValueAnimator manageExitAnim;
     private ValueAnimator rootFadeAnim;
     private boolean managingPending;
     private boolean manageExiting;
@@ -297,6 +336,33 @@ public final class NotificationOverlayView extends FrameLayout {
         return l[1] + titleView.getHeight() / 2;
     }
 
+    /**
+     * 通知列表里第一张可见通知卡片（分组摘要卡或展开后的第一条通知卡）的上边缘窗口 Y。
+     * 用于横/竖屏「磁贴上边距」检测：右侧控制中心第一块磁贴的上边距对齐到这里。
+     */
+    int getFirstNotificationTopWindowY() {
+        if (listContainer == null) return -1;
+        View card = firstVisibleNotificationCard(listContainer);
+        if (card == null) return -1;
+        int[] l = new int[2];
+        card.getLocationInWindow(l);
+        return l[1];
+    }
+
+    private View firstVisibleNotificationCard(View v) {
+        if (v == null || v.getVisibility() != View.VISIBLE
+                || v.getWidth() <= 0 || v.getHeight() <= 0) return null;
+        if (v != listContainer && (rowTouchMap.containsKey(v) || rowItems.containsKey(v))) return v;
+        if (v instanceof ViewGroup) {
+            ViewGroup g = (ViewGroup) v;
+            for (int i = 0; i < g.getChildCount(); i++) {
+                View found = firstVisibleNotificationCard(g.getChildAt(i));
+                if (found != null) return found;
+            }
+        }
+        return null;
+    }
+
     /** 列表第一张卡片顶部 Y（以滚动内容坐标折算，不受当前滚动位置影响）。 */
     int getFirstCardTopContentWindowY() {
         if (listContainer.getChildCount() == 0) return -1;
@@ -321,6 +387,7 @@ public final class NotificationOverlayView extends FrameLayout {
     /** 立即回到「隐藏待展开」状态（从左上角缩小、透明）。 */
     void resetHiddenState() {
         animate().cancel();
+        setHostImeAllowed(false);
         panelWantVisible = false;
         setPivotX(0f);
         setPivotY(0f);
@@ -355,6 +422,7 @@ public final class NotificationOverlayView extends FrameLayout {
     /** 触发一次收起动画：往左上角缩小、淡出至不可见。 */
     void animatePanelOut() {
         animate().cancel();
+        setHostImeAllowed(false);
         panelWantVisible = false;
         if (getVisibility() != VISIBLE) {
             setAlpha(0f);
@@ -408,6 +476,7 @@ public final class NotificationOverlayView extends FrameLayout {
             pendingItems = new ArrayList<>(items);
             return;
         }
+        if (lastItems != null && tryLiveUpdateProgress(items)) return;
         if (lastItems != null && sameData(lastItems, items)) return;
         if (lastItems != null && !lastItems.isEmpty()
                 && shouldAnimateRemoval(items) && startExternalExit(items)) {
@@ -468,11 +537,81 @@ public final class NotificationOverlayView extends FrameLayout {
                     || x.time != y.time
                     || x.clearable != y.clearable
                     || x.ongoing != y.ongoing
+                    || x.progress != y.progress
+                    || x.progressMax != y.progressMax
+                    || x.progressIndeterminate != y.progressIndeterminate
                     || !TextUtils.equals(x.styleSig, y.styleSig)
                     || !TextUtils.equals(x.expandedSig, y.expandedSig)) {
                 return false;
             }
         }
+        return true;
+    }
+
+    /**
+     * 进度通知实时刷新：只有标题/正文/进度值/最大值/确定态变化，且列表结构与顺序都没变时，
+     * 直接更新已有 ProgressBar 和文字，不重建任何行，避免每 250ms 一次整表重排、闪烁或打断回复输入。
+     * 任一结构字段变化、或该项没有已绑定的进度条（如分组当前折叠）时返回 false，交给常规重建。
+     */
+    private boolean tryLiveUpdateProgress(List<DataStore.Item> items) {
+        List<DataStore.Item> old = lastItems;
+        if (old == null || old.size() != items.size()) return false;
+        boolean anyChange = false;
+        for (int i = 0; i < old.size(); i++) {
+            DataStore.Item x = old.get(i);
+            DataStore.Item y = items.get(i);
+            if (x == null || y == null) {
+                if (x != y) return false;
+                continue;
+            }
+            if (!TextUtils.equals(x.key, y.key)
+                    || !TextUtils.equals(x.pkg, y.pkg)
+                    || !TextUtils.equals(x.appLabel, y.appLabel)
+                    || x.clearable != y.clearable
+                    || x.ongoing != y.ongoing
+                    || !TextUtils.equals(x.styleSig, y.styleSig)) {
+                return false;
+            }
+            // 应用每 notify 一次，StatusBarNotification.getPostTime() 都可能刷新；进度通知的标题行
+            // 不显示时间，不能因此拒绝原位更新。但非进度通知的 time 变化仍走重建以更新时间文本。
+            boolean timeDiff = x.time != y.time;
+            boolean liveDiff = !TextUtils.equals(x.title, y.title)
+                    || !TextUtils.equals(x.text, y.text)
+                    || x.progress != y.progress
+                    || x.progressMax != y.progressMax
+                    || x.progressIndeterminate != y.progressIndeterminate;
+            if (liveDiff || timeDiff) {
+                ProgressRef ref = y.key == null ? null : progressRefs.get(y.key);
+                if (ref == null || ref.bar == null) return false;
+                anyChange = true;
+            }
+        }
+        if (!anyChange) return true;
+        for (int i = 0; i < old.size(); i++) {
+            DataStore.Item x = old.get(i);
+            DataStore.Item y = items.get(i);
+            if (x == null || y == null) continue;
+            // 新快照的 Item 是全新对象，展开态签名是 UI 状态，不属于数据变化。
+            y.expandedSig = x.expandedSig;
+            boolean timeDiff = x.time != y.time;
+            boolean liveDiff = !TextUtils.equals(x.title, y.title)
+                    || !TextUtils.equals(x.text, y.text)
+                    || x.progress != y.progress
+                    || x.progressMax != y.progressMax
+                    || x.progressIndeterminate != y.progressIndeterminate;
+            if (!liveDiff && !timeDiff) continue;
+            // RowTouch / 按钮回调持有的是建行时的旧 Item；同步这些实时字段，避免回调看到过期标题或进度。
+            x.time = y.time;
+            x.title = y.title;
+            x.text = y.text;
+            x.progress = y.progress;
+            x.progressMax = y.progressMax;
+            x.progressIndeterminate = y.progressIndeterminate;
+            applyProgressFields(y.key == null ? null : progressRefs.get(y.key), y);
+            Log.i(MergeShadeModule.TAG, "progress live update key=" + y.key + " " + y.progress + "/" + y.progressMax
+                    + (y.progressIndeterminate ? " indeterminate" : ""));
+        }
+        lastItems = new ArrayList<>(items);
         return true;
     }
 
@@ -654,6 +793,8 @@ public final class NotificationOverlayView extends FrameLayout {
         rowItems.clear();
         groupNodes.clear();
         richRefs.clear();
+        progressRefs.clear();
+        rowActions.clear();
 
         int n = items.size();
         countView.setText(n > 0 ? String.valueOf(n) : "");
@@ -1173,6 +1314,16 @@ public final class NotificationOverlayView extends FrameLayout {
         final Context ctx = getContext();
         // 富样式（实验性）：按需给卡片追加额外内容；不支持/关闭的样式走普通卡片
         final boolean rich = hasRichParts(item);
+        final boolean progressOn = showsProgress(item);
+        final ProgressRef progressRef = progressOn ? new ProgressRef() : null;
+        // 只有“可回复”或“普通文字按钮”才把展开图标移到卡片右下；媒体通知仍走旧展开方式。
+        final boolean replyOn = richReply && hasFreeFormReply(item);
+        final boolean plainButtonsOn = !replyOn && !isMediaStyle(item) && btnRichOn(item);
+        final String actionTag = replyOn ? "r" : (plainButtonsOn ? "b" : null);
+        final ActionUi actionUi = (!showAppMeta && actionTag != null) ? new ActionUi() : null;
+        // 右侧头像样式：IM largeIcon 以圆角方形放在时间下方，原应用图标仍在左侧。
+        final boolean avatarRight = avatarDisplayMode == ConfigStore.AVATAR_MODE_RIGHT
+                && usesImAvatar(item) && !showAppMeta;
         final LinearLayout row = new LinearLayout(ctx);
         row.setOrientation(rich ? LinearLayout.VERTICAL : LinearLayout.HORIZONTAL);
         if (!rich) row.setGravity(Gravity.CENTER_VERTICAL);
@@ -1190,11 +1341,7 @@ public final class NotificationOverlayView extends FrameLayout {
         row.addView(top, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
-        ImageView icon = new ImageView(ctx);
-        if (item.icon != null) {
-            icon.setImageDrawable(item.icon);
-        }
-        top.addView(icon, new LinearLayout.LayoutParams(dp(40), dp(40)));
+        top.addView(createLeadingIcon(item), new LinearLayout.LayoutParams(dp(40), dp(40)));
 
         LinearLayout texts = new LinearLayout(ctx);
         texts.setOrientation(LinearLayout.VERTICAL);
@@ -1229,6 +1376,7 @@ public final class NotificationOverlayView extends FrameLayout {
         LinearLayout titleLine = new LinearLayout(ctx);
         titleLine.setOrientation(LinearLayout.HORIZONTAL);
         titleLine.setGravity(Gravity.CENTER_VERTICAL);
+        TextView progressCaption = null;
 
         TextView titleV = new TextView(ctx);
         titleV.setText(item.title == null ? "" : item.title);
@@ -1243,22 +1391,50 @@ public final class NotificationOverlayView extends FrameLayout {
         if (showAppMeta) {
             titleLine.addView(titleV, new LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        } else if (progressOn) {
+            // 原生进度模板（MiuiNotificationProgressViewWrapper/BuilderRemoteViews）：
+            // 标题与正文同一行（正文靠右、小字），进度条在文字列下方；不显示时间，也不另起正文行。
+            titleLine.addView(titleV, new LinearLayout.LayoutParams(
+                    0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+            progressCaption = new TextView(ctx);
+            progressCaption.setText(item.text == null ? "" : item.text);
+            progressCaption.setTextColor(0xCCFFFFFF);
+            progressCaption.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
+            progressCaption.setSingleLine(true);
+            progressCaption.setEllipsize(TextUtils.TruncateAt.END);
+            progressCaption.setGravity(Gravity.END | Gravity.CENTER_VERTICAL);
+            progressCaption.setMaxWidth(dp(190));
+            LinearLayout.LayoutParams capLp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            capLp.leftMargin = dp(8);
+            titleLine.addView(progressCaption, capLp);
+            progressRef.caption = progressCaption;
+            progressRef.title = titleV;
         } else {
             titleLine.addView(titleV, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-            TextView time = new TextView(ctx);
-            time.setText(formatTime(item.time));
-            time.setTextColor(0xB3FFFFFF);
-            time.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
-            time.setPadding(dp(8), 0, 0, 0);
-            titleLine.addView(time, new LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+            if (!avatarRight) {
+                TextView time = new TextView(ctx);
+                time.setText(formatTime(item.time));
+                time.setTextColor(0xB3FFFFFF);
+                time.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+                time.setPadding(dp(8), 0, 0, 0);
+                if (actionUi != null) {
+                    // 折叠时时间在右侧独立列（图标上方）；展开后右列隐藏，时间回到标题行，和当前展开态一致。
+                    time.setVisibility(View.GONE);
+                    actionUi.inlineTime = time;
+                }
+                titleLine.addView(time, new LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+            }
         }
         texts.addView(titleLine, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
-        // 正文：富样式（图片大图/进度/多行/消息/回复）另有内容时收起普通正文
+        // 正文：富样式（图片大图/多行/消息）另有内容时收起普通正文；回复通知折叠时仍显示普通正文，
+        // 只有点回复图标展开输入框后才把正文暂时隐藏（见 addActionDisclosure）。
+        TextView bodyV = null;
         boolean richBody = rich && richHasOwnText(item);
-        if (!richBody && item.text != null && !item.text.isEmpty()) {
+        if (!richBody && !progressOn && item.text != null && !item.text.isEmpty()) {
             TextView textV = new TextView(ctx);
             textV.setText(item.text);
             textV.setTextColor(0xE6FFFFFF);
@@ -1269,12 +1445,16 @@ public final class NotificationOverlayView extends FrameLayout {
                     ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
             tlp.topMargin = dp(2);
             texts.addView(textV, tlp);
+            bodyV = textV;
         }
+        if (actionUi != null) actionUi.body = bodyV;
 
         top.addView(texts, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        if (actionUi != null) attachActionUi(top, item, actionTag, actionUi, avatarRight);
+        else if (avatarRight) attachRightAvatar(top, item);
 
         if (rich) {
-            buildRichBody(item, row, titleV);
+            buildRichBody(item, row, titleV, texts, progressRef, actionUi);
         }
 
         // 常驻/不可清除的通知也允许左右滑动，只是松手必定回弹
@@ -1315,6 +1495,68 @@ public final class NotificationOverlayView extends FrameLayout {
     /** 每个 Item 当前各行绑定的 RvRef（数据更新→重建→旧行引用自然失效，随 rebuild 清空）。 */
     private final Map<DataStore.Item, List<RvRef>> richRefs = new HashMap<>();
 
+    /** 回复/按钮卡片的右下角展开控件，以及展开后要切换的视图引用。 */
+    private static final class ActionUi {
+        LinearLayout rightCol;
+        FrameLayout trigger;
+        TextView inlineTime;
+        TextView body;
+    }
+
+    /** 一张回复/按钮卡片的可展开内容；进入长按管理态时由它把卡片临时展开为输入框/按钮行。 */
+    private final class RowAction {
+        final View row;
+        final LinearLayout wrap;
+        final ActionUi ui;
+        final String tag;
+        final int wrapOrigHeight;
+        boolean expanded;
+
+        RowAction(View row, LinearLayout wrap, ActionUi ui, String tag) {
+            this.row = row;
+            this.wrap = wrap;
+            this.ui = ui;
+            this.tag = tag;
+            ViewGroup.LayoutParams wlp = wrap.getLayoutParams();
+            this.wrapOrigHeight = wlp instanceof LinearLayout.LayoutParams
+                    ? ((LinearLayout.LayoutParams) wlp).height : ViewGroup.LayoutParams.WRAP_CONTENT;
+        }
+
+        void apply(boolean show) {
+            expanded = show;
+            wrap.setVisibility(show ? View.VISIBLE : View.GONE);
+            // 展开只隐藏右下角按钮；右侧时间列继续保持原宽度占位，正文列宽不因按钮消失而变化。
+            if (ui.inlineTime != null) ui.inlineTime.setVisibility(View.GONE);
+            if (ui.rightCol != null) ui.rightCol.setVisibility(View.VISIBLE);
+            if (ui.trigger != null) ui.trigger.setVisibility(show ? View.GONE : View.VISIBLE);
+            // 回复展开态也保留正文（此前这里把回复正文隐藏了，导致展开后只剩标题+输入框）。
+            if (ui.body != null) ui.body.setVisibility(View.VISIBLE);
+            if (!show) resetWrapVisual();
+        }
+
+        /** 退出动画/立即退出后恢复 wrap 的布局参数与透明度，避免影响下次进入管理态或滑删动画。 */
+        void resetWrapVisual() {
+            wrap.setAlpha(1f);
+            ViewGroup.LayoutParams wlp = wrap.getLayoutParams();
+            if (wlp instanceof LinearLayout.LayoutParams) {
+                ((LinearLayout.LayoutParams) wlp).height = wrapOrigHeight;
+                wrap.setLayoutParams(wlp);
+            }
+        }
+    }
+
+    /** 行视图 → 可展开内容（仅回复/普通按钮卡片）；WeakHashMap 防止旧行长期占用。 */
+    private final Map<View, RowAction> rowActions = new WeakHashMap<>();
+
+    /** 进度通知当前绑定的原位更新目标（key → 标题/正文/ProgressBar）。 */
+    private static final class ProgressRef {
+        TextView title;
+        TextView caption;
+        android.widget.ProgressBar bar;
+    }
+
+    private final Map<String, ProgressRef> progressRefs = new HashMap<>();
+
     private void recomputeExpandedSig(DataStore.Item item) {
         if (item == null) return;
         List<RvRef> list = richRefs.get(item);
@@ -1326,14 +1568,27 @@ public final class NotificationOverlayView extends FrameLayout {
         item.expandedSig = sb.toString();
     }
 
-    private static boolean hasRemoteInputs(DataStore.Item item) {
-        if (item == null) return false;
-        if (item.actions != null) {
-            for (DataStore.Item.ActionInfo a : item.actions) {
-                if (a != null && a.remoteInputs != null && a.remoteInputs.length > 0) return true;
-            }
+    /** 原生只取真正允许自由输入的 RemoteInput；仅带选项/不允许输入的 RemoteInput 按普通按钮处理。 */
+    private static RemoteInput freeFormInput(DataStore.Item.ActionInfo ai) {
+        if (ai == null || ai.remoteInputs == null) return null;
+        for (RemoteInput ri : ai.remoteInputs) {
+            if (ri != null && ri.getAllowFreeFormInput()) return ri;
+        }
+        return null;
+    }
+
+    private static boolean hasFreeFormReply(DataStore.Item item) {
+        if (item == null || item.actions == null) return false;
+        for (DataStore.Item.ActionInfo a : item.actions) {
+            if (freeFormInput(a) != null) return true;
         }
         return false;
+    }
+
+    /** 与原生 handleProgressBar 的 hasProgress 一致：max != 0 || indeterminate。 */
+    private boolean showsProgress(DataStore.Item item) {
+        return richProgress && item != null && item.progress >= 0
+                && (item.progressMax > 0 || item.progressIndeterminate);
     }
 
     private static boolean isMsgStyle(DataStore.Item item) {
@@ -1351,7 +1606,7 @@ public final class NotificationOverlayView extends FrameLayout {
     /** 是否启用「按钮」富样式（普通按钮或聊天的可回复按钮）。 */
     private boolean btnRichOn(DataStore.Item item) {
         if (item == null || item.actions == null || item.actions.isEmpty()) return false;
-        if (hasRemoteInputs(item)) return richReply && richButtons;
+        if (hasFreeFormReply(item)) return richReply && richButtons;
         return richButtons;
     }
 
@@ -1364,29 +1619,30 @@ public final class NotificationOverlayView extends FrameLayout {
         if (item == null) return false;
         if (btnRichOn(item)) return true;
         if (isMsgStyle(item) && richMessaging) return true;
-        if (isMsgStyle(item) && richReply) return true;
+        if (hasFreeFormReply(item) && richReply) return true;
         if (item.bigPicture != null && richPicture) return true;
         if (isMediaStyle(item) && richMedia) return true;
-        if (isMediaStyle(item) && item.hasReply && richReply) return true;
-        if (item.progress >= 0 && (item.progressMax > 0 || item.progressIndeterminate) && richProgress) return true;
+        if (isMediaStyle(item) && hasFreeFormReply(item) && richReply) return true;
+        if (showsProgress(item)) return true;
         if (item.textLines != null && item.textLines.length > 0 && isInboxStyle(item) && richInbox) return true;
         return false;
     }
 
-    /** 富样式卡片是否用自己的正文区（大图 / 多行 / 消息 / 回复 / 进度），普通 text 不再重复显示。 */
+    /** 富样式卡片是否用自己的正文区（大图 / 多行 / 消息 / 回复），普通 text 不再重复显示。 */
     private boolean richHasOwnText(DataStore.Item item) {
         if (item == null) return false;
         if (item.bigPicture != null && richPicture) return true;
-        if (isMsgStyle(item) && (richMessaging || richReply)) return true;
+        if (isMsgStyle(item) && richMessaging) return true;
         if (item.textLines != null && item.textLines.length > 0 && isInboxStyle(item) && richInbox) return true;
-        if (item.progress >= 0 && (item.progressMax > 0 || item.progressIndeterminate) && richProgress) return true;
-        if (hasRemoteInputs(item) && richReply && richButtons && (item.actions != null && item.actions.size() == 1)) return true;
         return false;
     }
 
-    /** 卡片正文区：在头部行（top）下方追加图片/多行/消息/进度等行。 */
-    private void buildRichBody(final DataStore.Item item, final LinearLayout card, final TextView titleV) {
+    /** 卡片富样式区：进度条写入文字列（标题下方）；图片/多行/消息/按钮仍追加在卡片底部。 */
+    private void buildRichBody(final DataStore.Item item, final LinearLayout card, final TextView titleV,
+                               final LinearLayout texts, final ProgressRef progressRef,
+                               final ActionUi actionUi) {
         boolean mediaOn = isMediaStyle(item) && richMedia;
+        boolean replyOn = hasFreeFormReply(item) && richReply;
         int actionCount = btnRichOn(item) ? item.actions.size() : 0;
 
         // 1) 图片（BigPictureStyle）：卡片底部铺一张横向大图（原生在文字下方、圆角卡片内）
@@ -1415,32 +1671,9 @@ public final class NotificationOverlayView extends FrameLayout {
                     ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
         }
 
-        // 2) 进度条
-        if (item.progress >= 0 && (item.progressMax > 0 || item.progressIndeterminate) && richProgress) {
-            LinearLayout pWrap = new LinearLayout(getContext());
-            pWrap.setOrientation(LinearLayout.HORIZONTAL);
-            pWrap.setGravity(Gravity.CENTER_VERTICAL);
-            pWrap.setPadding(dp(15), 0, dp(15), dp(12));
-            android.widget.ProgressBar pb = new android.widget.ProgressBar(getContext(), null,
-                    android.R.attr.progressBarStyleHorizontal);
-            pb.setMax(item.progressMax > 0 ? item.progressMax : 100);
-            if (item.progressIndeterminate) pb.setIndeterminate(true);
-            else pb.setProgress(Math.max(0, Math.min(item.progressMax, item.progress)));
-            pb.setProgressTintList(android.content.res.ColorStateList.valueOf(0xFFFFFFFF));
-            pb.setProgressBackgroundTintList(android.content.res.ColorStateList.valueOf(0x40FFFFFF));
-            pb.setIndeterminateTintList(android.content.res.ColorStateList.valueOf(0xFFFFFFFF));
-            pWrap.addView(pb, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-            if (!item.progressIndeterminate && item.progressMax > 0) {
-                TextView pct = new TextView(getContext());
-                pct.setText(Math.round(item.progress * 100f / item.progressMax) + "%");
-                pct.setTextColor(0xCCFFFFFF);
-                pct.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
-                pct.setPadding(dp(10), 0, 0, 0);
-                pWrap.addView(pct, new LinearLayout.LayoutParams(
-                        ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
-            }
-            card.addView(pWrap, new LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        // 2) 进度条：在文字列内、标题行下方，不跨到图标下方，不在右侧另加百分比（原生没有）。
+        if (progressRef != null) {
+            attachProgressBar(item, texts, progressRef);
         }
 
         // 3) InboxStyle 多行文本（标题行取 EXTRA_TITLE_BIG / 首行）
@@ -1456,8 +1689,43 @@ public final class NotificationOverlayView extends FrameLayout {
         }
 
         // 5) 按钮 / 回复 / 媒体控件：按开关追加在卡片底部
-        if (actionCount > 0 || mediaOn || (isMsgStyle(item) && richReply)) {
-            addActionsBlock(item, card, hasRemoteInputs(item) ? richReply && richButtons : richButtons);
+        if (actionCount > 0 || mediaOn || replyOn) {
+            addActionsBlock(item, card, hasFreeFormReply(item) ? richReply && richButtons : richButtons, actionUi);
+        }
+    }
+
+    /** 创建并登记进度条；后续同一通知的进度更新只改这里登记过的视图，不重建整张列表。 */
+    private void attachProgressBar(DataStore.Item item, LinearLayout texts, ProgressRef ref) {
+        android.widget.ProgressBar pb = new android.widget.ProgressBar(getContext(), null,
+                android.R.attr.progressBarStyleHorizontal);
+        pb.setProgressTintList(android.content.res.ColorStateList.valueOf(0xFFFFFFFF));
+        pb.setProgressBackgroundTintList(android.content.res.ColorStateList.valueOf(0x40FFFFFF));
+        pb.setIndeterminateTintList(android.content.res.ColorStateList.valueOf(0xFFFFFFFF));
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        lp.topMargin = dp(5);
+        lp.bottomMargin = dp(1);
+        lp.rightMargin = dp(2);
+        texts.addView(pb, lp);
+        ref.bar = pb;
+        if (item.key != null) progressRefs.put(item.key, ref);
+        applyProgressFields(ref, item);
+    }
+
+    /** 原位刷新标题/正文/进度值；ProgressBar.setProgress 自带系统同一套进度绘制。 */
+    private void applyProgressFields(ProgressRef ref, DataStore.Item item) {
+        if (ref == null || item == null) return;
+        if (ref.title != null) ref.title.setText(item.title == null ? "" : item.title);
+        if (ref.caption != null) ref.caption.setText(item.text == null ? "" : item.text);
+        android.widget.ProgressBar pb = ref.bar;
+        if (pb == null) return;
+        if (item.progressIndeterminate) {
+            if (!pb.isIndeterminate()) pb.setIndeterminate(true);
+        } else {
+            if (pb.isIndeterminate()) pb.setIndeterminate(false);
+            int max = Math.max(1, item.progressMax);
+            if (pb.getMax() != max) pb.setMax(max);
+            pb.setProgress(Math.max(0, Math.min(max, item.progress)));
         }
     }
 
@@ -1534,57 +1802,25 @@ public final class NotificationOverlayView extends FrameLayout {
 
     /**
      * 按钮区：
-     *  - 媒体通知（MediaStyle + 非回复按钮）：默认折叠成右侧小箭头（原生媒体通知在列表里是紧凑态），
-     *    点箭头展开一行图标按钮（上一首/播放暂停/下一首等，按 actions 顺序）；
-     *  - 回复通知（有 RemoteInput 的 action）：点展开输入框 + 发送/取消；单条消息也支持原地回复；
-     *  - 普通按钮：展开态显示一行文字按钮（原生 buildBigBaseContent 的 actions 行），
-     *    默认折叠为“展开”小箭头（本模块控制中心卡片按原生紧凑态呈现）。
+     *  - 普通按钮：默认折叠成右侧小箭头，展开后显示一行等宽文字按钮（对应原生 buildBigBaseContent 的 actions 行）；
+     *  - 可回复（存在 allowFreeFormInput=true 的 RemoteInput）：直接显示输入框 + 发送；若同时还有普通按钮，
+     *    普通按钮仍放在输入框下方，不再被回复分支吞掉；
+     *  - 媒体通知：维持原有折叠图标行，本轮不扩展。
      */
-    private void addActionsBlock(final DataStore.Item item, final LinearLayout card, boolean enabled) {
+    private void addActionsBlock(final DataStore.Item item, final LinearLayout card, boolean enabled,
+                                 final ActionUi actionUi) {
         final List<DataStore.Item.ActionInfo> acts = item.actions == null
                 ? new ArrayList<DataStore.Item.ActionInfo>() : item.actions;
-        boolean replyOnly = hasRemoteInputs(item);
-        boolean media = isMediaStyle(item) && !replyOnly;
+        boolean replyish = hasFreeFormReply(item);
+        boolean media = isMediaStyle(item) && !replyish;
         if (media) {
-            if (!enabled && !replyOnly) return;
-            if (acts.isEmpty() && !replyOnly) {
+            if (!enabled) return;
+            if (acts.isEmpty()) {
                 // 媒体样式但没有任何可点的控件：只保留右上角小箭头（和原生紧凑态一致，点开为空）
                 LinearLayout empty = new LinearLayout(getContext());
                 addDisclosureToggle(item, card, empty, makePill(item, "m"), "m");
                 return;
             }
-        } else if (!enabled) {
-            return;
-        }
-        if (acts.isEmpty() && !replyOnly) return;
-
-        if (media && replyOnly) {
-            // 媒体 + 回复混合：把非回复按钮和回复输入框都放在展开区
-            LinearLayout wrap = new LinearLayout(getContext());
-            wrap.setOrientation(LinearLayout.VERTICAL);
-            LinearLayout row = new LinearLayout(getContext());
-            row.setOrientation(LinearLayout.HORIZONTAL);
-            row.setGravity(Gravity.CENTER_VERTICAL);
-            row.setPadding(dp(63), 0, dp(15), dp(10));
-            for (int i = 0; i < acts.size(); i++) {
-                final DataStore.Item.ActionInfo ai = acts.get(i);
-                if (ai == null || ai.remoteInputs != null) continue;
-                View btn = makeActionButton(item, ai, true);
-                LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(0,
-                        ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
-                if (row.getChildCount() > 0) blp.leftMargin = dp(8);
-                row.addView(btn, blp);
-            }
-            if (row.getChildCount() > 0) wrap.addView(row, new LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
-            wrap.addView(buildReplyRow(item), new LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
-            addDisclosureToggle(item, card, wrap, makePill(item, "m"), "m", true);
-            return;
-        }
-
-        // ---- 媒体控件：收起时是右侧一个向下小箭头，点击展开图标按钮行
-        if (media) {
             final LinearLayout wrap = new LinearLayout(getContext());
             wrap.setOrientation(LinearLayout.VERTICAL);
             final LinearLayout row = new LinearLayout(getContext());
@@ -1597,26 +1833,53 @@ public final class NotificationOverlayView extends FrameLayout {
                 View btn = makeActionButton(item, ai, true);
                 LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(0,
                         ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
-                if (i > 0) blp.leftMargin = dp(8);
+                if (row.getChildCount() > 0) blp.leftMargin = dp(8);
                 row.addView(btn, blp);
             }
+            if (row.getChildCount() == 0) return;
             wrap.addView(row, new LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
             addDisclosureToggle(item, card, wrap, makePill(item, "m"), "m");
             return;
         }
 
-        // ---- 回复（RemoteInput）：直接展开输入框 + 发送
-        if (replyOnly && richReply) {
+        // ---- 回复（自由输入）：直接展开输入框 + 发送；普通按钮（如有）排在输入框下方
+        if (replyish && richReply) {
             final LinearLayout wrap = new LinearLayout(getContext());
             wrap.setOrientation(LinearLayout.VERTICAL);
             wrap.addView(buildReplyRow(item), new LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
-            addDisclosureToggle(item, card, wrap, makePill(item, "r"), "r", true);
+            if (enabled) {
+                final boolean iconStyle = isMediaStyle(item);
+                LinearLayout row = new LinearLayout(getContext());
+                row.setOrientation(LinearLayout.HORIZONTAL);
+                row.setGravity(Gravity.CENTER_VERTICAL);
+                row.setPadding(dp(63), 0, dp(15), dp(8));
+                row.setBaselineAligned(false);
+                for (DataStore.Item.ActionInfo ai : acts) {
+                    if (ai == null || freeFormInput(ai) != null) continue;
+                    if (!iconStyle && (ai.title == null || ai.title.isEmpty())) continue;
+                    View btn = makeActionButton(item, ai, iconStyle);
+                    LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(0,
+                            ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+                    if (row.getChildCount() > 0) blp.leftMargin = dp(12);
+                    row.addView(btn, blp);
+                }
+                if (row.getChildCount() > 0) {
+                    wrap.addView(row, new LinearLayout.LayoutParams(
+                            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+                }
+            }
+            if (actionUi != null) {
+                addActionDisclosure(item, card, wrap, "r", actionUi, false);
+            } else {
+                addDisclosureToggle(item, card, wrap, makePill(item, "r"), "r", true);
+            }
             return;
         }
 
         // ---- 普通按钮：一行文字按钮
+        if (!enabled || acts.isEmpty()) return;
         final LinearLayout wrap = new LinearLayout(getContext());
         wrap.setOrientation(LinearLayout.VERTICAL);
         final LinearLayout row = new LinearLayout(getContext());
@@ -1631,12 +1894,17 @@ public final class NotificationOverlayView extends FrameLayout {
             TextView btn = makeActionButton(item, ai, false);
             LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(0,
                     ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
-            if (i > 0) blp.leftMargin = dp(12);
+            if (row.getChildCount() > 0) blp.leftMargin = dp(12);
             row.addView(btn, blp);
         }
+        if (row.getChildCount() == 0) return;
         wrap.addView(row, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
-        addDisclosureToggle(item, card, wrap, makePill(item, "b"), "b");
+        if (actionUi != null) {
+            addActionDisclosure(item, card, wrap, "b", actionUi, false);
+        } else {
+            addDisclosureToggle(item, card, wrap, makePill(item, "b"), "b");
+        }
     }
 
     /** 收起态的“展开”胶囊：右侧一个圆形小箭头（仿折叠分组标题栏的 chevron 胶囊）。 */
@@ -1655,6 +1923,323 @@ public final class NotificationOverlayView extends FrameLayout {
         pill.addView(cv, cvlp);
         pill.setClickable(true);
         return pill;
+    }
+
+    /** 常见的 IM/短信包名：即使模板为空，只要带 largeIcon 就按“头像主图 + 应用角标”渲染。 */
+    private static final Set<String> IM_PACKAGES = new HashSet<>(Arrays.asList(
+            "com.tencent.mobileqq", "com.tencent.mobileqqi", "com.tencent.minihd.qq",
+            "com.tencent.qqlite", "com.tencent.tim", "com.tencent.mm", "com.tencent.wework",
+            "com.alibaba.android.rimet", "com.dingtalk", "org.telegram.messenger",
+            "org.telegram.messenger.web", "org.telegram.plus", "com.whatsapp", "com.whatsapp.w4b",
+            "com.facebook.orca", "com.instagram.android", "com.discord", "com.microsoft.teams",
+            "com.slack", "com.google.android.apps.messaging", "com.android.mms",
+            "com.samsung.android.messaging", "com.xiaomi.channel"
+    ));
+
+    /** 是否是带头像的 IM 消息：必须有图片头像，并且属于消息类别 / MessagingStyle / 已知 IM 包。 */
+    private boolean usesImAvatar(DataStore.Item item) {
+        if (item == null || item.largeIcon == null) return false;
+        return isMsgStyle(item)
+                || "msg".equals(item.category)
+                || "android.category.msg".equals(item.category)
+                || (item.pkg != null && IM_PACKAGES.contains(item.pkg));
+    }
+
+    /** 普通通知：应用图标；带头像 IM：圆形图片头像占原图标位，应用图标缩小放进头像右下角。 */
+    private View createLeadingIcon(final DataStore.Item item) {
+        final Context ctx = getContext();
+        // 「不显示」和「右侧」模式左侧都保持普通应用图标；只有「APP图标位置」用大头像占位。
+        if (!usesImAvatar(item) || avatarDisplayMode != ConfigStore.AVATAR_MODE_ICON) {
+            ImageView icon = new ImageView(ctx);
+            if (item.icon != null) icon.setImageDrawable(item.icon);
+            return icon;
+        }
+        FrameLayout box = new FrameLayout(ctx);
+        AvatarView avatar = new AvatarView(ctx);
+        avatar.setBitmap(item.largeIcon);
+        box.addView(avatar, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+
+        ImageView badge = new ImageView(ctx);
+        if (item.icon != null) badge.setImageDrawable(item.icon);
+        badge.setScaleType(ImageView.ScaleType.CENTER_INSIDE);
+        GradientDrawable bbg = new GradientDrawable();
+        bbg.setShape(GradientDrawable.OVAL);
+        bbg.setColor(0xF2FFFFFF);
+        bbg.setStroke(Math.max(1, dp(1)), 0x40FFFFFF);
+        badge.setBackground(bbg);
+        badge.setPadding(dp(2), dp(2), dp(2), dp(2));
+        FrameLayout.LayoutParams blp = new FrameLayout.LayoutParams(dp(20), dp(20));
+        blp.gravity = Gravity.END | Gravity.BOTTOM;
+        box.addView(badge, blp);
+        return box;
+    }
+
+    /** 右侧头像：largeIcon 居中裁成圆角方形（不再裁圆，也不叠应用角标），参考系统新样式。 */
+    private View makeRightAvatar(final DataStore.Item item) {
+        AvatarView avatar = new AvatarView(getContext());
+        avatar.setRoundedSquare(true);
+        avatar.setBitmap(item.largeIcon);
+        return avatar;
+    }
+
+    /** 非交互卡片（如带头像的消息通知）的右侧列：时间在上，圆角方形头像在下。 */
+    private void attachRightAvatar(final LinearLayout top, final DataStore.Item item) {
+        final Context ctx = getContext();
+        LinearLayout col = new LinearLayout(ctx);
+        col.setOrientation(LinearLayout.VERTICAL);
+        col.setGravity(Gravity.END);
+
+        TextView time = new TextView(ctx);
+        time.setText(formatTime(item.time));
+        time.setTextColor(0xB3FFFFFF);
+        time.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        time.setGravity(Gravity.END);
+        time.setSingleLine(true);
+        col.addView(time, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        View avatar = makeRightAvatar(item);
+        LinearLayout.LayoutParams alp = new LinearLayout.LayoutParams(dp(46), dp(46));
+        alp.topMargin = dp(4);
+        alp.gravity = Gravity.END;
+        col.addView(avatar, alp);
+
+        LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        clp.leftMargin = dp(8);
+        clp.gravity = Gravity.TOP;
+        top.addView(col, clp);
+    }
+
+    /** 在卡片右侧（时间下方）挂上圆角回复/展开图标；展开后整个右列隐藏，时间回到标题行。 */
+    private void attachActionUi(final LinearLayout top, final DataStore.Item item,
+                                final String tag, final ActionUi ui, boolean addRightAvatar) {
+        final Context ctx = getContext();
+        LinearLayout col = new LinearLayout(ctx);
+        col.setOrientation(LinearLayout.VERTICAL);
+        col.setGravity(Gravity.END);
+
+        TextView time = new TextView(ctx);
+        time.setText(formatTime(item.time));
+        time.setTextColor(0xB3FFFFFF);
+        time.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        time.setGravity(Gravity.END);
+        time.setSingleLine(true);
+        col.addView(time, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        // 展开/回复按钮宽度严格跟随时间文本宽度（不为按钮额外撑宽右列）；高度取同宽做圆角方块。
+        int triggerSize = Math.max(dp(14),
+                (int) Math.ceil(time.getPaint().measureText(time.getText().toString())));
+        FrameLayout trigger = makeActionTrigger(ctx, tag, triggerSize);
+        LinearLayout.LayoutParams tlp = new LinearLayout.LayoutParams(triggerSize, triggerSize);
+        tlp.topMargin = dp(3);
+        tlp.gravity = Gravity.END;
+        col.addView(trigger, tlp);
+
+        if (addRightAvatar) {
+            View avatar = makeRightAvatar(item);
+            LinearLayout.LayoutParams alp = new LinearLayout.LayoutParams(dp(46), dp(46));
+            alp.topMargin = dp(4);
+            alp.gravity = Gravity.END;
+            col.addView(avatar, alp);
+        }
+
+        LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        clp.leftMargin = dp(8);
+        clp.gravity = addRightAvatar ? Gravity.TOP : Gravity.CENTER_VERTICAL;
+        top.addView(col, clp);
+        ui.rightCol = col;
+        ui.trigger = trigger;
+    }
+
+    /** 圆角展开/回复按钮：宽度=时间文本宽度（约 28-32dp），不再额外撑宽；圆角约为边长的 36%。 */
+    private FrameLayout makeActionTrigger(final Context ctx, final String tag, final int sizePx) {
+        FrameLayout button = new FrameLayout(ctx);
+        GradientDrawable bg = new GradientDrawable();
+        bg.setShape(GradientDrawable.RECTANGLE);
+        bg.setCornerRadius(sizePx * 0.36f);
+        bg.setColor(0x29FFFFFF);
+        bg.setStroke(Math.max(1, dp(1)), 0x59FFFFFF);
+        button.setBackground(bg);
+        button.setClickable(true);
+        button.setFocusable(true);
+        View glyph = "r".equals(tag) ? new ReplyIconView(ctx) : new ExpandArrowView(ctx);
+        int glyphSize = Math.max(dp(12), Math.round(sizePx * 0.62f));
+        FrameLayout.LayoutParams ilp = new FrameLayout.LayoutParams(glyphSize, glyphSize);
+        ilp.gravity = Gravity.CENTER;
+        button.addView(glyph, ilp);
+        return button;
+    }
+
+    /**
+     * 回复/按钮卡片：列表里始终是折叠态（普通卡片 + 右下角圆角图标）。
+     * 点击右下角图标不再就地展开，而是和长按一样进入同一个“通知管理态”；
+     * 进入管理态后由 RowAction.apply(true) 把这张被强调的卡片展开为输入框或按钮行。
+     */
+    private void addActionDisclosure(final DataStore.Item item, final LinearLayout card,
+                                     final LinearLayout wrap, final String tag,
+                                     final ActionUi ui, boolean startExpanded) {
+        final RowAction action = new RowAction(card, wrap, ui, tag);
+        rowActions.put(card, action);
+        card.addView(wrap, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        ui.trigger.setOnClickListener(v -> {
+            if (manageLayer != null || managingPending || manageExiting) return;
+            // 点击右下角回复/展开按钮：进入管理态并展开，回复类型自动弹出软键盘。
+            enterManageMode(card, item, false, true, true);
+        });
+        action.apply(false);
+    }
+
+    /** 展开回复输入框后请求焦点并主动调起软键盘；必须等输入框完成 attach/layout 再 showSoftInput。 */
+    private void showReplyKeyboard(final View wrap) {
+        View found = wrap.findViewWithTag("reply_input");
+        if (!(found instanceof EditText)) return;
+        final EditText input = (EditText) found;
+        // 控制中心宿主窗口是 FLAG_ALT_FOCUSABLE_IM（非输入法窗口），不摘掉这个 flag 时
+        // InputMethodManager 仍把 IME 目标留在桌面 Launcher 上，showSoftInput 不会弹出。
+        setHostImeAllowed(true);
+        input.postDelayed(() -> {
+            input.setFocusable(true);
+            input.setFocusableInTouchMode(true);
+            input.requestFocus();
+            input.postDelayed(() -> {
+                if (input.getWindowToken() == null) return;
+                android.view.inputmethod.InputMethodManager imm =
+                        (android.view.inputmethod.InputMethodManager) getContext()
+                                .getSystemService(Context.INPUT_METHOD_SERVICE);
+                if (imm != null) imm.showSoftInput(input, 0);
+                ensureReplyAboveIme(wrap);
+                wrap.postDelayed(() -> ensureReplyAboveIme(wrap), 300);
+                wrap.postDelayed(() -> ensureReplyAboveIme(wrap), 600);
+                wrap.postDelayed(() -> ensureReplyAboveIme(wrap), 1000);
+            }, 90);
+        }, 70);
+    }
+
+    /** 回复输入框可能位于管理图层（被强调的卡片）或普通滚动列表；两种情况分别保证它在键盘上方。 */
+    private void ensureReplyAboveIme(final View wrap) {
+        if (manageLayer != null && managedRow != null) {
+            updateManagedImePosition();
+        } else {
+            scrollReplyIntoView(wrap);
+        }
+    }
+
+    /** 逐帧跟随软键盘顶边：只在回复管理态生效；键盘收起时 wantedShift 回到 0，卡片先回长按初始位置。 */
+    private final Runnable managedImeTracker = new Runnable() {
+        @Override
+        public void run() {
+            if (!managedImeTracking) return;
+            updateManagedImePosition();
+            postOnAnimation(this);
+        }
+    };
+
+    private void startManagedImeTracking() {
+        if (managedImeTracking) return;
+        managedImeTracking = true;
+        postOnAnimation(managedImeTracker);
+    }
+
+    private void stopManagedImeTracking() {
+        managedImeTracking = false;
+        removeCallbacks(managedImeTracker);
+    }
+
+    /**
+     * 可回复通知展开后的底部实时贴住软键盘顶边（可盖住下方小圆片）：
+     *  - 基准位置 = 长按进入管理态后的位置（managedBaseRowTop - lift，高度 managedExpandedHeight）；
+     *  - wantedShift = max(0, 基准底边 + 12dp - 当前可见窗口底边)；
+     *  - 键盘动画每一帧/软键盘高度变化都会重算；键盘收起时 wantedShift 回到 0，
+     *    卡片先回到长按位置，而不是直接跳回列表；
+     *  - 卡片与圆片一起上移，圆片会被键盘遮住（这是允许的），不与键盘比高度。
+     */
+    private void updateManagedImePosition() {
+        final View row = managedRow;
+        final LinearLayout pills = managedPills;
+        if (row == null || pills == null || manageLayer == null || manageExiting) return;
+        ViewGroup.LayoutParams rawR = row.getLayoutParams();
+        ViewGroup.LayoutParams rawP = pills.getLayoutParams();
+        if (!(rawR instanceof FrameLayout.LayoutParams) || !(rawP instanceof FrameLayout.LayoutParams)) return;
+        FrameLayout.LayoutParams rlp = (FrameLayout.LayoutParams) rawR;
+        FrameLayout.LayoutParams plp = (FrameLayout.LayoutParams) rawP;
+        Rect visible = new Rect();
+        row.getWindowVisibleDisplayFrame(visible);
+
+        int wantedShift = 0;
+        RowAction action = rowActions.get(row);
+        if (action != null && "r".equals(action.tag) && action.expanded) {
+            int restBottom = managedBaseRowTop - Math.round(managedLiftPx) + managedExpandedHeight;
+            wantedShift = Math.max(0, restBottom + dp(12) - visible.bottom);
+            // 不让卡片顶到窗口外：最多上移到距离窗口顶 12dp。
+            wantedShift = Math.min(wantedShift, Math.max(0, managedBaseRowTop - dp(12)));
+        }
+        if (wantedShift == managedImeShift) return;
+        managedImeShift = wantedShift;
+        rlp.topMargin = managedBaseRowTop - wantedShift;
+        plp.topMargin = managedBasePillsTop - wantedShift;
+        row.requestLayout();
+        pills.requestLayout();
+    }
+
+    /** 普通滚动列表中的回复卡片（备用路径）：滚到键盘上方的可见区域。 */
+    private void scrollReplyIntoView(final View wrap) {
+        if (wrap == null || wrap.getParent() == null) return;
+        wrap.post(() -> {
+            if (wrap.getParent() == null) return;
+            Rect rect = new Rect(0, 0, Math.max(1, wrap.getWidth()), Math.max(1, wrap.getHeight()));
+            scrollView.requestChildRectangleOnScreen(wrap, rect, false);
+            // NotificationShade 是系统窗口，adjustResize 后自绘层的 scrollView 可能仍按全屏高度测量；
+            // 再按“实际可见窗口底边（已扣除输入法高度）”主动补滚一段，确保输入框不被键盘盖住。
+            Rect visible = new Rect();
+            wrap.getWindowVisibleDisplayFrame(visible);
+            int[] loc = new int[2];
+            wrap.getLocationInWindow(loc);
+            int wrapBottom = loc[1] + wrap.getHeight();
+            int delta = wrapBottom + dp(18) - visible.bottom;
+            if (delta > 0) {
+                scrollView.smoothScrollBy(0, delta);
+            }
+        });
+    }
+
+    /**
+     * 控制中心全屏宿主窗口带有 FLAG_ALT_FOCUSABLE_IM（见 dumpsys window 的 NotificationShade）。
+     * 要让软键盘在自绘回复输入框里弹出，必须临时清掉此 flag 并更新窗口布局；收起面板/发送回复后恢复，
+     * 避免整个控制中心长期作为输入法目标。对照原生 RemoteInputView 在输入时让宿主窗口可接受 IME 的做法。
+     */
+    private void setHostImeAllowed(boolean allowed) {
+        try {
+            View root = getRootView();
+            if (root == null) return;
+            ViewGroup.LayoutParams raw = root.getLayoutParams();
+            if (!(raw instanceof WindowManager.LayoutParams)) return;
+            WindowManager.LayoutParams wlp = (WindowManager.LayoutParams) raw;
+            boolean changed = false;
+            if (allowed) {
+                if ((wlp.flags & WindowManager.LayoutParams.FLAG_ALT_FOCUSABLE_IM) != 0) {
+                    wlp.flags &= ~WindowManager.LayoutParams.FLAG_ALT_FOCUSABLE_IM;
+                    changed = true;
+                }
+            } else {
+                if ((wlp.flags & WindowManager.LayoutParams.FLAG_ALT_FOCUSABLE_IM) == 0) {
+                    wlp.flags |= WindowManager.LayoutParams.FLAG_ALT_FOCUSABLE_IM;
+                    changed = true;
+                }
+            }
+            if (!changed) return;
+            WindowManager wm = (WindowManager) root.getContext().getSystemService(Context.WINDOW_SERVICE);
+            if (wm == null) return;
+            wm.updateViewLayout(root, wlp);
+            Log.i(MergeShadeModule.TAG, "host window altFocusableIm=" + (!allowed)
+                    + " flags=0x" + Integer.toHexString(wlp.flags));
+        } catch (Throwable t) {
+            Log.w(MergeShadeModule.TAG, "setHostImeAllowed failed", t);
+        }
     }
 
     /** 会话内记住每个通知各富样式块（按钮/回复/媒体）的展开/收起状态：key#tag -> shown。 */
@@ -1757,6 +2342,22 @@ public final class NotificationOverlayView extends FrameLayout {
         input.setTextColor(0xFFFFFFFF);
         input.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f);
         input.setSingleLine(true);
+        input.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_CAP_SENTENCES);
+        input.setImeOptions(EditorInfo.IME_ACTION_SEND);
+        input.setShowSoftInputOnFocus(true);
+        input.setTag("reply_input");
+        // 长按展开时不自动聚焦；用户手动点输入框后，同样先让宿主窗口可接受 IME 再弹软键盘。
+        input.setOnFocusChangeListener((v, hasFocus) -> {
+            if (!hasFocus) return;
+            setHostImeAllowed(true);
+            input.postDelayed(() -> {
+                if (!input.isFocused() || input.getWindowToken() == null) return;
+                android.view.inputmethod.InputMethodManager imm =
+                        (android.view.inputmethod.InputMethodManager) getContext()
+                                .getSystemService(Context.INPUT_METHOD_SERVICE);
+                if (imm != null) imm.showSoftInput(input, 0);
+            }, 100);
+        });
         GradientDrawable ibg = new GradientDrawable();
         ibg.setColor(0x22FFFFFF);
         ibg.setCornerRadius(dpF(18));
@@ -1765,7 +2366,8 @@ public final class NotificationOverlayView extends FrameLayout {
         input.setPadding(dp(14), dp(8), dp(14), dp(8));
         replyRow.addView(input, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         final DataStore.Item.ActionInfo replyAct = findReplyAction(item);
-        TextView send = new TextView(getContext());
+        final RemoteInput replyInput = freeFormInput(replyAct);
+        final TextView send = new TextView(getContext());
         send.setText("发送");
         send.setTextColor(0xFFFFFFFF);
         send.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.09f);
@@ -1778,10 +2380,45 @@ public final class NotificationOverlayView extends FrameLayout {
         send.setBackground(sbg);
         send.setPadding(dp(14), dp(6), dp(14), dp(6));
         send.setClickable(true);
-        send.setOnClickListener(v -> {
+        send.setEnabled(false);
+        send.setAlpha(0.45f);
+        final Runnable sendReply = () -> {
             String txt = input.getText() == null ? "" : input.getText().toString();
-            if (txt.isEmpty()) return;
-            DataStore.fireAction(item, replyAct, replyInputs(item), txt);
+            if (txt.trim().isEmpty() || replyAct == null || replyInput == null) return;
+            DataStore.fireAction(item, replyAct, replyInput, txt);
+            input.setText("");
+            input.clearFocus();
+            android.view.inputmethod.InputMethodManager imm =
+                    (android.view.inputmethod.InputMethodManager) getContext()
+                            .getSystemService(Context.INPUT_METHOD_SERVICE);
+            if (imm != null) imm.hideSoftInputFromWindow(input.getWindowToken(), 0);
+            setHostImeAllowed(false);
+            // 回复在管理态内输入：发送后退出强调态并刷新列表，等应用更新/清除通知后显示结果。
+            if (manageLayer != null) exitManageMode(true);
+        };
+        send.setOnClickListener(v -> sendReply.run());
+        input.setOnEditorActionListener((v, actionId, event) -> {
+            if (actionId == EditorInfo.IME_ACTION_SEND) {
+                sendReply.run();
+                return true;
+            }
+            return false;
+        });
+        input.addTextChangedListener(new TextWatcher() {
+            @Override
+            public void beforeTextChanged(CharSequence s, int start, int count, int after) {
+            }
+
+            @Override
+            public void onTextChanged(CharSequence s, int start, int before, int count) {
+            }
+
+            @Override
+            public void afterTextChanged(Editable s) {
+                boolean can = s != null && s.toString().trim().length() > 0;
+                send.setEnabled(can);
+                send.setAlpha(can ? 1f : 0.45f);
+            }
         });
         LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
@@ -1793,21 +2430,18 @@ public final class NotificationOverlayView extends FrameLayout {
     private DataStore.Item.ActionInfo findReplyAction(DataStore.Item item) {
         if (item == null || item.actions == null) return null;
         for (DataStore.Item.ActionInfo a : item.actions) {
-            if (a != null && a.remoteInputs != null && a.remoteInputs.length > 0) return a;
+            if (freeFormInput(a) != null) return a;
         }
         return null;
     }
 
-    private RemoteInput[] replyInputs(DataStore.Item item) {
-        DataStore.Item.ActionInfo a = findReplyAction(item);
-        return a == null ? null : a.remoteInputs;
+    private RemoteInput replyInput(DataStore.Item item) {
+        return freeFormInput(findReplyAction(item));
     }
 
     private CharSequence replyHint(DataStore.Item item) {
-        RemoteInput[] ins = replyInputs(item);
-        if (ins != null && ins.length > 0 && ins[0] != null && ins[0].getLabel() != null) {
-            return ins[0].getLabel();
-        }
+        RemoteInput in = replyInput(item);
+        if (in != null && in.getLabel() != null) return in.getLabel();
         return "回复…";
     }
 
@@ -1855,28 +2489,14 @@ public final class NotificationOverlayView extends FrameLayout {
 
     private void onActionClick(final DataStore.Item item, final DataStore.Item.ActionInfo ai) {
         if (item == null || ai == null) return;
-        if (ai.remoteInputs != null && ai.remoteInputs.length > 0) {
-            if (!richReply) return;
-            final EditText input = new EditText(this.getContext());
-            input.setHint(replyHint(item));
-            input.setSingleLine(true);
-            new AlertDialog.Builder(this.getContext())
-                    .setTitle(ai.title == null || ai.title.isEmpty() ? "回复" : ai.title)
-                    .setView(input)
-                    .setPositiveButton("发送", (d, w) -> {
-                        String t = input.getText() == null ? "" : input.getText().toString();
-                        if (t.isEmpty()) return;
-                        DataStore.fireAction(item, ai, ai.remoteInputs, t);
-                    })
-                    .setNegativeButton("取消", null)
-                    .show();
-            return;
-        }
         try {
             DataStore.fireAction(item, ai, null, null);
         } catch (Throwable t) {
             listener.onClick(item);
         }
+        // 普通按钮点击后不收起控制中心，但退出管理态回到通知列表，让应用更新/清除通知后的
+        // 结果能立即重建显示（否则管理态期间刷新被暂停，会一直停留在旧卡片）。
+        if (manageLayer != null) exitManageMode(true);
     }
 
     // ---------------------------------------------------------------- 底部空白区域：点击/上滑收起控制中心
@@ -1934,6 +2554,10 @@ public final class NotificationOverlayView extends FrameLayout {
             releaseGVt();
             gVt = VelocityTracker.obtain();
             gVt.addMovement(ev);
+            // 在 ACTION_DOWN 这一刻冻结策略：若此时列表还能继续向下滚（用户未滑到底），
+            // 则这一次手势即使滑到最底部并继续越界，也不触发退出；下一次新手势再重新判定。
+            suppressBottomExitForGesture = bottomExitOnlyAtBottom
+                    && scrollView.canScrollVertically(1);
         } else if (gVt != null) {
             gVt.addMovement(ev);
         }
@@ -1951,14 +2575,21 @@ public final class NotificationOverlayView extends FrameLayout {
                 if (over < 0f) {
                     float maxOver = scrollView.getMaxOver();
                     boolean dismiss = -over > maxOver * PULL_TO_DISMISS_FRACTION || vy < -2200f;
-                    if (dismiss) listener.onCollapseRequested();
+                    boolean allowed = !suppressBottomExitForGesture;
+                    Log.i(MergeShadeModule.TAG, "bottom exit gesture over=" + over
+                            + " maxOver=" + maxOver + " vy=" + vy + " dismiss=" + dismiss
+                            + " allowed=" + allowed + " onlyAtBottom=" + bottomExitOnlyAtBottom);
+                    if (dismiss && allowed) listener.onCollapseRequested();
                 }
             }
+            suppressBottomExitForGesture = false;
         }
         return handled;
     }
 
     private VelocityTracker gVt;
+    /** 本次手势开始时列表还能继续下滑（未到底）：整个手势都不触发底部退出。 */
+    private boolean suppressBottomExitForGesture;
     private void releaseGVt() {
         if (gVt != null) {
             gVt.recycle();
@@ -2254,7 +2885,10 @@ public final class NotificationOverlayView extends FrameLayout {
 
     private void beginManagePress(final View row, final DataStore.Item item) {
         if (manageLayer != null || managingPending || manageExiting) return;
-        enterManageMode(row, item, false);
+        // 可交互通知长按：和原生通知中心一样，长按进入管理界面时就展开它的输入框/按钮；
+        // 普通通知仍然只进入管理界面，不展开。
+        // 长按进入管理态：可交互卡片同样展开输入框/按钮，但回复类型不自动弹软键盘。
+        enterManageMode(row, item, false, rowActions.containsKey(row), false);
     }
 
     private void appendManageAppSuffix(View row, DataStore.Item item) {
@@ -2280,8 +2914,11 @@ public final class NotificationOverlayView extends FrameLayout {
         }
     }
 
-    private void enterManageMode(View row, DataStore.Item item, boolean group) {
+    private void enterManageMode(View row, DataStore.Item item, boolean group, boolean expandAction,
+                                  boolean autoKeyboard) {
         if (manageLayer != null) return;
+        final RowAction action = (!group && expandAction) ? rowActions.get(row) : null;
+        final boolean doExpand = action != null;
         final float pressedScale = Math.max(0.88f, Math.min(1f, row.getScaleX()));
         row.animate().cancel();
         // 取未变换坐标：按压缩放会让 getLocationInWindow 返回缩放后的左边界，导致卡片横移
@@ -2342,6 +2979,16 @@ public final class NotificationOverlayView extends FrameLayout {
         row.setTranslationY(0f);
         row.setAlpha(1f);
 
+        // 可交互卡片：在搬进管理图层前先切到展开态并测量“展开后的高度”，
+        // 这样悬浮卡片不会沿用折叠高度，下方管理圆片也能直接放到展开卡片的下面。
+        int layerH = h;
+        if (doExpand) {
+            action.apply(true);
+            row.measure(View.MeasureSpec.makeMeasureSpec(w, View.MeasureSpec.EXACTLY),
+                    View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED));
+            layerH = Math.max(h, row.getMeasuredHeight());
+        }
+
         final Context ctx = getContext();
         final FrameLayout layer = new FrameLayout(ctx);
         layer.setClipChildren(false);
@@ -2351,7 +2998,7 @@ public final class NotificationOverlayView extends FrameLayout {
 
         final int cardLeft = rl[0] - pWinX;
         final int cardTop = rl[1] - pWinY;
-        FrameLayout.LayoutParams rlp = new FrameLayout.LayoutParams(w, h);
+        FrameLayout.LayoutParams rlp = new FrameLayout.LayoutParams(w, layerH);
         rlp.gravity = Gravity.TOP | Gravity.START;
         rlp.leftMargin = cardLeft;
         rlp.topMargin = cardTop;
@@ -2376,6 +3023,14 @@ public final class NotificationOverlayView extends FrameLayout {
                 listener.onDisableApp(item.pkg);
             });
         }
+        // 小窗打开放在「更多设置」左边（用户 20:05 指定）；只在该通知的目标确实支持小窗时显示
+        // （Android 系统通知的 contentIntent 指向系统设置，设置不支持小窗，因此不显示此圆片）。
+        if (DataStore.canOpenInSmallWindow(item)) {
+            addPill(pills, "小窗打开", PillIconView.ICON_SMALL_WINDOW, () -> {
+                exitManageMode(true);
+                listener.onOpenInSmallWindow(item);
+            });
+        }
         addPill(pills, "更多设置", PillIconView.ICON_MORE, () -> {
             exitManageMode(true);
             listener.onOpenNotificationSettings(item.pkg);
@@ -2384,8 +3039,13 @@ public final class NotificationOverlayView extends FrameLayout {
                 w, ViewGroup.LayoutParams.WRAP_CONTENT);
         plp.gravity = Gravity.TOP | Gravity.START;
         plp.leftMargin = cardLeft;
-        float visualBottom = cardTop + h / 2f + (h / 2f) * targetScale - managedLiftPx;
-        plp.topMargin = Math.round(visualBottom + dpF(34f));
+        float visualBottom = cardTop + layerH / 2f + (layerH / 2f) * targetScale - managedLiftPx;
+        managedBaseRowTop = cardTop;
+        managedBasePillsTop = Math.round(visualBottom + dpF(34f));
+        managedCollapsedHeight = h;
+        managedExpandedHeight = layerH;
+        managedImeShift = 0;
+        plp.topMargin = managedBasePillsTop;
         layer.addView(pills, plp);
         pills.setAlpha(0f);
 
@@ -2438,6 +3098,15 @@ public final class NotificationOverlayView extends FrameLayout {
                 .setInterpolator(new DecelerateInterpolator(1.6f))
                 .start();
         pills.animate().alpha(1f).setDuration(180).setStartDelay(40).start();
+        if (doExpand && "r".equals(action.tag)) {
+            startManagedImeTracking();
+            if (autoKeyboard) {
+                final View wrapForIme = action.wrap;
+                wrapForIme.postDelayed(() -> {
+                    if (manageLayer == layer && action.expanded) showReplyKeyboard(wrapForIme);
+                }, 180);
+            }
+        }
     }
 
     private void addPill(LinearLayout parent, String label, int iconType, Runnable action) {
@@ -2454,7 +3123,25 @@ public final class NotificationOverlayView extends FrameLayout {
         circle.setColor(0x38FFFFFF);
         circle.setStroke(Math.max(1, dp(1)), 0x59FFFFFF);
         chip.setBackground(circle);
-        PillIconView icon = new PillIconView(ctx, iconType);
+        View icon;
+        if (iconType == PillIconView.ICON_SMALL_WINDOW) {
+            // 小窗图标用 GradientDrawable 的透明填充 + 白色 stroke 绘制，避免 Canvas 描边在部分
+            // HyperOS 图形栈上被栅格化成实心白块；边框粗细与其它圆片图标一致（1.9dp）。
+            FrameLayout outlineBox = new FrameLayout(ctx);
+            View outline = new View(ctx);
+            GradientDrawable line = new GradientDrawable();
+            line.setShape(GradientDrawable.RECTANGLE);
+            line.setColor(0x00000000);
+            line.setStroke(Math.max(1, Math.round(dpF(1.9f))), 0xFFFFFFFF);
+            line.setCornerRadius(dpF(2.2f));
+            outline.setBackground(line);
+            FrameLayout.LayoutParams olp = new FrameLayout.LayoutParams(dp(13), dp(17));
+            olp.gravity = Gravity.CENTER;
+            outlineBox.addView(outline, olp);
+            icon = outlineBox;
+        } else {
+            icon = new PillIconView(ctx, iconType);
+        }
         FrameLayout.LayoutParams ilp = new FrameLayout.LayoutParams(dp(26), dp(26));
         ilp.gravity = Gravity.CENTER;
         chip.addView(icon, ilp);
@@ -2472,24 +3159,116 @@ public final class NotificationOverlayView extends FrameLayout {
         pill.addView(tv, tlp);
 
         pill.setOnClickListener(v -> action.run());
+        // 所有圆片使用相同宽度，使圆形图标中心等间距（此前按文字宽度 wrap_content，文字长短不同会让间距不等）。
         LinearLayout.LayoutParams plp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+                dp(92), ViewGroup.LayoutParams.WRAP_CONTENT);
         plp.leftMargin = dp(16);
         plp.rightMargin = dp(16);
         parent.addView(pill, plp);
     }
 
-    /** 外部点击退出管理：圆片淡出，卡片平滑移动回原卡槽，同时其余通知从模糊淡入。 */
+    private void resetManagedGeometry() {
+        managedImeTracking = false;
+        removeCallbacks(managedImeTracker);
+        managedBaseRowTop = 0;
+        managedBasePillsTop = 0;
+        managedCollapsedHeight = 0;
+        managedExpandedHeight = 0;
+        managedImeShift = 0;
+    }
+
+    /**
+     * 外部点击退出管理。普通通知：圆片淡出、卡片缩放/上浮恢复、其余通知淡入。
+     * 可交互卡片（已展开输入框/按钮）：完整收起动画——从当前（可能因键盘上移的）位置和展开高度，
+     * 同步把 topMargin 移回原卡槽、translationY 从 -lift 回到 0、卡片高度从展开高度缩回折叠高度，
+     * 小圆片淡出、通知列表淡入；动画结束后才折回内容并插回原列表，不再出现“短动画后闪回”。
+     */
     private void exitManageModeAnimated(final boolean requestRefresh) {
         final FrameLayout layer = manageLayer;
         if (layer == null || manageExiting) return;
         manageExiting = true;
+        stopManagedImeTracking();
+        RowAction action = managedRow == null ? null : rowActions.get(managedRow);
+        if (action != null && "r".equals(action.tag)) hideReplyKeyboard(action.wrap);
+        if (rootFadeAnim != null) {
+            rootFadeAnim.cancel();
+            rootFadeAnim = null;
+        }
+        final View row = managedRow;
+        final LinearLayout pills = managedPills;
+
+        if (row != null && action != null && action.expanded
+                && row.getLayoutParams() instanceof FrameLayout.LayoutParams) {
+            final FrameLayout.LayoutParams rlp = (FrameLayout.LayoutParams) row.getLayoutParams();
+            final int startTop = rlp.topMargin;
+            final int startHeight = rlp.height;
+            final int endHeight = managedCollapsedHeight > 0 ? managedCollapsedHeight : startHeight;
+            final int endTop = managedBaseRowTop;
+            final float startTranslation = row.getTranslationY();
+
+            if (pills != null) pills.setAlpha(1f);
+            row.animate().cancel();
+            root.setVisibility(View.VISIBLE);
+            root.setAlpha(0f);
+
+            // 两段式退场（不回依赖 clipChildren，避免输入框/按钮画到卡片外）：
+            //  1) 前 ~28%：卡片保持展开高度与位置，只把输入区/按钮行 alpha 1→0；
+            //  2) 后 ~72%：此时 wrap 已 GONE（不会溢出、也不会被压扁），再把卡片高度从展开值
+            //     平滑缩到折叠值、topMargin 回原卡槽、translationY 回 0，同时列表淡入、圆片淡出。
+            final float fadeEnd = 0.28f;
+            final ValueAnimator anim = ValueAnimator.ofFloat(0f, 1f);
+            anim.setDuration(340);
+            anim.setInterpolator(new DecelerateInterpolator(1.4f));
+            anim.addUpdateListener(a -> {
+                if (manageLayer != layer) return;
+                float f = (float) a.getAnimatedValue();
+                if (f < fadeEnd) {
+                    float t = f / fadeEnd;
+                    action.wrap.setAlpha(1f - t);
+                    if (pills != null) pills.setAlpha(1f - t);
+                    root.setAlpha(t * 0.35f);
+                    return;
+                }
+                if (action.expanded) {
+                    // 展开区已淡出为 0，再切回折叠内容；外层 row 仍保持 startHeight，不会跳高度。
+                    action.apply(false);
+                }
+                float g = (f - fadeEnd) / (1f - fadeEnd);
+                rlp.topMargin = Math.round(startTop + (endTop - startTop) * g);
+                rlp.height = Math.round(startHeight + (endHeight - startHeight) * g);
+                row.setTranslationY(startTranslation + (0f - startTranslation) * g);
+                row.setScaleX(1f);
+                row.setScaleY(1f);
+                row.requestLayout();
+                if (pills != null) pills.setAlpha(0f);
+                root.setAlpha(0.35f + 0.65f * g);
+            });
+            anim.addListener(new AnimatorListenerAdapter() {
+                private boolean cancelled;
+
+                @Override
+                public void onAnimationCancel(Animator a) {
+                    cancelled = true;
+                }
+
+                @Override
+                public void onAnimationEnd(Animator a) {
+                    if (manageExitAnim == anim) manageExitAnim = null;
+                    if (cancelled || manageLayer != layer) return;
+                    finishManageExit(layer, requestRefresh);
+                }
+            });
+            manageExitAnim = anim;
+            anim.start();
+            return;
+        }
+
+        // 普通通知（无展开内容）的退出：保留原来的短上浮恢复 + 列表淡入。
         if (managedPills != null) {
             managedPills.animate().cancel();
             managedPills.animate().alpha(0f).setDuration(90).start();
         }
         // 背景通知淡入
-        if (rootFadeAnim != null) rootFadeAnim.cancel();
         root.setVisibility(View.VISIBLE);
         root.setAlpha(0f);
         ValueAnimator fadeIn = ValueAnimator.ofFloat(0f, 1f);
@@ -2503,7 +3282,6 @@ public final class NotificationOverlayView extends FrameLayout {
         fadeIn.start();
         rootFadeAnim = fadeIn;
 
-        final View row = managedRow;
         if (row != null) {
             row.animate().cancel();
             row.animate().scaleX(1f).scaleY(1f).translationY(0f).translationX(0f)
@@ -2518,17 +3296,25 @@ public final class NotificationOverlayView extends FrameLayout {
 
     private void finishManageExit(FrameLayout layer, boolean requestRefresh) {
         if (manageLayer != layer) return;
+        stopManagedImeTracking();
+        if (manageExitAnim != null) {
+            ValueAnimator a = manageExitAnim;
+            manageExitAnim = null;
+            a.cancel();
+        }
         manageLayer = null;
         manageExiting = false;
         View row = managedRow;
         if (row != null) {
             row.animate().cancel();
+            setRowClipping(row, false);
             row.setScaleX(1f);
             row.setScaleY(1f);
             row.setTranslationX(0f);
             row.setTranslationY(0f);
             row.setAlpha(1f);
             restoreRowInteraction(row);
+            collapseManagedAction(row);
             if (row.getParent() instanceof ViewGroup) {
                 ((ViewGroup) row.getParent()).removeView(row);
             }
@@ -2553,6 +3339,7 @@ public final class NotificationOverlayView extends FrameLayout {
         managedItem = null;
         managedPills = null;
         managedIsGroup = false;
+        resetManagedGeometry();
         if (rootFadeAnim != null) {
             rootFadeAnim.cancel();
             rootFadeAnim = null;
@@ -2582,9 +3369,48 @@ public final class NotificationOverlayView extends FrameLayout {
         }
     }
 
+    /** 管理退出时把可交互卡片恢复成折叠态（同时收起输入法并恢复宿主窗口的 IME 限制）。 */
+    private void setRowClipping(final View row, boolean clip) {
+        if (row instanceof ViewGroup) {
+            ((ViewGroup) row).setClipChildren(clip);
+            ((ViewGroup) row).setClipToPadding(clip);
+        }
+    }
+
+    private void collapseManagedAction(final View row) {
+        if (row == null) return;
+        RowAction action = rowActions.get(row);
+        if (action == null) return;
+        if ("r".equals(action.tag)) hideReplyKeyboard(action.wrap);
+        if (action.expanded) action.apply(false);
+    }
+
+    /** 隐藏回复输入框的软键盘并恢复 NotificationShade 的 ALT_FOCUSABLE_IM 标志。 */
+    private void hideReplyKeyboard(final View wrap) {
+        if (wrap != null) {
+            View v = wrap.findViewWithTag("reply_input");
+            if (v instanceof EditText) {
+                EditText input = (EditText) v;
+                input.clearFocus();
+                android.view.inputmethod.InputMethodManager imm =
+                        (android.view.inputmethod.InputMethodManager) getContext()
+                                .getSystemService(Context.INPUT_METHOD_SERVICE);
+                if (imm != null) imm.hideSoftInputFromWindow(input.getWindowToken(), 0);
+            }
+        }
+        setHostImeAllowed(false);
+    }
+
     /** 立即退出管理（圆片操作 / 控制中心收起 / 列表重建时使用）。 */
     private void exitManageMode(boolean requestRefresh) {
         boolean had = manageLayer != null || managedRow != null;
+        stopManagedImeTracking();
+        if (manageExitAnim != null) {
+            ValueAnimator a = manageExitAnim;
+            manageExitAnim = null;
+            a.cancel();
+        }
+        if (managedRow != null) collapseManagedAction(managedRow);
         if (rootFadeAnim != null) {
             rootFadeAnim.cancel();
             rootFadeAnim = null;
@@ -2603,6 +3429,7 @@ public final class NotificationOverlayView extends FrameLayout {
             // 立即退出（圆片操作/面板收起）时卡片可能还停留在管理态的缩放/上浮/透明状态，
             // 插回原位前必须还原，否则列表里会留下偏移或半透明（同一数据不重建时会一直保留）
             row.animate().cancel();
+            setRowClipping(row, false);
             row.setScaleX(1f);
             row.setScaleY(1f);
             row.setTranslationX(0f);
@@ -2636,6 +3463,7 @@ public final class NotificationOverlayView extends FrameLayout {
         managedItem = null;
         managedPills = null;
         managedIsGroup = false;
+        resetManagedGeometry();
         managingPending = false;
         manageExiting = false;
         if (root != null) {

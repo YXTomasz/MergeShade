@@ -27,13 +27,38 @@ final class BounceScrollView extends ScrollView {
     private static final float DAMPING = 0.55f;
     /** 单侧最大越界位移（dp） */
     private static final float MAX_OVER_DP = 110f;
+    /**
+     * 系统原生控制中心 StackStateAnimatorInjector.overScrollConfig 的参数：
+     * AnimConfig.setEase(-2, new float[]{0.95f, 0.35f})（-2 = SPRING）。
+     * EaseManager 把第 0 个作为 damping（阻尼比）、第 1 个作为 response（周期，秒）；
+     * 对应物理弹簧 ω0=2π/response、k=ω0²、c=2·damping·ω0。
+     */
+    private static final float NATIVE_DAMPING = 0.95f;
+    private static final float NATIVE_RESPONSE_SECONDS = 0.35f;
+    /** 系统原生拖动阻尼系数（rubberBandFactor = 0.4）：通知移动距离 = 手指越界距离 × 0.4。 */
+    private static final float NATIVE_DRAG_FACTOR = 0.4f;
 
     private final float maxOver;
+    /** 用户可调：回弹响应时间（秒）。默认 0.35s = 系统原生值；越大越软、越小越硬。 */
+    private float springDamping = NATIVE_DAMPING;
+    private float springResponse = NATIVE_RESPONSE_SECONDS;
+    private float dragFactor = NATIVE_DRAG_FACTOR;
+    /**
+     * App 页面模式：复刻 KernelSU 使用的 Miuix overScrollVertical 物理。
+     * 阻尼距离 = range * (x - x² + x³/3)，x=min(|raw|/range,1)，range=视口高度；
+     * 松手后为临界阻尼弹簧（ζ=1），周期 0.4s，初速绝对值 >5000 px/s 时用 0.55s。
+     */
+    private boolean miuixMode;
+    private float miuixSpringPeriod = 0.4f;
+    private float miuixSpringStartPos;
 
     private int activePointerId = -1;
     private float lastY;          // 上一帧的 raw Y
     private boolean overTop;      // 正在顶部下拉越界（translationY > 0）
     private boolean overBottom;   // 正在底部上拉越界（translationY < 0）
+    /** 预览实例：从手势按下起就不允许外层设置页 ScrollView 抢滚动，保证越界体验与通知界面一致。 */
+    private boolean disallowParentIntercept;
+    private Runnable overscrollChangedListener;
     private float overAccum;      // 越界累计量（px，手指多拉的总量，不设上限；位移 = 饱和映射(overAccum)）
     private VelocityTracker vt;
 
@@ -53,8 +78,8 @@ final class BounceScrollView extends ScrollView {
             long now = System.currentTimeMillis();
             float dt = Math.min(0.032f, (now - flingLastT) / 1000f);
             flingLastT = now;
-            float k = 420f, zeta = 0.78f;
-            float c = 2f * zeta * (float) Math.sqrt(k);
+            float k = springStiffness();
+            float c = springDampingCoeff(k);
             float a = -k * flingAccum - c * flingVel;
             flingVel += a * dt;
             flingAccum += flingVel * dt;
@@ -74,7 +99,11 @@ final class BounceScrollView extends ScrollView {
     /** 越界位移打在内容容器（listContainer）上，scrollView 本身不动，避免视口错位/盖住标题栏。 */
     private void setContentTranslationY(float v) {
         View child = getChildCount() > 0 ? getChildAt(0) : null;
-        if (child != null) child.setTranslationY(v);
+        if (child != null && child.getTranslationY() != v) {
+            child.setTranslationY(v);
+            Runnable l = overscrollChangedListener;
+            if (l != null) l.run();
+        }
     }
 
     private float contentTranslationY() {
@@ -82,18 +111,34 @@ final class BounceScrollView extends ScrollView {
         return child != null ? child.getTranslationY() : 0f;
     }
 
-    /** 越界累计量 -> 视觉位移的饱和映射：趋近 maxOver 但永不到达（几乎无限拉，越拉越重）。 */
+    /**
+     * 越界累计量 -> 视觉位移：按系统原生 rubberBandFactor 线性阻尼（默认 0.4）。
+     * 系数越大，同一段手指越界距离下通知实际移动越多（抵抗越小）。仅保留一个远高于正常拖动
+     * 范围的保护上限，避免极端拖动把内容拉出屏幕。
+     */
     private float overscrollToOffset(float accum) {
-        float x = Math.abs(accum) / maxOver;
-        float v = maxOver * (1f - 1f / (x + 1f));   // x→∞ 时趋近 maxOver
-        return Math.copySign(v, accum);
+        if (miuixMode) {
+            float range = Math.max(1f, getHeight());
+            float x = Math.max(0f, Math.min(Math.abs(accum) / range, 1f));
+            double damped = x - (double) x * x + ((double) x * x * x) / 3.0;
+            return Math.copySign((float) (damped * range), accum);
+        }
+        float v = accum * dragFactor;
+        float limit = maxOver * 2.5f;
+        return Math.max(-limit, Math.min(limit, v));
     }
 
     /** 视觉位移 -> 越界累计量（反解，用于回推时从当前位移继续扣）。 */
     private float offsetToOverscroll(float offset) {
-        float a = Math.min(Math.abs(offset), maxOver * 0.999f);
-        float x = maxOver / (maxOver - a) - 1f;
-        return Math.copySign(x * maxOver, offset);
+        if (miuixMode) {
+            float range = Math.max(1f, getHeight());
+            float a = Math.min(Math.abs(offset), range / 3f);
+            if (a <= 0f) return 0f;
+            double base = range - 3.0 * a;
+            double part2 = Math.pow(range, 2.0 / 3.0) * Math.signum(base) * Math.pow(Math.abs(base), 1.0 / 3.0);
+            return (float) Math.copySign(range - part2, offset);
+        }
+        return offset / Math.max(0.05f, dragFactor);
     }
 
     // ------------------------------------------------------------------ Folme（反射）
@@ -123,7 +168,7 @@ final class BounceScrollView extends ScrollView {
     private static Object prop;                  // ValueProperty("over_scroll")
     private static Object listenerProxy;         // TransitionListener 代理（保持强引用）
 
-    private static synchronized boolean initFolme() {
+    private synchronized boolean initFolme() {
         ClassLoader clNow = MergeShadeModule.pluginLoader();
         if (clNow == null) return false;   // 插件还没加载：不缓存失败，下次再试
         if (folmeInit) return folmeOk;
@@ -147,8 +192,9 @@ final class BounceScrollView extends ScrollView {
             // 模板 config：ease(-2, 参数表)。参数表尽量贴近原生的弹簧配置。
             baseConfig = cAnimConfig.getConstructor().newInstance();
             Method setEase = cAnimConfig.getMethod("setEase", int.class, float[].class);
+            // 与系统原生 overScrollConfig 相同的 SPRING 参数 [damping, response]。
             setEase.invoke(baseConfig, Integer.valueOf(EASE_SPRING),
-                    new float[]{ 0.6f, 0.6f });
+                    new float[]{ springDamping, springResponse });
             mConfigCopyCtor = cAnimConfig.getConstructor(cAnimConfig);
             mSetFromSpeed = cAnimConfig.getMethod("setFromSpeed", float.class);
             mSetConfig = cIStateStyle.getMethod("setConfig", cAnimConfig,
@@ -160,7 +206,8 @@ final class BounceScrollView extends ScrollView {
             // TransitionListener 是抽象类不是接口：直接反射构造（无参）
             listenerProxy = cTransitionListener.getDeclaredConstructor().newInstance();
             folmeOk = true;
-            Log.i(MergeShadeModule.TAG, "BounceScrollView: folme spring enabled");
+            Log.i(MergeShadeModule.TAG, "BounceScrollView: folme spring enabled responseMs="
+                    + Math.round(springResponse * 1000f) + " damping=" + springDamping);
         } catch (Throwable t) {
             folmeOk = false;
             Log.w(MergeShadeModule.TAG, "BounceScrollView: folme unavailable, fallback spring: " + t);
@@ -180,7 +227,10 @@ final class BounceScrollView extends ScrollView {
         public void run() {
             if (!animRunning || usingFolme) return;
             long now = System.currentTimeMillis();
-            float dt = Math.min(0.032f, (now - animLastT) / 1000f);
+            float rawDt = (now - animLastT) / 1000f;
+            // Miuix SpringEngine：dt 夹在 [0.001, 0.016] 秒，逐帧欧拉积分临界阻尼弹簧。
+            float dt = miuixMode ? Math.max(0.001f, Math.min(0.016f, rawDt))
+                    : Math.min(0.032f, rawDt);
             animLastT = now;
             stepSpring(dt);
             if (Float.isNaN(animPos) || Float.isInfinite(animPos)) { animPos = 0f; animVel = 0f; animRunning = false; }
@@ -219,6 +269,35 @@ final class BounceScrollView extends ScrollView {
         setOverScrollMode(OVER_SCROLL_NEVER);
         setVerticalScrollBarEnabled(false);
         setClipToPadding(false);
+    }
+
+    /** 配置的越界拖动阻尼系数（默认系统原生 0.4）；越大越跟手、抵抗越小。 */
+    void setDragFactor(float factor) {
+        dragFactor = Math.max(0.20f, Math.min(0.80f, factor));
+        // 如果当前正停在越界位置，保持累计量与视觉位移一致（正常配置在启动时设置，不涉及拖动中变化）。
+    }
+
+    /** 打开后使用 KernelSU / Miuix 的页面越界回弹物理；通知列表与回弹预览保持原有模式。 */
+    void setMiuixOverscroll(boolean enabled) {
+        miuixMode = enabled;
+        if (enabled) dragFactor = NATIVE_DRAG_FACTOR;
+    }
+
+    void setOnOverscrollChangedListener(Runnable listener) {
+        overscrollChangedListener = listener;
+    }
+
+    void setDisallowParentIntercept(boolean value) {
+        disallowParentIntercept = value;
+    }
+
+    private float springStiffness() {
+        float w0 = (float) (2.0 * Math.PI / Math.max(0.01f, springResponse));
+        return w0 * w0;
+    }
+
+    private float springDampingCoeff(float k) {
+        return 2f * springDamping * (float) Math.sqrt(k);
     }
 
     /** 当前是否处于越界/回弹位移中 */
@@ -356,6 +435,9 @@ final class BounceScrollView extends ScrollView {
     public boolean onInterceptTouchEvent(MotionEvent ev) {
         int action = ev.getActionMasked();
         if (action == MotionEvent.ACTION_DOWN) {
+            if (disallowParentIntercept && getParent() != null) {
+                getParent().requestDisallowInterceptTouchEvent(true);
+            }
             cancelAnim();
             resetOver();
             activePointerId = ev.getPointerId(0);
@@ -494,6 +576,11 @@ final class BounceScrollView extends ScrollView {
     /** scroller 跑完但仍越界：从当前越界位移起，用剩余速度做弹簧回弹。 */
     private void startFlingSpring(float from, float velocity) {
         if (Math.abs(from) <= 0.5f) { setContentTranslationY(0f); return; }
+        if (miuixMode) {
+            flingOverscrolling = false;
+            startMiuixSpring(from, velocity);
+            return;
+        }
         flingOverscrolling = true;
         flingAccum = offsetToOverscroll(from);
         // 初速沿越界方向，但要限幅：scroller 的瞬时速度经常是几千 px/s，
@@ -509,6 +596,9 @@ final class BounceScrollView extends ScrollView {
         int action = ev.getActionMasked();
         switch (action) {
             case MotionEvent.ACTION_DOWN: {
+                if (disallowParentIntercept && getParent() != null) {
+                    getParent().requestDisallowInterceptTouchEvent(true);
+                }
                 cancelAnim();
                 ownFling = false;
                 if (contentTranslationY() != 0f) setContentTranslationY(0f);
@@ -664,6 +754,13 @@ final class BounceScrollView extends ScrollView {
             setContentTranslationY(0f);
             return;
         }
+        if (miuixMode) {
+            // Miuix：直接把松手时的手指速度作为弹簧初始速度，不再乘旧 DAMPING。
+            startMiuixSpring(from, vy);
+            return;
+        }
+        // Folme 的 ValueProperty 回弹驱动在本模块里释放后会残留异常 translation，导致列表消失；
+        // 改回自写弹簧回退，并使用上面解析出的系统原生 SPRING 参数（damping=.95, response=.35）。
         if (false && initFolme()) {
             try {
                 // （Folme 的 to() 从它自己记录的当前值出发；上次动画结束时已归 0，
@@ -703,10 +800,38 @@ final class BounceScrollView extends ScrollView {
         postOnAnimation(animStep);
     }
 
+    /** 复刻 Miuix SpringEngine（临界阻尼，ω=2π/period，Euler 步进，接受初始速度）。 */
+    private void startMiuixSpring(float from, float velocity) {
+        cancelAnim();
+        animPos = from;
+        animVel = velocity;
+        miuixSpringStartPos = from;
+        miuixSpringPeriod = Math.abs(velocity) > 5000f ? 0.55f : 0.4f;
+        animRunning = true;
+        usingFolme = false;
+        animLastT = System.currentTimeMillis();
+        postOnAnimation(animStep);
+    }
+
     private void stepSpring(float dt) {
-        float k = 420f;
-        float zeta = 0.78f;
-        float c = 2f * zeta * (float) Math.sqrt(k);
+        if (miuixMode) {
+            double w = 2.0 * Math.PI / miuixSpringPeriod;
+            double stiffness = w * w;             // k/m = ω²
+            double damping = 2.0 * w;             // c/m = 2ζω, ζ = 1.0
+            animVel += (float) ((-stiffness * animPos - damping * animVel) * dt);
+            animPos += animVel * dt;
+            // Miuix isAtEquilibrium：越过 0 或与目标距离 <1px 即结束。
+            boolean crossed = (miuixSpringStartPos < 0f && animPos > 0f)
+                    || (miuixSpringStartPos > 0f && animPos < 0f);
+            if (crossed || Math.abs(animPos) < 1.0f) {
+                animPos = 0f;
+                animVel = 0f;
+                animRunning = false;
+            }
+            return;
+        }
+        float k = springStiffness();
+        float c = springDampingCoeff(k);
         float a = -k * animPos - c * animVel;
         animVel += a * dt;
         animPos += animVel * dt;

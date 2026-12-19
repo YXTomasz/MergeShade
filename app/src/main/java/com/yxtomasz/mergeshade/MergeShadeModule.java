@@ -87,6 +87,8 @@ public class MergeShadeModule extends XposedModule {
                         Object self = chain.getThisObject();
                         if (self instanceof NotificationListenerService) {
                             DataStore.setListener((NotificationListenerService) self);
+                            // 提前注册 ping/重启广播接收器，避免 SystemUI 重启后尚未展开控制中心时检测不到作用域。
+                            OverlayController.get().registerEarlyReceiver((NotificationListenerService) self);
                             Log.i(TAG, "captured listener: " + self.getClass().getName());
                         }
                     }
