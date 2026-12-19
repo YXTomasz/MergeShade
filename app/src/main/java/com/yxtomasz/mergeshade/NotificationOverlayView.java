@@ -2766,6 +2766,9 @@ public final class NotificationOverlayView extends FrameLayout {
                 case MotionEvent.ACTION_UP: {
                     row.removeCallbacks(longPressTask);
                     if (vDragging) {
+                        // 必须把松手事件交回 scrollView：否则它收不到 ACTION_UP，overTop/overAccum
+                        // 不会复位，也不会启动回弹，通知列表就会停在越界位置（下次从卡片拖动还会续接旧状态）。
+                        scrollView.handleRowDragEvent(ev);
                         vDragging = false;
                         longPressed = false;
                         recycle();
