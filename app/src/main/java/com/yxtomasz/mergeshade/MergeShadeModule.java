@@ -1,0 +1,290 @@
+package com.yxtomasz.mergeshade;
+
+import android.os.Handler;
+import android.os.Looper;
+import android.service.notification.NotificationListenerService;
+import android.service.notification.StatusBarNotification;
+import android.util.Log;
+import android.view.MotionEvent;
+import android.view.View;
+
+import java.lang.reflect.Constructor;
+import java.lang.reflect.Method;
+
+import io.github.libxposed.api.XposedInterface;
+import io.github.libxposed.api.XposedModule;
+import io.github.libxposed.api.XposedModuleInterface;
+
+/**
+ * 合并通知栏（MergeShade）入口。
+ *
+ * 作用域：com.android.systemui。
+ * 1) 在 SystemUI 侧 Hook MiuiNotificationListener，拿到系统通知监听器实例（数据源 + 取消/点击能力）；
+ * 2) 监视 BaseDexClassLoader，捕获 miui.systemui.plugin 插件的 ClassLoader；
+ * 3) 在插件的 ControlCenterWindowViewImpl.onAttachedToWindow 时，把通知列表容器挂进控制中心页左侧。
+ */
+public class MergeShadeModule extends XposedModule {
+    public static final String TAG = "MergeShade";
+
+    private static final String SYSTEMUI_PKG = "com.android.systemui";
+    private static final String PLUGIN_DEX_HINT = "MIUISystemUIPlugin";
+    private static final String PLUGIN_VIEW_CLASS =
+            "miui.systemui.controlcenter.windowview.ControlCenterWindowViewImpl";
+    private static final String SYSTEM_LISTENER_CLASS =
+            "com.android.systemui.statusbar.notification.MiuiNotificationListener";
+
+    private volatile ClassLoader pluginLoader;
+
+    /** 插件 ClassLoader（miuix.animation 等库类在这里；null = 插件还没加载） */
+    static ClassLoader pluginLoader() {
+        return pluginLoaderRef;
+    }
+    private static volatile ClassLoader pluginLoaderRef;
+    private volatile boolean systemHooksInstalled;
+    private volatile boolean pluginHooksInstalled;
+
+    @Override
+    public void onPackageReady(PackageReadyParam param) {
+        try {
+            if (!SYSTEMUI_PKG.equals(param.getPackageName())) return;
+            Log.i(TAG, "onPackageReady " + param.getPackageName()
+                    + " api=" + getApiVersion()
+                    + " framework=" + getFrameworkName() + " " + getFrameworkVersion());
+            installSystemHooks(param.getClassLoader());
+            watchPluginLoader();
+        } catch (Throwable t) {
+            Log.e(TAG, "onPackageReady failed", t);
+        }
+    }
+
+    // ---------------------------------------------------------------- SystemUI side
+
+    private void installSystemHooks(ClassLoader cl) {
+        if (systemHooksInstalled) return;
+        systemHooksInstalled = true;
+        try {
+            Class<?> listenerCls = Class.forName(SYSTEM_LISTENER_CLASS, false, cl);
+            hookListener(listenerCls, "onListenerConnected");
+            hookListener(listenerCls, "onNotificationPosted",
+                    StatusBarNotification.class, NotificationListenerService.RankingMap.class);
+            hookListener(listenerCls, "onNotificationRemoved",
+                    StatusBarNotification.class, NotificationListenerService.RankingMap.class, int.class);
+            hookListener(listenerCls, "onNotificationRankingUpdate",
+                    NotificationListenerService.RankingMap.class);
+            Log.i(TAG, "system hooks installed: " + SYSTEM_LISTENER_CLASS);
+        } catch (Throwable t) {
+            Log.e(TAG, "installSystemHooks failed", t);
+        }
+    }
+
+    private void hookListener(Class<?> cls, String name, Class<?>... params) {
+        try {
+            Method m = cls.getDeclaredMethod(name, params);
+            hook(m).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE).intercept(chain -> {
+                Object result = chain.proceed();
+                try {
+                    if ("onListenerConnected".equals(name)) {
+                        Object self = chain.getThisObject();
+                        if (self instanceof NotificationListenerService) {
+                            DataStore.setListener((NotificationListenerService) self);
+                            Log.i(TAG, "captured listener: " + self.getClass().getName());
+                        }
+                    }
+                    OverlayController.get().scheduleRefresh();
+                } catch (Throwable t) {
+                    Log.w(TAG, "listener hook post failed: " + name, t);
+                }
+                return result;
+            });
+        } catch (Throwable t) {
+            Log.e(TAG, "hookListener " + name + " failed", t);
+        }
+    }
+
+    // ---------------------------------------------------------------- plugin loader
+
+    private void watchPluginLoader() {
+        try {
+            Class<?> baseDex = Class.forName("dalvik.system.BaseDexClassLoader");
+            Constructor<?>[] ctors = baseDex.getDeclaredConstructors();
+            Log.i(TAG, "BaseDexClassLoader ctors: " + ctors.length);
+            for (Constructor<?> ctor : ctors) {
+                try {
+                    hook(ctor).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE).intercept(chain -> {
+                        Object result = chain.proceed();
+                        try {
+                            String dexPath = null;
+                            if (!chain.getArgs().isEmpty() && chain.getArgs().get(0) != null) {
+                                dexPath = String.valueOf(chain.getArgs().get(0));
+                            }
+                            if (dexPath != null && dexPath.contains(PLUGIN_DEX_HINT)) {
+                                Log.i(TAG, "plugin loader created via ctor: " + dexPath);
+                                onPluginLoader((ClassLoader) chain.getThisObject(), "ctor");
+                            }
+                        } catch (Throwable t) {
+                            Log.w(TAG, "ctor hook failed", t);
+                        }
+                        return result;
+                    });
+                } catch (Throwable t) {
+                    Log.w(TAG, "skip ctor hook " + ctor, t);
+                }
+            }
+            Method findClass = baseDex.getDeclaredMethod("findClass", String.class);
+            hook(findClass).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE).intercept(chain -> {
+                Object result = chain.proceed();
+                try {
+                    if (result instanceof Class) {
+                        String n = ((Class<?>) result).getName();
+                        if (n.startsWith("miui.systemui.controlcenter.")) {
+                            onPluginLoader(((Class<?>) result).getClassLoader(), "findClass:" + n);
+                        }
+                    }
+                } catch (Throwable t) {
+                    Log.w(TAG, "findClass hook failed", t);
+                }
+                return result;
+            });
+            Log.i(TAG, "plugin loader watcher installed");
+        } catch (Throwable t) {
+            Log.e(TAG, "watchPluginLoader failed", t);
+        }
+    }
+
+    private void onPluginLoader(ClassLoader loader, String how) {
+        if (loader == null) return;
+        if (pluginLoader != null) return;
+        synchronized (this) {
+            if (pluginLoader != null) return;
+            pluginLoader = loader;
+            pluginLoaderRef = loader;
+        }
+        Log.i(TAG, "captured plugin loader via " + how);
+        new Handler(Looper.getMainLooper()).post(() -> installPluginHooks(loader));
+    }
+
+    // ---------------------------------------------------------------- plugin side
+
+    private void installPluginHooks(ClassLoader loader) {
+        if (pluginHooksInstalled) return;
+        pluginHooksInstalled = true;
+        try {
+            Class<?> viewCls = Class.forName(PLUGIN_VIEW_CLASS, false, loader);
+
+            Method attached = viewCls.getDeclaredMethod("onAttachedToWindow");
+            hook(attached).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE).intercept(chain -> {
+                Object r = chain.proceed();
+                try {
+                    OverlayController.get().onWindowAttached((View) chain.getThisObject());
+                } catch (Throwable t) {
+                    Log.e(TAG, "attach overlay failed", t);
+                }
+                return r;
+            });
+
+            Method detached = viewCls.getDeclaredMethod("onDetachedFromWindow");
+            hook(detached).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE).intercept(chain -> {
+                try {
+                    OverlayController.get().onWindowDetached((View) chain.getThisObject());
+                } catch (Throwable t) {
+                    Log.w(TAG, "detach overlay failed", t);
+                }
+                return chain.proceed();
+            });
+
+            Method measure = viewCls.getDeclaredMethod("onMeasure", int.class, int.class);
+            hook(measure).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE).intercept(chain -> {
+                Object r = chain.proceed();
+                try {
+                    OverlayController.get().requestAttach((View) chain.getThisObject());
+                } catch (Throwable t) {
+                    Log.w(TAG, "ensure attach failed", t);
+                }
+                return r;
+            });
+
+            Method intercept = viewCls.getDeclaredMethod("onInterceptTouchEvent", MotionEvent.class);
+            hook(intercept).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE).intercept(chain -> {
+                try {
+                    MotionEvent ev = (MotionEvent) chain.getArgs().get(0);
+                    if (OverlayController.get().shouldBypassNativeIntercept((View) chain.getThisObject(), ev)) {
+                        return false;
+                    }
+                } catch (Throwable t) {
+                    Log.w(TAG, "intercept hook failed", t);
+                }
+                return chain.proceed();
+            });
+
+            // 原生控制中心展开比例（0..1），用于通知层跟手/触发式展开收起动画
+            try {
+                Class<?> ecCls = Class.forName(
+                        "miui.systemui.controlcenter.windowview.ControlCenterExpandController",
+                        false, loader);
+                Method notifyExp = ecCls.getDeclaredMethod("notifyExpansionChanged", float.class);
+                hook(notifyExp).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE).intercept(chain -> {
+                    Object r = chain.proceed();
+                    try {
+                        float exp = (float) chain.getArgs().get(0);
+                        OverlayController.get().onExpansionChanged(exp);
+                    } catch (Throwable t) {
+                        Log.w(TAG, "notifyExpansionChanged hook failed", t);
+                    }
+                    return r;
+                });
+                // 原生「面板是否处于出现态」的开关：false 时只是手指预拉/回弹，
+                // 原生面板并未显示，通知层也不该出现。
+                Method notifyApp = ecCls.getDeclaredMethod("notifyAppearanceChanged",
+                        boolean.class, boolean.class);
+                hook(notifyApp).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE).intercept(chain -> {
+                    Object r = chain.proceed();
+                    try {
+                        boolean appearing = (boolean) chain.getArgs().get(0);
+                        OverlayController.get().onAppearanceChanged(appearing);
+                    } catch (Throwable t) {
+                        Log.w(TAG, "notifyAppearanceChanged hook failed", t);
+                    }
+                    return r;
+                });
+                Method notifyVis = ecCls.getDeclaredMethod("notifyVisibleChanged", boolean.class);
+                hook(notifyVis).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE).intercept(chain -> {
+                    Object r = chain.proceed();
+                    try {
+                        boolean vis = (boolean) chain.getArgs().get(0);
+                        OverlayController.get().onPanelVisibleChanged(vis);
+                    } catch (Throwable t) {
+                        Log.w(TAG, "notifyVisibleChanged hook failed", t);
+                    }
+                    return r;
+                });
+                Log.i(TAG, "expansion/visible hooks installed");
+            } catch (Throwable t) {
+                Log.w(TAG, "expansion hooks not available", t);
+            }
+
+            // 通知管理态：在复刻区域以外的点击先只退出管理界面（保留控制中心），
+            // 需要拦截窗口级 dispatchTouchEvent 才能吞掉外部触摸。
+            try {
+                Method dispatch = viewCls.getDeclaredMethod("dispatchTouchEvent", MotionEvent.class);
+                hook(dispatch).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE).intercept(chain -> {
+                    try {
+                        MotionEvent ev = (MotionEvent) chain.getArgs().get(0);
+                        if (OverlayController.get().interceptManageTouch((View) chain.getThisObject(), ev)) {
+                            return true;
+                        }
+                    } catch (Throwable t) {
+                        Log.w(TAG, "dispatch manage hook failed", t);
+                    }
+                    return chain.proceed();
+                });
+            } catch (Throwable t) {
+                Log.w(TAG, "dispatchTouchEvent hook not available", t);
+            }
+
+            OverlayController.get().markPluginReady();
+            Log.i(TAG, "plugin hooks installed: " + PLUGIN_VIEW_CLASS);
+        } catch (Throwable t) {
+            Log.e(TAG, "installPluginHooks failed", t);
+        }
+    }
+}

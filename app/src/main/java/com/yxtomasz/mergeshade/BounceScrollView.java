@@ -1,0 +1,719 @@
+package com.yxtomasz.mergeshade;
+
+import android.content.Context;
+import android.util.Log;
+import android.view.MotionEvent;
+import android.view.View;
+import android.view.VelocityTracker;
+import android.widget.ScrollView;
+
+import java.lang.reflect.Array;
+import java.lang.reflect.Method;
+import java.lang.reflect.Proxy;
+
+/**
+ * 通知列表滚动容器：越界时内容跟手位移（阻尼），松手后用 miuix Folme 弹簧动画弹回。
+ *
+ * 回弹走原生同一套：SystemUI 的 StackStateAnimatorInjector 里
+ *   overScrollFolme = Folme.useValue("nssl_over_scroll")
+ *   overScrollConfig = new AnimConfig().setEase(2, 参数表)
+ *   animateOverScrollToAmount: overScrollFolme.setConfig(config.setFromSpeed(velocity)).to(state)
+ * 这里反射调用系统里已有的 Lmiuix/animation/* 类；拿不到（签名不同/类缺失）时退回自写弹簧积分。
+ *
+ * 越界位移只作用在 scrollView 的 translationY 上；ScrollView 自身开了硬件层缓存，避免每帧重录整棵子树。
+ */
+final class BounceScrollView extends ScrollView {
+    /** 回弹初速度换算系数（越界阶段不再用固定阻尼，位移由饱和映射给出） */
+    private static final float DAMPING = 0.55f;
+    /** 单侧最大越界位移（dp） */
+    private static final float MAX_OVER_DP = 110f;
+
+    private final float maxOver;
+
+    private int activePointerId = -1;
+    private float lastY;          // 上一帧的 raw Y
+    private boolean overTop;      // 正在顶部下拉越界（translationY > 0）
+    private boolean overBottom;   // 正在底部上拉越界（translationY < 0）
+    private float overAccum;      // 越界累计量（px，手指多拉的总量，不设上限；位移 = 饱和映射(overAccum)）
+    private VelocityTracker vt;
+
+    // fling（惯性）撞边：原生 ScrollView 的 fling 由 OverScroller 驱动，到边界钳停、没有回弹。
+    // 原生 NSSL 是每帧算 curY，越过边界(0 / range)时把「越过量」和「当前速度」转成 overScroll 量回弹。
+    // 这里照做：computeScroll 里先让 super 正常推进，然后直接读 scroller 的 curY（它本身不钳制）
+    // 与真实的 scrollY 比较，越过边界时把越过量和速度交给 flingStep 弹簧。
+    private boolean flingOverscrolling;   // 正在 fling 撞边后的越界回弹
+    private float flingAccum;
+    private float flingVel;
+    private long flingLastT;
+
+    private final Runnable flingStep = new Runnable() {
+        @Override
+        public void run() {
+            if (!flingOverscrolling) return;
+            long now = System.currentTimeMillis();
+            float dt = Math.min(0.032f, (now - flingLastT) / 1000f);
+            flingLastT = now;
+            float k = 420f, zeta = 0.78f;
+            float c = 2f * zeta * (float) Math.sqrt(k);
+            float a = -k * flingAccum - c * flingVel;
+            flingVel += a * dt;
+            flingAccum += flingVel * dt;
+            if (Float.isNaN(flingAccum) || Float.isInfinite(flingAccum)) {
+                flingAccum = 0f; flingVel = 0f;
+            }
+            setContentTranslationY(overscrollToOffset(flingAccum));
+            if (Math.abs(flingAccum) < 0.5f && Math.abs(flingVel) < 30f) {
+                flingOverscrolling = false;
+                setContentTranslationY(0f);
+            } else {
+                postOnAnimation(this);
+            }
+        }
+    };
+
+    /** 越界位移打在内容容器（listContainer）上，scrollView 本身不动，避免视口错位/盖住标题栏。 */
+    private void setContentTranslationY(float v) {
+        View child = getChildCount() > 0 ? getChildAt(0) : null;
+        if (child != null) child.setTranslationY(v);
+    }
+
+    private float contentTranslationY() {
+        View child = getChildCount() > 0 ? getChildAt(0) : null;
+        return child != null ? child.getTranslationY() : 0f;
+    }
+
+    /** 越界累计量 -> 视觉位移的饱和映射：趋近 maxOver 但永不到达（几乎无限拉，越拉越重）。 */
+    private float overscrollToOffset(float accum) {
+        float x = Math.abs(accum) / maxOver;
+        float v = maxOver * (1f - 1f / (x + 1f));   // x→∞ 时趋近 maxOver
+        return Math.copySign(v, accum);
+    }
+
+    /** 视觉位移 -> 越界累计量（反解，用于回推时从当前位移继续扣）。 */
+    private float offsetToOverscroll(float offset) {
+        float a = Math.min(Math.abs(offset), maxOver * 0.999f);
+        float x = maxOver / (maxOver - a) - 1f;
+        return Math.copySign(x * maxOver, offset);
+    }
+
+    // ------------------------------------------------------------------ Folme（反射）
+
+    /**
+     * Folme 的 ease 常量（miuix.animation.utils.EaseManager 里的 int 常量）：
+     * SPRING = -2。原生用 setEase(-2, float[]) 传弹簧参数表；具体参数表是数组常量，
+     * 这里用接近原生手感的一组 [刚度, 阻尼比, 初始速度]（不同版本解释可能不同，失败会回落）。
+     */
+    private static final int EASE_SPRING = -2;
+
+    private static boolean folmeInit;
+    private static boolean folmeOk;
+    private static Object folmeStyle;            // IStateStyle (useValue)
+    private static Class<?> cIStateStyle;
+    private static Class<?> cAnimConfig;
+    private static Class<?> cFloatProperty;
+    private static Class<?> cTransitionListener;
+    private static Object baseConfig;            // AnimConfig 模板（setEase 之后）
+    private static java.lang.reflect.Constructor<?> mConfigCopyCtor;
+    private static Method mSetFromSpeed;
+    private static Method mSetConfig;
+    private static Method mTo;
+    private static Method mSet;
+    private static Method mGetCurrentState;
+    private static Method mGetFloatStr;
+    private static Object prop;                  // ValueProperty("over_scroll")
+    private static Object listenerProxy;         // TransitionListener 代理（保持强引用）
+
+    private static synchronized boolean initFolme() {
+        ClassLoader clNow = MergeShadeModule.pluginLoader();
+        if (clNow == null) return false;   // 插件还没加载：不缓存失败，下次再试
+        if (folmeInit) return folmeOk;
+        folmeInit = true;
+        try {
+            ClassLoader cl = clNow;
+            Class<?> cFolme = Class.forName("miuix.animation.Folme", false, cl);
+            cIStateStyle = Class.forName("miuix.animation.IStateStyle", false, cl);
+            cAnimConfig = Class.forName("miuix.animation.base.AnimConfig", false, cl);
+            Class<?> cValueProperty = Class.forName("miuix.animation.property.ValueProperty", false, cl);
+            cFloatProperty = Class.forName("miuix.animation.property.FloatProperty", false, cl);
+            cTransitionListener = Class.forName("miuix.animation.listener.TransitionListener", false, cl);
+
+            Method useValue = cFolme.getMethod("useValue", Object[].class);
+            folmeStyle = useValue.invoke(null, (Object) new Object[]{ "mergeshade_over_scroll" });
+            prop = cValueProperty.getConstructor(String.class).newInstance("over_scroll");
+
+            // 初值 0（新 useValue 默认 0），不需要额外 set。
+            mSet = cIStateStyle.getMethod("setEase", int.class, float[].class);
+
+            // 模板 config：ease(-2, 参数表)。参数表尽量贴近原生的弹簧配置。
+            baseConfig = cAnimConfig.getConstructor().newInstance();
+            Method setEase = cAnimConfig.getMethod("setEase", int.class, float[].class);
+            setEase.invoke(baseConfig, Integer.valueOf(EASE_SPRING),
+                    new float[]{ 0.6f, 0.6f });
+            mConfigCopyCtor = cAnimConfig.getConstructor(cAnimConfig);
+            mSetFromSpeed = cAnimConfig.getMethod("setFromSpeed", float.class);
+            mSetConfig = cIStateStyle.getMethod("setConfig", cAnimConfig,
+                    Array.newInstance(cFloatProperty, 0).getClass());
+            mTo = cIStateStyle.getMethod("to", Object[].class);
+            mGetCurrentState = cIStateStyle.getMethod("getCurrentState");
+            mGetFloatStr = Class.forName("miuix.animation.controller.AnimState", false, cl)
+                    .getMethod("getFloat", String.class);
+            // TransitionListener 是抽象类不是接口：直接反射构造（无参）
+            listenerProxy = cTransitionListener.getDeclaredConstructor().newInstance();
+            folmeOk = true;
+            Log.i(MergeShadeModule.TAG, "BounceScrollView: folme spring enabled");
+        } catch (Throwable t) {
+            folmeOk = false;
+            Log.w(MergeShadeModule.TAG, "BounceScrollView: folme unavailable, fallback spring: " + t);
+        }
+        return folmeOk;
+    }
+
+    // ------------------------------------------------------------------ 自写弹簧（兜底）
+
+    private float animPos;
+    private float animVel;
+    private long animLastT;
+    private boolean animRunning;
+    private boolean usingFolme;
+    private final Runnable animStep = new Runnable() {
+        @Override
+        public void run() {
+            if (!animRunning || usingFolme) return;
+            long now = System.currentTimeMillis();
+            float dt = Math.min(0.032f, (now - animLastT) / 1000f);
+            animLastT = now;
+            stepSpring(dt);
+            if (Float.isNaN(animPos) || Float.isInfinite(animPos)) { animPos = 0f; animVel = 0f; animRunning = false; }
+            setContentTranslationY(animPos);
+            if (animRunning) postOnAnimation(this);
+        }
+    };
+    private final Runnable folmeSync = new Runnable() {
+        @Override
+        public void run() {
+            if (!animRunning || !usingFolme) return;
+            try {
+                Object state = mGetCurrentState.invoke(folmeStyle);
+                float val = (Float) mGetFloatStr.invoke(state, "over_scroll");
+                if (Float.isNaN(val) || Float.isInfinite(val)) { animRunning = false; usingFolme = false; setContentTranslationY(0f); return; }
+                setContentTranslationY(val);
+                if (Math.abs(val) > 0.3f) {
+                    postOnAnimation(this);
+                    return;
+                }
+                setContentTranslationY(0f);
+                animRunning = false;
+                usingFolme = false;
+            } catch (Throwable t) {
+                Log.w(MergeShadeModule.TAG, "folme sync failed: " + t);
+                animRunning = false;
+                usingFolme = false;
+            }
+        }
+    };
+
+    BounceScrollView(Context context) {
+        super(context);
+        float density = context.getResources().getDisplayMetrics().density;
+        maxOver = MAX_OVER_DP * density;
+        setOverScrollMode(OVER_SCROLL_NEVER);
+        setVerticalScrollBarEnabled(false);
+        setClipToPadding(false);
+    }
+
+    /** 当前是否处于越界/回弹位移中 */
+    boolean isOverscrolled() {
+        return overTop || overBottom || Math.abs(contentTranslationY()) > 0.5f;
+    }
+
+    /** 当前越界位移（px）：顶部下拉为正，底部上推为负，0 = 无越界。 */
+    float getOverScroll() {
+        return contentTranslationY();
+    }
+
+    /** 单侧最大越界位移（px）。 */
+    float getMaxOver() {
+        return maxOver;
+    }
+
+    /** 松手回弹（外部调用）：按给定速度弹回 0。 */
+    void flingBack(float velocityY) {
+        resetOver();
+        springBack(velocityY);
+    }
+
+    /** 是否处于"正在跟手越界"状态（非回弹动画）。 */
+    boolean isOverscrollDragging() {
+        return overTop || overBottom;
+    }
+
+    private boolean atTop() {
+        return getScrollY() <= 0;
+    }
+
+    private boolean atBottom() {
+        return getScrollY() >= scrollRangeCompat();
+    }
+
+    private void cancelAnim() {
+        animRunning = false;
+        usingFolme = false;
+        flingOverscrolling = false;
+        flingAccum = 0f;
+        flingVel = 0f;
+        ownFling = false;
+        removeCallbacks(animStep);
+        removeCallbacks(folmeSync);
+        removeCallbacks(flingStep);
+        if (folmeOk) {
+            try {
+                // 打断正在跑的弹簧：取消所有属性动画
+                Method cancel = cIStateStyle.getMethod("cancel", Class.forName("miuix.animation.controller.AnimState", false, MergeShadeModule.pluginLoader()));
+                Object cur = mGetCurrentState.invoke(folmeStyle);
+                cancel.invoke(folmeStyle, cur);
+            } catch (Throwable ignored) {
+            }
+        }
+    }
+
+    private void resetOver() {
+        overTop = false;
+        overBottom = false;
+        overAccum = 0f;
+    }
+
+    private void releaseVt() {
+        if (vt != null) {
+            vt.recycle();
+            vt = null;
+        }
+    }
+
+    // ------------------------------------------------------------------ 卡片/标题栏上的纵向拖动（列表不可滚动时）
+
+    private boolean rowDragActive;
+    private int rowDragLastRawY;
+
+    /** 卡片判定为纵向拖动：重置状态，准备接收后续事件（随后会紧跟一个 handleRowDragEvent(MOVE)）。 */
+    void handleRowDragDown() {
+        rowDragActive = true;
+        rowDragLastRawY = Integer.MIN_VALUE;
+        cancelAnim();
+        overTop = false;
+        overBottom = false;
+        overAccum = 0f;
+        activePointerId = -1;
+        releaseVt();
+        vt = VelocityTracker.obtain();
+    }
+
+    /**
+     * 把卡片上的纵向拖动转成 scrollView 自己的触摸流。
+     * - 第一个事件：合成一个 ACTION_DOWN（坐标 = 手指当前点）喂给 onTouchEvent，让 ScrollView 建立
+     *   mLastMotionY / touchSlop；紧接着把这个 MOVE 的位移（相对合成 DOWN 只有一个 slop 量）也喂进去；
+     * - 之后 MOVE/UP 原样走 onTouchEvent —— 滚动、到边界后的越界累计、松手按速度弹簧回弹全部复用同一套代码。
+     */
+    void handleRowDragEvent(MotionEvent ev) {
+        int action = ev.getActionMasked();
+        if (action == MotionEvent.ACTION_MOVE && rowDragLastRawY == Integer.MIN_VALUE) {
+            int rawY = (int) ev.getRawY();
+            rowDragActive = true;
+            cancelAnim();
+            overTop = false;
+            overBottom = false;
+            overAccum = 0f;
+            activePointerId = -1;
+            releaseVt();
+            vt = VelocityTracker.obtain();
+            rowDragLastRawY = rawY;
+            MotionEvent down = MotionEvent.obtain(ev);
+            down.setAction(MotionEvent.ACTION_DOWN);
+            onTouchEvent(down);
+            down.recycle();
+            if (vt != null) vt.addMovement(ev);
+        }
+        if (action == MotionEvent.ACTION_CANCEL) {
+            rowDragActive = false;
+            rowDragLastRawY = Integer.MIN_VALUE;
+            releaseVt();
+            activePointerId = -1;
+            resetOver();
+            if (getParent() != null) getParent().requestDisallowInterceptTouchEvent(false);
+            if (Math.abs(contentTranslationY()) > 0.5f) {
+                cancelAnim();
+                springBack(0f);
+            }
+            return;
+        }
+        onTouchEvent(ev);
+        if (action == MotionEvent.ACTION_UP) {
+            rowDragActive = false;
+            rowDragLastRawY = Integer.MIN_VALUE;
+        }
+    }
+
+    @Override
+    public boolean onInterceptTouchEvent(MotionEvent ev) {
+        int action = ev.getActionMasked();
+        if (action == MotionEvent.ACTION_DOWN) {
+            cancelAnim();
+            resetOver();
+            activePointerId = ev.getPointerId(0);
+            lastY = ev.getRawY();
+            releaseVt();
+            vt = VelocityTracker.obtain();
+            vt.addMovement(ev);
+        } else if (action == MotionEvent.ACTION_MOVE && vt != null) {
+            vt.addMovement(ev);
+        }
+        return super.onInterceptTouchEvent(ev);
+    }
+
+    /** 列表可滚范围：用 ScrollView 自己算的 mScrollRange（含 padding），兜底 child+padding-height。 */
+    private int scrollRangeCompat() {
+        if (getChildCount() == 0) return 0;
+        int range = computeVerticalScrollRange() - computeVerticalScrollExtent();
+        if (range > 0) return range;
+        int content = getChildAt(0).getHeight() + getPaddingTop() + getPaddingBottom();
+        return Math.max(0, content - getHeight());
+    }
+
+    // ------------------------------------------------------------------ 自管 fling（仿 NSSL.setOwnScrollY）
+
+    /** 把 ScrollView 自己的 mScroller 停掉（不再让它替我们 scrollTo）。 */
+    /** ScrollView 没有公开 getScrollState：反射读 mScrollState 判断 super 是否启动了 fling。 */
+    private int getScrollStateCompat() {
+        try {
+            java.lang.reflect.Field f = ScrollView.class.getDeclaredField("mScrollState");
+            f.setAccessible(true);
+            return ((Integer) f.get(this)).intValue();
+        } catch (Throwable t) {
+            return 0;
+        }
+    }
+
+    private void scStop() {
+        android.widget.OverScroller sc = getOverScrollerCompat();
+        if (sc != null) sc.forceFinished(true);
+    }
+
+    private android.widget.OverScroller getOverScrollerCompat() {
+        try {
+            Method m = ScrollView.class.getDeclaredMethod("getOverScroller");
+            m.setAccessible(true);
+            return (android.widget.OverScroller) m.invoke(this);
+        } catch (Throwable t) {
+            try {
+                java.lang.reflect.Field f = ScrollView.class.getDeclaredField("mScroller");
+                f.setAccessible(true);
+                return (android.widget.OverScroller) f.get(this);
+            } catch (Throwable t2) {
+                return null;
+            }
+        }
+    }
+
+    /**
+     * 自管 fling（对应原生 NSSL：fling 时 setOwnScrollYByAnimOrDrag(curY)，curY 按范围外算 overScroll）：
+     * 每帧 scroller.computeScrollOffset() 得到 curY（不带边界钳制），自己把它写进 scrollY：
+     *  - curY 在 [0, range] 内 → 直接 scrollTo(0, curY)；
+     *  - curY < 0 → scrollY=0，越过量 |curY| 作为顶部越界累计量；
+     *  - curY > range → scrollY=range，越过量 curY-range 作为底部越界累计量；
+     * 越过后的越界量继续用同一速度做弹簧回弹（越界量 = 累计量饱和映射）。
+     */
+    private boolean ownFling;      // 正在自管 fling
+
+    /** 由 UP/CANCEL 调：用松手速度启动自管 fling（velocityY 为手指速度，正 = 向下 = scrollY 减）。 */
+    private void startOwnFling(float fingerVelocityY) {
+        if (Math.abs(fingerVelocityY) < 120f) {   // 太慢不 fling
+            ownFling = false;
+            return;
+        }
+        android.widget.OverScroller sc = getOverScrollerCompat();
+        if (sc == null) return;
+        int range = scrollRangeCompat();
+        if (range <= 0) return;
+        int startY = getScrollY();
+        // 手指往下（velocityY>0）→ 内容往下 → scrollY 减小：scroller 的 velocityY = -fingerVelocityY
+        int vel = Math.round(-fingerVelocityY);
+        // 仿 NSSL：不让 scroller 按 [0, range] 钳制，而是给“无穷”范围，让它算出越界的 curY，
+        // 我们自己在 computeScroll 里把越过量转成 overScroll 量（setOverScrollAmount 的语义）。
+        sc.fling(0, startY, 0, vel, 0, 0, Integer.MIN_VALUE / 2, Integer.MAX_VALUE / 2, 0, 0);
+        ownFling = true;
+    }
+
+    @Override
+    public void computeScroll() {
+        // 刻意不调 super.computeScroll()：ScrollView 的 fling 按 minY/maxY 钳制，
+        // 跟 NSSL 的“curY 可越界、再转 overScroll”不兼容。滚动和 fling 都由自己驱动。
+        if (!ownFling || flingOverscrolling) return;
+        android.widget.OverScroller sc = getOverScrollerCompat();
+        if (sc == null) { ownFling = false; return; }
+        if (!sc.computeScrollOffset()) {
+            ownFling = false;
+            scStop();
+            float from = contentTranslationY();
+            if (overTop || overBottom || Math.abs(from) > 0.5f) {
+                float v = Math.abs(sc.getCurrVelocity());
+                resetOver();
+                startFlingSpring(from, Math.signum(from) * v);
+            }
+            return;
+        }
+        int range = scrollRangeCompat();
+        int curY = sc.getCurrY();
+        if (curY < 0 || curY > range) {
+            // 撞到边界：立刻进入越界回弹（初值 = 越过量，初速 = scroller 瞬时速度同方向）。
+            // 注意方向：顶部越界 translationY 为正（内容往下），底部为负。
+            boolean top = curY < 0;
+            float overPx = top ? -(float) curY : (float) (curY - range);
+            if (top) {
+                if (getScrollY() != 0) scrollTo(getScrollX(), 0);
+                overTop = true; overBottom = false; overAccum = overPx;
+            } else {
+                if (getScrollY() != range) scrollTo(getScrollX(), range);
+                overTop = false; overBottom = true; overAccum = -overPx;
+            }
+            float v = Math.abs(sc.getCurrVelocity());
+            float from = overscrollToOffset(top ? overPx : -overPx);
+            setContentTranslationY(from);
+            ownFling = false;
+            resetOver();
+            scStop();
+            startFlingSpring(from, (top ? 1f : -1f) * v);
+            return;
+        }
+        overTop = false;
+        overBottom = false;
+        overAccum = 0f;
+        if (contentTranslationY() != 0f) setContentTranslationY(0f);
+        if (getScrollY() != curY) scrollTo(getScrollX(), curY);
+        postInvalidateOnAnimation();
+    }
+
+    /** scroller 跑完但仍越界：从当前越界位移起，用剩余速度做弹簧回弹。 */
+    private void startFlingSpring(float from, float velocity) {
+        if (Math.abs(from) <= 0.5f) { setContentTranslationY(0f); return; }
+        flingOverscrolling = true;
+        flingAccum = offsetToOverscroll(from);
+        // 初速沿越界方向，但要限幅：scroller 的瞬时速度经常是几千 px/s，
+        // 直接代入弹簧会让位移先冲出去很远（看起来像"挂在越界最大处"）。
+        float v = Math.min(Math.abs(velocity), 1200f);
+        flingVel = Math.signum(from) * v;
+        flingLastT = System.currentTimeMillis();
+        postOnAnimation(flingStep);
+    }
+
+    @Override
+    public boolean onTouchEvent(MotionEvent ev) {
+        int action = ev.getActionMasked();
+        switch (action) {
+            case MotionEvent.ACTION_DOWN: {
+                cancelAnim();
+                ownFling = false;
+                if (contentTranslationY() != 0f) setContentTranslationY(0f);
+                resetOver();
+                activePointerId = ev.getPointerId(0);
+                lastY = ev.getRawY();
+                releaseVt();
+                vt = VelocityTracker.obtain();
+                vt.addMovement(ev);
+                return super.onTouchEvent(ev);
+            }
+            case MotionEvent.ACTION_POINTER_DOWN: {
+                int idx = ev.getActionIndex();
+                activePointerId = ev.getPointerId(idx);
+                lastY = ev.getRawY(idx);
+                break;
+            }
+            case MotionEvent.ACTION_POINTER_UP: {
+                int idx = ev.getActionIndex();
+                if (ev.getPointerId(idx) == activePointerId) {
+                    int next = idx == 0 ? 1 : 0;
+                    activePointerId = ev.getPointerId(next);
+                    lastY = ev.getRawY(next);
+                }
+                break;
+            }
+            case MotionEvent.ACTION_MOVE: {
+                if (vt != null) vt.addMovement(ev);
+                int idx = ev.findPointerIndex(activePointerId);
+                if (idx < 0) break;
+                handleMove(ev, idx);
+                return true;
+            }
+            case MotionEvent.ACTION_UP: {
+                if (vt != null) {
+                    vt.addMovement(ev);
+                    vt.computeCurrentVelocity(1000);
+                }
+                float vy = vt != null ? vt.getYVelocity(activePointerId) : 0f;
+                releaseVt();
+                activePointerId = -1;
+                boolean wasOver = overTop || overBottom;
+                resetOver();
+                if (getParent() != null) getParent().requestDisallowInterceptTouchEvent(false);
+                if (wasOver || Math.abs(contentTranslationY()) > 0.5f) {
+                    cancelAnim();
+                    springBack(vy);
+                    return true;
+                }
+                boolean r = super.onTouchEvent(ev);
+                // super 可能刚用松手速度启动了 ScrollView 原生 fling：一律停掉它，换成自管 fling
+                // （原生 fling 到边界是钳停的，没法做越界回弹；自管 fling 的 curY 不钳制，
+                //   computeScroll 里按 NSSL 语义把越过边界的 curY 转成 overScroll 量）
+                scStop();
+                startOwnFling(vy);
+                return r;
+            }
+            case MotionEvent.ACTION_CANCEL: {
+                releaseVt();
+                activePointerId = -1;
+                boolean wasOver = overTop || overBottom;
+                resetOver();
+                if (getParent() != null) getParent().requestDisallowInterceptTouchEvent(false);
+                if (wasOver || Math.abs(contentTranslationY()) > 0.5f) {
+                    cancelAnim();
+                    springBack(0f);
+                    return true;
+                }
+                break;
+            }
+            default:
+                break;
+        }
+        return super.onTouchEvent(ev);
+    }
+
+    /**
+     * 每帧处理：
+     *  - 处于越界：手指位移按阻尼加到 translationY 上；往回推时先收回越界，收回完的剩余量交给 ScrollView 滚动。
+     *  - 未越界：原样交给 ScrollView 正常滚动；只在「边界贴边且手指往外推」时转成越界。
+     */
+    private void handleMove(MotionEvent ev, int idx) {
+        float y = ev.getRawY(idx);
+        float d = y - lastY; // 本帧手指位移：向下为正
+        lastY = y;
+        if (d == 0f) return;
+
+        if (overTop) {
+            // 越界累计量：往下拉(手指向下, d>0) 让顶部继续“多拉”，往上推(d<0)先收回累计量
+            float next = overAccum + d;
+            if (next >= 0f) {
+                overAccum = next;
+                setContentTranslationY(overscrollToOffset(next));
+                return;
+            }
+            // 累计量耗尽：收回越界，剩余位移交回 ScrollView 滚动
+            overTop = false;
+            overAccum = 0f;
+            setContentTranslationY(0f);
+            if (getParent() != null) getParent().requestDisallowInterceptTouchEvent(false);
+            scrollBy(0, -Math.round(-next));
+            return;
+        }
+
+        if (overBottom) {
+            float next = overAccum + d;
+            if (next <= 0f) {
+                overAccum = next;
+                setContentTranslationY(overscrollToOffset(next));
+                return;
+            }
+            overBottom = false;
+            overAccum = 0f;
+            setContentTranslationY(0f);
+            if (getParent() != null) getParent().requestDisallowInterceptTouchEvent(false);
+            scrollBy(0, -Math.round(next));
+            return;
+        }
+
+        // 未越界：原样交给 ScrollView，自己处理 touchSlop / 惯性 / 滚动
+        int before = getScrollY();
+        super.onTouchEvent(ev);
+        int after = getScrollY();
+        boolean stuck = after == before;
+
+        // 手指往下 (d > 0) 时内容应当向上滚（scrollY 减小）；在顶部且 ScrollView 这一帧没动 -> 顶部越界
+        if (stuck && d > 0f && atTop()) {
+            overTop = true;
+            overAccum = d;
+            if (getParent() != null) getParent().requestDisallowInterceptTouchEvent(true);
+            setContentTranslationY(overscrollToOffset(overAccum));
+            return;
+        }
+        // 手指往上 (d < 0) 时内容应当向下滚（scrollY 增大）；在底部且没动 -> 底部越界
+        if (stuck && d < 0f && atBottom()) {
+            overBottom = true;
+            overAccum = d;
+            if (getParent() != null) getParent().requestDisallowInterceptTouchEvent(true);
+            setContentTranslationY(overscrollToOffset(overAccum));
+            return;
+        }
+    }
+
+    // ------------------------------------------------------------------ 回弹
+
+    /**
+     * 弹簧回弹：优先 miuix Folme（原生 overScrollFolme 同一套 ease + setFromSpeed），
+     * 失败退回二阶弹簧积分。
+     */
+    private void springBack(float vy) {
+        float from = contentTranslationY();
+        if (Math.abs(from) <= 0.5f) {
+            setContentTranslationY(0f);
+            return;
+        }
+        if (false && initFolme()) {
+            try {
+                // （Folme 的 to() 从它自己记录的当前值出发；上次动画结束时已归 0，
+                //   这里用 setTo 半同步一下 from 以免起跳位置不对。）
+                try {
+                    Method setTo = cIStateStyle.getMethod("setTo", Object[].class);
+                    setTo.invoke(folmeStyle, (Object) new Object[]{ prop, Float.valueOf(from) });
+                } catch (Throwable ignored) {
+                }
+                // 2) config 拷贝 + setFromSpeed(手指速度) —— 和原生 animateOverScrollToAmount 一致
+                Object cfg = mConfigCopyCtor.newInstance(baseConfig);
+                mSetFromSpeed.invoke(cfg, vy);
+                Object props = Array.newInstance(cFloatProperty, 1);
+                Array.set(props, 0, prop);
+                mSetConfig.invoke(folmeStyle, cfg, props);
+                // 3) to(prop, 0f) —— 目标 0，带速度弹簧
+                mTo.invoke(folmeStyle, (Object) new Object[]{ prop, Float.valueOf(0f) });
+                animRunning = true;
+                usingFolme = true;
+                postOnAnimation(folmeSync);
+                return;
+            } catch (Throwable t) {
+                Log.w(MergeShadeModule.TAG, "folme spring failed, fallback: " + t);
+            }
+        }
+        startSpringFallback(from, vy);
+    }
+
+    /** 兜底：二阶弹簧积分（欠阻尼），初速 = 手指速度。 */
+    private void startSpringFallback(float from, float vy) {
+        cancelAnim();
+        animPos = from;
+        animVel = vy * DAMPING;
+        animRunning = true;
+        usingFolme = false;
+        animLastT = System.currentTimeMillis();
+        postOnAnimation(animStep);
+    }
+
+    private void stepSpring(float dt) {
+        float k = 420f;
+        float zeta = 0.78f;
+        float c = 2f * zeta * (float) Math.sqrt(k);
+        float a = -k * animPos - c * animVel;
+        animVel += a * dt;
+        animPos += animVel * dt;
+        if (Math.abs(animPos) < 0.5f && Math.abs(animVel) < 30f) {
+            animPos = 0f;
+            animVel = 0f;
+            animRunning = false;
+        }
+    }
+}
