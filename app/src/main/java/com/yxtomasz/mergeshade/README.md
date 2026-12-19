@@ -24,6 +24,11 @@
 - `PillIconView.java` — 长按管理圆片图标（关闭频道/关闭应用/更多设置等）。
 - `HistoryIconView.java` — 标题栏历史通知入口图标。
 
+## 触摸测试记录（调试）
+- `TouchTrace.java` — 触摸测试记录器：App 开关开启后由标题旁按钮控制会话；逐行记录 MotionEvent 全部关键参数、触摸传导层事件（OverlayController / Overlay dispatch / RowTouch / BounceScrollView intercept/touch/handleMove）、拖动与回弹关键帧、函数激活标记，并自动附加 `BounceScrollView.traceState()`；缓冲后后台线程经 ConfigProvider 写入 App data/files/touch_logs。
+- `TouchRecordIconView.java` — 录制按钮图标（空闲向右三角形 / 录制中红色圆角方块）。
+- `NotificationOverlayView.setTouchLogEnabled()` 响应 `ACTION_TOUCH_LOG_VISIBILITY` 实时显示/隐藏按钮（不读 JSON、不重启 SystemUI）；`BounceScrollView.onInterceptTouchEvent` 在 rowDragActive 时强制放行，避免 RowTouch 手动转交的纵向拖动被本层拦截后收到 CANCEL。
+
 ## 设置 App（原生 View 实现，无 Compose 依赖）
 - `MainActivity.java` — 三页流程与全部设置：
   - 权限检测页：LSPosed 激活、作用域勾选（模块 PING/pong）、HyperOS/MIUI 版本兼容性；无 root 检测/申请。

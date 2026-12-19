@@ -73,6 +73,23 @@ App「使用前准备」页会读取 `ro.mi.os.version.*` / `ro.miui.ui.version.
   - 配置文件：导入 JSON / 导出 JSON 到系统 Download 文件夹（MediaStore，无需存储权限）
   - 所有可修改项保存在应用私有 `files/mergeshade_config.json`
 
+### 触摸测试记录（调试 / 反馈）
+- 主设置页底部「触摸测试记录」开关控制通知标题旁是否显示录制按钮；**显示状态用 SharedPreferences（`mergeshade_ui`）保存，不写入配置 JSON**。切换时 App 直接广播 `ACTION_TOUCH_LOG_VISIBILITY`，SystemUI 实时显示/隐藏按钮，无需重启
+- 开启后「通知」标题右侧出现圆形录制按钮：空闲为向右三角形，录制中为红色方块，点击切换开始/结束；开始与结束都会 Toast
+- 日志由 SystemUI 模块缓冲后经 `ConfigProvider.append_touch_log` 写入 App data：
+  `/data/user/0/com.yxtomasz.mergeshade/files/touch_logs/touch_yyyyMMdd_HHmmss_SSS.log`
+- 记录内容：
+  - 每个 `MotionEvent` 的 action、pointerId、raw/x/y 坐标、压力、size、toolType、edge/flags、downTime/eventTime
+  - 逐层触摸传导：`OverlayController.interceptManageTouch` → `NotificationOverlayView.dispatchTouchEvent` → 子 View / `RowTouch.onTouch` → `BounceScrollView.onInterceptTouchEvent` → `onTouchEvent` / `handleMove`
+  - 关键帧：每次拖动位移 `d`、scrollY、translationY、overTop/overBottom、overAccum、速度、弹簧位置/速度；展开/折叠动画、面板 expansion/appearance、磁贴对齐事件
+  - 函数激活点：`ROW_VERTICAL_START`、`BSV_ROW_DOWN`、`BSV_OVER_START`、`BSV_SPRING_BACK`、`GROUP_TOGGLE`、`GROUP_ANIM_END` 等，并附带触摸后的 `BounceScrollView.traceState()` 状态快照
+- 日志读取：
+
+```bash
+adb shell run-as com.yxtomasz.mergeshade ls -lt files/touch_logs
+adb exec-out run-as com.yxtomasz.mergeshade cat files/touch_logs/touch_xxxx.log > touch.log
+```
+
 ### 边距检测与磁贴对齐（无需 Root）
 App 发起检测后，SystemUI 模块在面板完全展开时测量：
 
@@ -102,7 +119,7 @@ MergeShade/
     ├── README.md             app 模块目录与产物说明
     └── src/main/
         ├── AndroidManifest.xml               声明 MainActivity（含 configChanges）与 ConfigProvider
-        ├── java/com/yxtomasz/mergeshade/     全部 Java 源码（18 个类，见下表）与源码包 README
+        ├── java/com/yxtomasz/mergeshade/     全部 Java 源码（20 个类，见下表）与源码包 README
         ├── res/values/strings.xml            应用名与模块描述文案
         └── resources/META-INF/xposed/        Xposed 元数据（入口/属性/作用域/说明）
 ```
@@ -113,22 +130,24 @@ MergeShade/
 | --- | --- |
 | `MergeShadeModule.java` | Xposed 入口。Hook `MiuiNotificationListener`、监视插件 ClassLoader；在 `ControlCenterWindowViewImpl` 挂载时启动控制层；监听器连接时提前注册 `ACTION_PING`/重启广播接收器，使 SystemUI 重启后无需先展开控制中心即可完成权限探测 |
 | `OverlayController.java` | 控制中心通知层的挂载、布局跟随、启动配置固定、边距检测与 Toast 时间戳回写、磁贴稳定对齐、管理态外部触摸拦截、重启/探测广播处理 |
-| `NotificationOverlayView.java` | 通知层核心 UI（最大文件）：卡片渲染、分组折叠、滚动/拖拽/滑删、长按管理菜单、富样式正文与动作区、回复键盘跟随 |
+| `NotificationOverlayView.java` | 通知层核心 UI（最大文件）：卡片渲染、分组折叠、滚动/拖拽/滑删、长按管理菜单、富样式正文与动作区、回复键盘跟随；标题旁触摸记录按钮、RowTouch 手势日志 |
 | `DataStore.java` | 通知数据源：经通知监听器读取活跃通知，点击/清除/忽略，`fireAction` 触发按钮与 RemoteInput 回复 |
-| `BounceScrollView.java` | 滚动 & 越界回弹容器。普通模式：可调线性拖动阻尼 + 自写弹簧（原生 damping/response 参数，可调拖动系数）；Miuix 页面模式：`overScrollVertical` 阻尼曲线、临界阻尼弹簧（0.4s/高初速 0.55s）、初速处理，供 App 各页面使用 |
-| `MainActivity.java` | App 三页流程与全部设置：权限检测、非 root 边距引导（逐方向 Toast、自动重启）、可编辑边距框与范围钳制、导入/导出、Miuix 折叠标题与渐变模糊、重启菜单展开/收起动画、深色/浅色切换 |
+| `BounceScrollView.java` | 滚动 & 越界回弹容器。普通模式：可调线性拖动阻尼 + 自写弹簧（原生 damping/response 参数，可调拖动系数）；Miuix 页面模式：`overScrollVertical` 阻尼曲线、临界阻尼弹簧（0.4s/高初速 0.55s）、初速处理，供 App 各页面使用。手动 RowTouch 转交期间禁止本层 intercept；`traceState()` 供触摸日志快照 |
+| `MainActivity.java` | App 三页流程与全部设置：权限检测、非 root 边距引导（逐方向 Toast、自动重启）、可编辑边距框与范围钳制、导入/导出、Miuix 折叠标题与渐变模糊、重启菜单展开/收起动画、深色/浅色切换；触摸测试开关（SharedPreferences + 实时广播，不写 JSON） |
 | `UiKit.java` | 原生 Miuix/HyperOS 风格基础：按系统深/浅色配置主题色、dp、圆角/描边 drawable、标题/副标题/卡片/按钮/徽章/配置行/分割线辅助 |
 | `HyperSwitch.java` | 自绘胶囊开关（160ms 滑块动画，支持禁用灰显） |
 | `GradientBlurView.java` | 顶部渐变模糊层：内容快照缩小、三次横纵盒式模糊、DST_IN 垂直 alpha 遮罩 + 主题 scrim；随滚动/回弹刷新，兼容 minSdk 29 |
 | `ConfigStore.java` | App 进程内读写 `files/mergeshade_config.json`（默认值、合并加载、原子写入、未实现富样式强制关闭） |
-| `ConfigProvider.java` | ContentProvider（authority `com.yxtomasz.mergeshade.config`）：get_config、set_margins（含方向完成时间戳）、mark_module_pong 等 |
-| `ConfigBridge.java` | SystemUI 侧配置桥：启动 fetch、保存边距、markPong；广播 action：请求检测、重启 SystemUI、重启系统、PING |
+| `ConfigProvider.java` | ContentProvider（authority `com.yxtomasz.mergeshade.config`）：get_config、set_margins（含方向完成时间戳）、mark_module_pong、append_touch_log（触摸日志写入 App data/files/touch_logs）等 |
+| `ConfigBridge.java` | SystemUI 侧配置桥：启动 fetch、保存边距、markPong、appendTouchLog；广播 action：请求检测、重启 SystemUI、重启系统、PING、触摸记录按钮显示状态实时广播 |
 | `AvatarView.java` | IM 通知头像自绘/裁剪视图（圆形与圆角方形两种，largeIcon 居中裁剪） |
 | `ChevronView.java` | 分组折叠箭头（展开旋转 180°） |
 | `ExpandArrowView.java` | 按钮通知卡片右下角展开 V 箭头 |
 | `ReplyIconView.java` | 回复通知卡片右下角回复图标 |
 | `PillIconView.java` | 长按管理圆片图标（关闭频道/关闭应用/更多设置等；小窗图标改由 `NotificationOverlayView` 用 GradientDrawable 绘制） |
 | `HistoryIconView.java` | 标题栏历史通知图标 |
+| `TouchTrace.java` | 触摸测试日志模块：会话文件、MotionEvent 全参数、逐层传导与关键帧事件、后台缓冲写盘（ConfigProvider）、状态快照 `traceState()` 附加 |
+| `TouchRecordIconView.java` | 通知标题旁触摸记录按钮图标：空闲向右三角形 / 录制中红色圆角方块 |
 | `README.md` | 本源码包的分层与类职责简表 |
 
 ### Xposed 元数据（`app/src/main/resources/META-INF/xposed/`）
@@ -175,6 +194,7 @@ adb install -r app/build/outputs/apk/debug/app-debug.apk
 | `margin_landscape_at` / `margin_portrait_at` | 最近一次横屏/竖屏边距识别成功的时间戳；App 用于逐方向 Toast 和完成判断 |
 | `rich_buttons` / `rich_reply` / `rich_progress` | 已实现的富样式开关：按钮 / 回复 / 进度条（默认 true） |
 | `rich_picture` / `rich_media` / `rich_inbox` / `rich_messaging` | 未实现样式：图片 / 播放控件 / Inbox / Messaging；`ConfigStore.load` 强制 false，App 开关灰显不可改并标注（未实现） |
+| **不写入 JSON：触摸记录按钮显示状态** | App `SharedPreferences("mergeshade_ui").getBoolean("touch_log_button_visible", false)`；切换后发 `ACTION_TOUCH_LOG_VISIBILITY` 实时生效；读取旧配置时会清理遗留的 `touch_log_enabled` 键 |
 | `version` / `app_started` / `app_started_at` / `updated_at` | 配置版本、首次启动标记与时间戳（内部字段） |
 
 **配置约定**：任何用户可改的选项/边距都必须写入上述用户配置文件（`ConfigStore`），App UI 只改 JSON；SystemUI 启动时经 `ConfigProvider`/`ConfigBridge` 读取一次并固定使用，修改后重启 SystemUI 生效（页面回弹预览/滑条为即时体验，其余重启生效）。新增选项要同步 `ConfigStore.defaults()/load()`、App 界面、`OverlayController` 启动读取及本 README 字段表。

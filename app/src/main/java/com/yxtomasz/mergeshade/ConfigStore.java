@@ -148,6 +148,8 @@ final class ConfigStore {
             if (!o.has(KEY_OVERSCROLL_DRAG_FACTOR)) {
                 o.put(KEY_OVERSCROLL_DRAG_FACTOR, DEFAULT_OVERSCROLL_DRAG_FACTOR);
             }
+            // 触摸记录按钮的显示状态是运行时 UI 开关（SharedPreferences + 广播实时生效），不再写入 JSON。
+            o.remove("touch_log_enabled");
             if (!o.has(KEY_GUIDE_COMPLETED)) o.put(KEY_GUIDE_COMPLETED, false);
             if (!o.has(KEY_MODULE_PONG_AT)) o.put(KEY_MODULE_PONG_AT, 0L);
             if (!o.has(KEY_MARGIN_LANDSCAPE_AT)) o.put(KEY_MARGIN_LANDSCAPE_AT, 0L);

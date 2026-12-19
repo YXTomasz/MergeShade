@@ -8,6 +8,10 @@ import android.os.Bundle;
 
 import org.json.JSONObject;
 
+import java.io.File;
+import java.io.FileOutputStream;
+import java.nio.charset.StandardCharsets;
+
 /**
  * 给 SystemUI 进程（控制中心通知层）提供配置读写通道：
  *   call("get_config")                      -> Bundle{ json, ok }
@@ -94,6 +98,22 @@ public class ConfigProvider extends ContentProvider {
                 o.put(ConfigStore.KEY_DETECT_REQUESTED, false);
                 o.put("updated_at", System.currentTimeMillis());
                 out.putBoolean("ok", ConfigStore.save(ctx, o));
+            } else if ("append_touch_log".equals(method)) {
+                String name = extras != null ? extras.getString("name") : null;
+                String text = extras != null ? extras.getString("text") : null;
+                boolean reset = extras != null && extras.getBoolean("reset", false);
+                if (name == null || !name.matches("[A-Za-z0-9_.-]+") || name.contains("..") || text == null) {
+                    out.putBoolean("ok", false);
+                } else {
+                    File dir = new File(ctx.getFilesDir(), "touch_logs");
+                    if (!dir.exists() && !dir.mkdirs()) throw new IllegalStateException("mkdir touch_logs failed");
+                    File file = new File(dir, name);
+                    try (FileOutputStream fo = new FileOutputStream(file, !reset)) {
+                        fo.write(text.getBytes(StandardCharsets.UTF_8));
+                    }
+                    out.putBoolean("ok", true);
+                    out.putString("path", file.getAbsolutePath());
+                }
             } else {
                 out.putBoolean("ok", false);
             }

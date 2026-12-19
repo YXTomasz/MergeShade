@@ -6,6 +6,7 @@ import android.animation.Animator;
 import android.animation.AnimatorListenerAdapter;
 import android.content.ContentValues;
 import android.content.Intent;
+import android.content.SharedPreferences;
 import android.content.res.ColorStateList;
 import android.graphics.Typeface;
 import android.graphics.drawable.ColorDrawable;
@@ -146,10 +147,27 @@ public class MainActivity extends Activity {
     protected void onResume() {
         super.onResume();
         UiKit.configure(this);
+        // 触摸记录按钮显示状态是运行时 UI 开关：每次回到 App 都同步一次（SystemUI 重启后也能恢复）。
+        sendTouchLogVisibilityBroadcast(isTouchLogButtonVisible());
         if (page == PAGE_PERMISSION) {
             if (!checking) runPermissionChecks();
         } else {
             renderPage();
+        }
+    }
+
+    private boolean isTouchLogButtonVisible() {
+        return getSharedPreferences("mergeshade_ui", MODE_PRIVATE)
+                .getBoolean("touch_log_button_visible", false);
+    }
+
+    private void sendTouchLogVisibilityBroadcast(boolean enabled) {
+        try {
+            Intent i = new Intent(ConfigBridge.ACTION_TOUCH_LOG_VISIBILITY);
+            i.putExtra("enabled", enabled);
+            i.setPackage("com.android.systemui");
+            sendBroadcast(i);
+        } catch (Throwable ignored) {
         }
     }
 
@@ -1277,6 +1295,23 @@ public class MainActivity extends Activity {
         }
         content.addView(richCard);
 
+        // ---- 触摸测试记录（调试反馈）
+        content.addView(UiKit.sectionLabel(this, "触摸测试记录"));
+        LinearLayout touchLogCard = UiKit.card(this);
+        SharedPreferences uiPrefs = getSharedPreferences("mergeshade_ui", MODE_PRIVATE);
+        HyperSwitch touchSw = new HyperSwitch(this);
+        touchSw.setChecked(uiPrefs.getBoolean("touch_log_button_visible", false));
+        touchSw.setOnCheckedChangeListener(checked -> {
+            uiPrefs.edit().putBoolean("touch_log_button_visible", checked).apply();
+            sendTouchLogVisibilityBroadcast(checked);
+        });
+        LinearLayout touchLogRow = UiKit.row(this, null, "启用触摸测试记录",
+                "实时生效，不写入 JSON：通知标题旁显示录制按钮（空闲三角形 / 录制中方块），开始/结束均有 Toast；日志保存到 App data 的 files/touch_logs 目录。",
+                touchSw, false);
+        touchLogCard.addView(touchLogRow, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        content.addView(touchLogCard);
+
         // ---- 配置文件导入 / 导出
         content.addView(UiKit.sectionLabel(this, "配置文件"));
         LinearLayout fileCard = UiKit.card(this);
@@ -1294,6 +1329,7 @@ public class MainActivity extends Activity {
 
         TextView foot = UiKit.tv(this,
                 "配置文件：/data/user/0/com.yxtomasz.mergeshade/files/mergeshade_config.json\n"
+                        + "触摸测试日志：/data/user/0/com.yxtomasz.mergeshade/files/touch_logs/\n"
                         + "所有可修改项保存在用户配置中；SystemUI 启动时读取一次，修改后重启生效。",
                 11.5f, UiKit.SUB, false);
         foot.setLineSpacing(0, 1.2f);

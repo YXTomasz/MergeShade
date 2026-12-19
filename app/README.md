@@ -21,7 +21,7 @@ MergeShade 唯一的 Gradle 子模块（`com.android.application`），同时包
 | 路径 | 内容 |
 | --- | --- |
 | `src/main/AndroidManifest.xml` | 声明入口 `MainActivity`（`configChanges` 包含 orientation/screenSize/screenLayout/smallestScreenSize/keyboardHidden/navigation，旋转不重建）和 ContentProvider `ConfigProvider`（authority `com.yxtomasz.mergeshade.config`） |
-| `src/main/java/com/yxtomasz/mergeshade/` | 全部 18 个 Java 类 + 源码包 README；详见该目录 README 与根 README 的文件表 |
+| `src/main/java/com/yxtomasz/mergeshade/` | 全部 20 个 Java 类 + 源码包 README；详见该目录 README 与根 README 的文件表 |
 | `src/main/res/values/strings.xml` | 应用名与模块描述文案 |
 | `src/main/resources/META-INF/xposed/` | libxposed 元数据：`java_init.list`、`module.prop`、`scope.list` 与说明 README |
 
@@ -30,6 +30,7 @@ MergeShade 唯一的 Gradle 子模块（`com.android.application`），同时包
 - **Xposed/桥接层**：`MergeShadeModule`、`OverlayController`、`ConfigBridge`、`ConfigProvider`
 - **通知数据与配置**：`DataStore`、`ConfigStore`
 - **通知层 UI**：`NotificationOverlayView`、`BounceScrollView`、`AvatarView`、`ChevronView`、`ExpandArrowView`、`ReplyIconView`、`PillIconView`、`HistoryIconView`
+- **触摸测试记录**：`TouchTrace`、`TouchRecordIconView`（按钮显示状态走 SharedPreferences + 实时广播，日志写 App data/files/touch_logs）
 - **设置 App UI**：`MainActivity`、`UiKit`、`HyperSwitch`、`GradientBlurView`
 
 完整职责、功能说明、配置字段与构建方式见仓库根目录 [README](../README.md)。

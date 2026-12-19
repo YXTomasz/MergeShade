@@ -87,6 +87,9 @@ final class BounceScrollView extends ScrollView {
                 flingAccum = 0f; flingVel = 0f;
             }
             setContentTranslationY(overscrollToOffset(flingAccum));
+            TouchTrace.ev("BSV_FLING_FRAME", "flingAccum=" + TouchTrace.fmt(flingAccum)
+                    + " flingVel=" + TouchTrace.fmt(flingVel)
+                    + " trans=" + TouchTrace.fmt(contentTranslationY()));
             if (Math.abs(flingAccum) < 0.5f && Math.abs(flingVel) < 30f) {
                 flingOverscrolling = false;
                 setContentTranslationY(0f);
@@ -235,6 +238,9 @@ final class BounceScrollView extends ScrollView {
             stepSpring(dt);
             if (Float.isNaN(animPos) || Float.isInfinite(animPos)) { animPos = 0f; animVel = 0f; animRunning = false; }
             setContentTranslationY(animPos);
+            TouchTrace.ev("BSV_SPRING_FRAME", "dt=" + TouchTrace.fmt(dt)
+                    + " pos=" + TouchTrace.fmt(animPos) + " vel=" + TouchTrace.fmt(animVel)
+                    + " running=" + animRunning);
             if (animRunning) postOnAnimation(this);
         }
     };
@@ -303,6 +309,21 @@ final class BounceScrollView extends ScrollView {
     /** 当前是否处于越界/回弹位移中 */
     boolean isOverscrolled() {
         return overTop || overBottom || Math.abs(contentTranslationY()) > 0.5f;
+    }
+
+    /** 触摸记录用的关键状态快照（一行 key=value，追加到每条 TouchTrace 记录后）。 */
+    String traceState() {
+        return "scrollY=" + getScrollY() + " range=" + scrollRangeCompat()
+                + " scrollH=" + getHeight() + " trans=" + TouchTrace.fmt(contentTranslationY())
+                + " overTop=" + overTop + " overBottom=" + overBottom
+                + " overAccum=" + TouchTrace.fmt(overAccum)
+                + " animRunning=" + animRunning + " animPos=" + TouchTrace.fmt(animPos)
+                + " animVel=" + TouchTrace.fmt(animVel) + " usingFolme=" + usingFolme
+                + " ownFling=" + ownFling + " flingOver=" + flingOverscrolling
+                + " flingAccum=" + TouchTrace.fmt(flingAccum) + " flingVel=" + TouchTrace.fmt(flingVel)
+                + " activePtr=" + activePointerId + " lastY=" + TouchTrace.fmt(lastY)
+                + " rowDragActive=" + rowDragActive + " rowDragLastRawY=" + rowDragLastRawY
+                + " miuix=" + miuixMode + " dragFactor=" + TouchTrace.fmt(dragFactor);
     }
 
     /** 当前越界位移（px）：顶部下拉为正，底部上推为负，0 = 无越界。 */
@@ -375,6 +396,7 @@ final class BounceScrollView extends ScrollView {
 
     /** 卡片判定为纵向拖动：重置状态，准备接收后续事件（随后会紧跟一个 handleRowDragEvent(MOVE)）。 */
     void handleRowDragDown() {
+        TouchTrace.ev("BSV_ROW_DOWN", "beforeRowDragActive=" + rowDragActive);
         rowDragActive = true;
         rowDragLastRawY = Integer.MIN_VALUE;
         cancelAnim();
@@ -394,6 +416,8 @@ final class BounceScrollView extends ScrollView {
      */
     void handleRowDragEvent(MotionEvent ev) {
         int action = ev.getActionMasked();
+        TouchTrace.ev("BSV_ROW_EVENT", TouchTrace.motion(ev) + " rowDragLastRawY=" + rowDragLastRawY
+                + " rowDragActive=" + rowDragActive);
         if (action == MotionEvent.ACTION_MOVE && rowDragLastRawY == Integer.MIN_VALUE) {
             int rawY = (int) ev.getRawY();
             rowDragActive = true;
@@ -412,6 +436,8 @@ final class BounceScrollView extends ScrollView {
             if (vt != null) vt.addMovement(ev);
         }
         if (action == MotionEvent.ACTION_CANCEL) {
+            TouchTrace.ev("BSV_ROW_CANCEL", "trans=" + TouchTrace.fmt(contentTranslationY())
+                    + " overTop=" + overTop + " overBottom=" + overBottom);
             rowDragActive = false;
             rowDragLastRawY = Integer.MIN_VALUE;
             releaseVt();
@@ -434,6 +460,15 @@ final class BounceScrollView extends ScrollView {
     @Override
     public boolean onInterceptTouchEvent(MotionEvent ev) {
         int action = ev.getActionMasked();
+        if (rowDragActive) {
+            // 卡片上的纵向拖动已经由 RowTouch 手动转交给本 ScrollView 的 onTouchEvent。
+            // 这里若再让 super 判断拦截并返回 true，父 ViewGroup 会给 RowTouch 发 ACTION_CANCEL，
+            // RowTouch 的 vDragging CANCEL 分支又会复位 overTop 并启动回弹，而手指还在继续拖 →
+            // 表现为越界一段后卡住/回弹。因此手动转交期间禁止本层 intercept。
+            TouchTrace.ev("BSV_INTERCEPT", TouchTrace.motion(ev)
+                    + " result=false rowDragActive=true forcedRelease=true");
+            return false;
+        }
         if (action == MotionEvent.ACTION_DOWN) {
             if (disallowParentIntercept && getParent() != null) {
                 getParent().requestDisallowInterceptTouchEvent(true);
@@ -448,7 +483,10 @@ final class BounceScrollView extends ScrollView {
         } else if (action == MotionEvent.ACTION_MOVE && vt != null) {
             vt.addMovement(ev);
         }
-        return super.onInterceptTouchEvent(ev);
+        boolean intercepted = super.onInterceptTouchEvent(ev);
+        TouchTrace.ev("BSV_INTERCEPT", TouchTrace.motion(ev) + " result=" + intercepted
+                + " rowDragActive=" + rowDragActive);
+        return intercepted;
     }
 
     /** 列表可滚范围：用 ScrollView 自己算的 mScrollRange（含 padding），兜底 child+padding-height。 */
@@ -576,6 +614,8 @@ final class BounceScrollView extends ScrollView {
     /** scroller 跑完但仍越界：从当前越界位移起，用剩余速度做弹簧回弹。 */
     private void startFlingSpring(float from, float velocity) {
         if (Math.abs(from) <= 0.5f) { setContentTranslationY(0f); return; }
+        TouchTrace.ev("BSV_FLING_SPRING", "from=" + TouchTrace.fmt(from)
+                + " velocity=" + TouchTrace.fmt(velocity) + " miuix=" + miuixMode);
         if (miuixMode) {
             flingOverscrolling = false;
             startMiuixSpring(from, velocity);
@@ -594,6 +634,7 @@ final class BounceScrollView extends ScrollView {
     @Override
     public boolean onTouchEvent(MotionEvent ev) {
         int action = ev.getActionMasked();
+        TouchTrace.ev("BSV_TOUCH", TouchTrace.motion(ev) + " rowDragActive=" + rowDragActive);
         switch (action) {
             case MotionEvent.ACTION_DOWN: {
                 if (disallowParentIntercept && getParent() != null) {
@@ -692,6 +733,9 @@ final class BounceScrollView extends ScrollView {
             if (next >= 0f) {
                 overAccum = next;
                 setContentTranslationY(overscrollToOffset(next));
+                TouchTrace.ev("BSV_DRAG", "mode=TOP_LONG d=" + TouchTrace.fmt(d)
+                        + " overAccum=" + TouchTrace.fmt(overAccum)
+                        + " trans=" + TouchTrace.fmt(contentTranslationY()));
                 return;
             }
             // 累计量耗尽：收回越界，剩余位移交回 ScrollView 滚动
@@ -700,6 +744,8 @@ final class BounceScrollView extends ScrollView {
             setContentTranslationY(0f);
             if (getParent() != null) getParent().requestDisallowInterceptTouchEvent(false);
             scrollBy(0, -Math.round(-next));
+            TouchTrace.ev("BSV_DRAG", "mode=TOP_RETURN d=" + TouchTrace.fmt(d)
+                    + " scrollY=" + getScrollY());
             return;
         }
 
@@ -708,6 +754,9 @@ final class BounceScrollView extends ScrollView {
             if (next <= 0f) {
                 overAccum = next;
                 setContentTranslationY(overscrollToOffset(next));
+                TouchTrace.ev("BSV_DRAG", "mode=BOTTOM_LONG d=" + TouchTrace.fmt(d)
+                        + " overAccum=" + TouchTrace.fmt(overAccum)
+                        + " trans=" + TouchTrace.fmt(contentTranslationY()));
                 return;
             }
             overBottom = false;
@@ -715,6 +764,8 @@ final class BounceScrollView extends ScrollView {
             setContentTranslationY(0f);
             if (getParent() != null) getParent().requestDisallowInterceptTouchEvent(false);
             scrollBy(0, -Math.round(next));
+            TouchTrace.ev("BSV_DRAG", "mode=BOTTOM_RETURN d=" + TouchTrace.fmt(d)
+                    + " scrollY=" + getScrollY());
             return;
         }
 
@@ -723,11 +774,14 @@ final class BounceScrollView extends ScrollView {
         super.onTouchEvent(ev);
         int after = getScrollY();
         boolean stuck = after == before;
+        TouchTrace.ev("BSV_MOVE", "d=" + TouchTrace.fmt(d) + " before=" + before + " after=" + after
+                + " stuck=" + stuck + " atTop=" + atTop() + " atBottom=" + atBottom());
 
         // 手指往下 (d > 0) 时内容应当向上滚（scrollY 减小）；在顶部且 ScrollView 这一帧没动 -> 顶部越界
         if (stuck && d > 0f && atTop()) {
             overTop = true;
             overAccum = d;
+            TouchTrace.ev("BSV_OVER_START", "mode=TOP d=" + TouchTrace.fmt(d));
             if (getParent() != null) getParent().requestDisallowInterceptTouchEvent(true);
             setContentTranslationY(overscrollToOffset(overAccum));
             return;
@@ -736,6 +790,7 @@ final class BounceScrollView extends ScrollView {
         if (stuck && d < 0f && atBottom()) {
             overBottom = true;
             overAccum = d;
+            TouchTrace.ev("BSV_OVER_START", "mode=BOTTOM d=" + TouchTrace.fmt(d));
             if (getParent() != null) getParent().requestDisallowInterceptTouchEvent(true);
             setContentTranslationY(overscrollToOffset(overAccum));
             return;
@@ -750,6 +805,8 @@ final class BounceScrollView extends ScrollView {
      */
     private void springBack(float vy) {
         float from = contentTranslationY();
+        TouchTrace.ev("BSV_SPRING_BACK", "vy=" + TouchTrace.fmt(vy) + " from=" + TouchTrace.fmt(from)
+                + " miuix=" + miuixMode);
         if (Math.abs(from) <= 0.5f) {
             setContentTranslationY(0f);
             return;
@@ -802,6 +859,8 @@ final class BounceScrollView extends ScrollView {
 
     /** 复刻 Miuix SpringEngine（临界阻尼，ω=2π/period，Euler 步进，接受初始速度）。 */
     private void startMiuixSpring(float from, float velocity) {
+        TouchTrace.ev("BSV_MIUIX_SPRING", "from=" + TouchTrace.fmt(from)
+                + " velocity=" + TouchTrace.fmt(velocity));
         cancelAnim();
         animPos = from;
         animVel = velocity;

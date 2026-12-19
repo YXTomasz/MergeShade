@@ -45,6 +45,7 @@ import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
+import android.widget.Toast;
 
 import java.text.SimpleDateFormat;
 import java.util.ArrayList;
@@ -113,6 +114,8 @@ public final class NotificationOverlayView extends FrameLayout {
     private final LinearLayout root;
     private final LinearLayout header;
     private final TextView titleView;
+    private final FrameLayout touchRecordBtn;
+    private final TouchRecordIconView touchRecordIcon;
     private final LinearLayout listContainer;
     private final BounceScrollView scrollView;
     private final TextView countView;
@@ -157,6 +160,32 @@ public final class NotificationOverlayView extends FrameLayout {
         // 重建列表以应用新规则（展开状态保留在 expandedGroups）
         if (lastItems != null) {
             rebuildWithEnter(lastItems);
+        }
+    }
+
+    /** App 设置开关 touch_log_enabled：控制是否在「通知」标题旁显示触摸测试录制按钮。 */
+    void setTouchLogEnabled(boolean enabled) {
+        TouchTrace.init(getContext(), enabled);
+        touchRecordBtn.setVisibility(enabled ? View.VISIBLE : View.GONE);
+        updateTouchRecordButton(TouchTrace.isRecording());
+    }
+
+    private void updateTouchRecordButton(boolean recording) {
+        touchRecordIcon.setRecording(recording);
+        touchRecordBtn.setContentDescription(recording ? "结束触摸记录" : "开始触摸记录");
+    }
+
+    private void toggleTouchRecording() {
+        boolean now = TouchTrace.toggle(getContext());
+        updateTouchRecordButton(now);
+        if (now) {
+            Toast.makeText(getContext(), "开始记录触摸测试", Toast.LENGTH_SHORT).show();
+        } else {
+            String file = TouchTrace.currentFileName();
+            String msg = TouchTrace.savedPath() != null
+                    ? "已结束记录触摸测试：" + file
+                    : "已结束记录触摸测试（日志保存失败）";
+            Toast.makeText(getContext(), msg, Toast.LENGTH_LONG).show();
         }
     }
 
@@ -260,7 +289,31 @@ public final class NotificationOverlayView extends FrameLayout {
         titleView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 23);
         titleView.setTypeface(Typeface.DEFAULT_BOLD);
         titleView.setShadowLayer(Math.max(2f, dpF(5)), 0, dpF(1), 0x66000000);
-        header.addView(titleView, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        header.addView(titleView, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        // 触摸测试记录按钮：紧跟「通知」标题右侧，仅在 App 设置打开 touch_log_enabled 后显示。
+        touchRecordBtn = new FrameLayout(context);
+        touchRecordBtn.setClickable(true);
+        touchRecordBtn.setFocusable(true);
+        touchRecordBtn.setContentDescription("开始触摸记录");
+        GradientDrawable traceBg = new GradientDrawable();
+        traceBg.setShape(GradientDrawable.OVAL);
+        traceBg.setColor(0x1FFFFFFF);
+        traceBg.setStroke(Math.max(1, dp(1)), 0x40FFFFFF);
+        touchRecordBtn.setBackground(traceBg);
+        touchRecordIcon = new TouchRecordIconView(context);
+        FrameLayout.LayoutParams traceIconLp = new FrameLayout.LayoutParams(dp(18), dp(18));
+        traceIconLp.gravity = Gravity.CENTER;
+        touchRecordBtn.addView(touchRecordIcon, traceIconLp);
+        touchRecordBtn.setOnClickListener(v -> toggleTouchRecording());
+        touchRecordBtn.setVisibility(View.GONE);
+        LinearLayout.LayoutParams traceBtnLp = new LinearLayout.LayoutParams(dp(30), dp(30));
+        traceBtnLp.leftMargin = dp(4);
+        traceBtnLp.rightMargin = dp(2);
+        header.addView(touchRecordBtn, traceBtnLp);
+
+        View headerSpacer = new View(context);
+        header.addView(headerSpacer, new LinearLayout.LayoutParams(0, 1, 1f));
 
         countView = new TextView(context);
         countView.setTextColor(0xCCFFFFFF);
@@ -309,6 +362,7 @@ public final class NotificationOverlayView extends FrameLayout {
 
         // 列表
         scrollView = new BounceScrollView(context);
+        TouchTrace.bindScroll(scrollView);
         scrollView.setPadding(0, dp(2), 0, dp(18));
 
         listContainer = new LinearLayout(context);
@@ -1175,6 +1229,8 @@ public final class NotificationOverlayView extends FrameLayout {
         if (summary == null || rowsWrap == null) return;
 
         final boolean cur = Boolean.TRUE.equals(expandedGroups.get(pkg));
+        TouchTrace.ev("GROUP_TOGGLE", "pkg=" + pkg + " expand=" + (!cur)
+                + " blockW=" + block.getWidth() + " blockH=" + block.getHeight());
         ValueAnimator old = groupAnimators.remove(block);
         if (old != null) old.cancel();
         // 先把上一次可能被打断的动画归位到当前逻辑状态
@@ -1260,6 +1316,8 @@ public final class NotificationOverlayView extends FrameLayout {
                 if (cancelled) return;
                 applyGroupState(header, summary, rowsWrap, chevron,
                         Boolean.TRUE.equals(expandedGroups.get(pkg)));
+                TouchTrace.ev("GROUP_ANIM_END", "pkg=" + pkg + " expanded="
+                        + Boolean.TRUE.equals(expandedGroups.get(pkg)) + " blockH=" + block.getHeight());
             }
         });
         groupAnimators.put(block, anim);
@@ -2541,8 +2599,11 @@ public final class NotificationOverlayView extends FrameLayout {
     public boolean dispatchTouchEvent(MotionEvent ev) {
         if (ev == null) return false;
         int action = ev.getActionMasked();
+        TouchTrace.ev("OVERLAY_DISPATCH", TouchTrace.motion(ev) + " managing=" + isManaging()
+                + " suppressBottomExit=" + suppressBottomExitForGesture);
         if (isManaging()) {
             boolean r = super.dispatchTouchEvent(ev);
+            TouchTrace.ev("OVERLAY_DISPATCH_RETURN", TouchTrace.motion(ev) + " handled=" + r + " managing=true");
             if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
                 // 长按进入管理态后的松手：UP 到达后松手，重置越界判定状态
                 releaseGVt();
@@ -2562,6 +2623,8 @@ public final class NotificationOverlayView extends FrameLayout {
             gVt.addMovement(ev);
         }
         boolean handled = super.dispatchTouchEvent(ev);
+        TouchTrace.ev("OVERLAY_DISPATCH_RETURN", TouchTrace.motion(ev) + " handled=" + handled
+                + " managing=false gVt=" + (gVt != null) + " over=" + TouchTrace.fmt(scrollView.getOverScroll()));
         if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
             float vy = 0f;
             if (gVt != null) {
@@ -2639,6 +2702,8 @@ public final class NotificationOverlayView extends FrameLayout {
                 if (dragging || longPressed || cancelled || isManaging() || vDragging) return;
                 if (externalExiting > 0 || row.getParent() == null || row.getWindowToken() == null) return;
                 longPressed = true;
+                TouchTrace.ev("ROW_LONG_PRESS", "pkg=" + item.pkg + " longPressAction="
+                        + (longPressAction != null));
                 row.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS);
                 if (longPressAction != null) {
                     resetPressScale();
@@ -2682,6 +2747,10 @@ public final class NotificationOverlayView extends FrameLayout {
 
         @Override
         public boolean onTouch(View v, MotionEvent ev) {
+            TouchTrace.ev("ROW_TOUCH", TouchTrace.motion(ev) + " pkg=" + item.pkg
+                    + " key=" + item.key + " vDragging=" + vDragging + " dragging=" + dragging
+                    + " longPressed=" + longPressed + " decided=" + decided + " cancelled=" + cancelled
+                    + " tapAction=" + (tapAction != null));
             switch (ev.getActionMasked()) {
                 case MotionEvent.ACTION_DOWN:
                     downX = ev.getRawX();
@@ -2726,6 +2795,8 @@ public final class NotificationOverlayView extends FrameLayout {
                             // 文档说“无缝衔接”：已进入管理态就先退出管理态，再把这段拖动交给列表。
                             vDragging = true;
                             decided = true;
+                            TouchTrace.ev("ROW_VERTICAL_START", "dy=" + TouchTrace.fmt(dy)
+                                    + " dx=" + TouchTrace.fmt(dx) + " pkg=" + item.pkg);
                             row.animate().cancel();
                             row.setScaleX(1f);
                             row.setScaleY(1f);
@@ -2746,6 +2817,8 @@ public final class NotificationOverlayView extends FrameLayout {
                         if (swipeEnabled && !longPressed) {
                             dragging = true;
                             counted = true;
+                            TouchTrace.ev("ROW_HORIZONTAL_START", "dx=" + TouchTrace.fmt(dx)
+                                    + " dy=" + TouchTrace.fmt(dy) + " pkg=" + item.pkg);
                             row.animate().cancel();
                             row.setScaleX(1f);
                             row.setScaleY(1f);
@@ -2766,6 +2839,8 @@ public final class NotificationOverlayView extends FrameLayout {
                 case MotionEvent.ACTION_UP: {
                     row.removeCallbacks(longPressTask);
                     if (vDragging) {
+                        TouchTrace.ev("ROW_DRAG_UP", "pkg=" + item.pkg + " dy="
+                                + TouchTrace.fmt(ev.getRawY() - downY));
                         // 必须把松手事件交回 scrollView：否则它收不到 ACTION_UP，overTop/overAccum
                         // 不会复位，也不会启动回弹，通知列表就会停在越界位置（下次从卡片拖动还会续接旧状态）。
                         scrollView.handleRowDragEvent(ev);
@@ -2785,6 +2860,8 @@ public final class NotificationOverlayView extends FrameLayout {
                                 && Math.abs(dx) <= slop && Math.abs(dy) <= slop;
                         resetPressScale();
                         if (tap) {
+                            TouchTrace.ev("ROW_TAP", "pkg=" + item.pkg + " tapAction="
+                                    + (tapAction != null) + " longPressed=" + longPressed);
                             if (tapAction != null) tapAction.run();
                             else listener.onClick(item);
                         }
@@ -2797,6 +2874,8 @@ public final class NotificationOverlayView extends FrameLayout {
                 case MotionEvent.ACTION_CANCEL:
                     row.removeCallbacks(longPressTask);
                     cancelled = true;
+                    TouchTrace.ev("ROW_CANCEL", "pkg=" + item.pkg + " vDragging=" + vDragging
+                            + " dragging=" + dragging + " longPressed=" + longPressed);
                     if (vDragging) {
                         vDragging = false;
                         MotionEvent c = MotionEvent.obtain(ev);

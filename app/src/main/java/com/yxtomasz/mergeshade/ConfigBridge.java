@@ -24,6 +24,8 @@ final class ConfigBridge {
     static final String ACTION_PING = "com.yxtomasz.mergeshade.ACTION_PING";
     /** 主设置页右上角菜单「重启系统」：由 SystemUI 进程执行 PowerManager.reboot（避免 App 需要 Root）。 */
     static final String ACTION_REBOOT_SYSTEM = "com.yxtomasz.mergeshade.ACTION_REBOOT_SYSTEM";
+    /** 触摸测试记录按钮的显示状态：App 开关切换后立即广播给 SystemUI（不写入 JSON，无需重启）。 */
+    static final String ACTION_TOUCH_LOG_VISIBILITY = "com.yxtomasz.mergeshade.ACTION_TOUCH_LOG_VISIBILITY";
 
     private ConfigBridge() {
     }
@@ -118,6 +120,22 @@ final class ConfigBridge {
         } catch (Throwable t) {
             Log.w(TAG, "mark pong failed: " + t);
             return false;
+        }
+    }
+
+    /** 把一段触摸测试日志追加到 App data 的 files/touch_logs/ 下（SystemUI 进程没有直接写权限）。 */
+    static String appendTouchLog(Context ctx, String name, String text, boolean reset) {
+        if (ctx == null || name == null || text == null) return null;
+        try {
+            Bundle in = new Bundle();
+            in.putString("name", name);
+            in.putString("text", text);
+            in.putBoolean("reset", reset);
+            Bundle out = appCtx(ctx).getContentResolver().call(URI, "append_touch_log", null, in);
+            return out != null && out.getBoolean("ok", false) ? out.getString("path") : null;
+        } catch (Throwable t) {
+            Log.w(TAG, "append touch log failed: " + t);
+            return null;
         }
     }
 }

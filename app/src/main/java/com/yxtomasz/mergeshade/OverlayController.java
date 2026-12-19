@@ -63,6 +63,9 @@ final class OverlayController {
     private volatile boolean bottomExitOnlyAtBottom = true;
     /** 越界拖动阻尼系数（通知移动距离 / 手指越界距离），系统默认 0.4；越大越跟手。 */
     private volatile float overscrollDragFactor = (float) ConfigStore.DEFAULT_OVERSCROLL_DRAG_FACTOR;
+    /** App「触摸测试记录」开关：true 时在通知标题旁显示录制按钮（启动读一次）。 */
+    private volatile boolean touchLogEnabled;
+    private float lastTraceExpansionQuant = -1f;
     /** IM 头像显示方式：0=不显示 / 1=APP图标位置 / 2=右侧（启动读一次，改后重启 SystemUI 生效）。 */
     private volatile int avatarDisplayMode = ConfigStore.AVATAR_MODE_ICON;
     /** 富样式实验开关（启动时读一次配置，固定使用）。 */
@@ -268,6 +271,7 @@ final class OverlayController {
             overlay.setShowAppNameOnLongPress(showAppNameOnLongPress);
             overlay.setBottomExitOnlyAtBottom(bottomExitOnlyAtBottom);
             overlay.setOverscrollDragFactor(overscrollDragFactor);
+            overlay.setTouchLogEnabled(touchLogEnabled);
             overlay.setAvatarDisplayMode(avatarDisplayMode);
             overlay.setRichOptions(richButtons, richReply, richPicture, richMedia, richProgress, richInbox, richMessaging);
             overlay.resetHiddenState();
@@ -324,6 +328,16 @@ final class OverlayController {
     void onExpansionChanged(final float expansion) {
         float prev = lastExpansion;
         lastExpansion = expansion;
+        if (TouchTrace.isRecording()) {
+            float quant = Math.round(expansion * 20f) / 20f;
+            if (quant != lastTraceExpansionQuant) {
+                lastTraceExpansionQuant = quant;
+                TouchTrace.ev("PANEL_EXPANSION", "value=" + TouchTrace.fmt(expansion)
+                        + " prev=" + TouchTrace.fmt(prev) + " appearance=" + panelAppearance);
+            }
+        } else {
+            lastTraceExpansionQuant = -1f;
+        }
         if (panelAppearance && expansion >= 0.999f && prev < 0.999f) {
             // 展开动画真正结束：等面板稳定后再对齐磁贴，不在仍随手指/弹簧移动时写 translationY。
             main.removeCallbacks(realignTask);
@@ -338,6 +352,8 @@ final class OverlayController {
     /** 原生面板「出现态」切换（hook 回调，主线程）：true=真正展开显示，false=预拉/收起。 */
     void onAppearanceChanged(final boolean appearing) {
         panelAppearance = appearing;
+        TouchTrace.ev("PANEL_APPEARANCE", "appearing=" + appearing
+                + " visible=" + panelVisibleFlag + " expansion=" + TouchTrace.fmt(lastExpansion));
         tileAlignCandidate = Integer.MIN_VALUE;
         tileAlignDone = false;
         Log.i(TAG, "panel appearance=" + appearing);
@@ -369,6 +385,9 @@ final class OverlayController {
      */
     boolean interceptManageTouch(View wv, MotionEvent ev) {
         NotificationOverlayView ov = overlay;
+        TouchTrace.ev("CTRL_MANAGE_INTERCEPT", TouchTrace.motion(ev)
+                + " managing=" + (ov != null && ov.isManaging())
+                + " consuming=" + consumingManageOutside);
         if (ov == null || ev == null || !ov.isManaging()) {
             consumingManageOutside = false;
             return false;
@@ -394,6 +413,7 @@ final class OverlayController {
 
     void onPanelVisibleChanged(final boolean visible) {
         panelVisibleFlag = visible;
+        TouchTrace.ev("PANEL_VISIBLE", "visible=" + visible + " appearance=" + panelAppearance);
         Log.i(TAG, "panel visible=" + visible);
         if (visible) {
             main.removeCallbacks(realignTask);
@@ -573,8 +593,15 @@ final class OverlayController {
                     } else if (ConfigBridge.ACTION_RESTART_SYSTEMUI.equals(intent.getAction())) {
                         Log.i(TAG, "restart SystemUI requested by app");
                         android.os.Process.killProcess(android.os.Process.myPid());
+                    } else if (ConfigBridge.ACTION_TOUCH_LOG_VISIBILITY.equals(intent.getAction())) {
+                        final boolean enabled = intent.getBooleanExtra("enabled", false);
+                        touchLogEnabled = enabled;
+                        main.post(() -> {
+                            NotificationOverlayView ov = overlay;
+                            if (ov != null) ov.setTouchLogEnabled(enabled);
+                        });
                     }
-                    // 界面设置（如折叠标题栏开关）只写入配置文件，SystemUI 重启时读取一次，不实时生效。
+                    // 其它界面设置只写入配置文件，SystemUI 重启时读取一次；触摸记录按钮显示状态例外，实时广播。
                 }
             };
             android.content.IntentFilter f = new android.content.IntentFilter();
@@ -582,6 +609,7 @@ final class OverlayController {
             f.addAction(ConfigBridge.ACTION_RESTART_SYSTEMUI);
             f.addAction(ConfigBridge.ACTION_PING);
             f.addAction(ConfigBridge.ACTION_REBOOT_SYSTEM);
+            f.addAction(ConfigBridge.ACTION_TOUCH_LOG_VISIBILITY);
             if (android.os.Build.VERSION.SDK_INT >= 33) {
                 app.registerReceiver(r, f, Context.RECEIVER_EXPORTED);
             } else {
@@ -836,6 +864,8 @@ final class OverlayController {
             float wanted = target - baseTop;
             if (Math.abs(cur - wanted) > 0.5f) {
                 panel.setTranslationY(wanted);
+                TouchTrace.ev("TILE_ALIGN", "landscape=" + landscape + " baseTop=" + baseTop
+                        + " target=" + target + " translationY=" + TouchTrace.fmt(wanted));
                 Log.i(TAG, "tile top align landscape=" + landscape + " baseTop=" + baseTop
                         + " target=" + target + " translationY=" + wanted);
             }
