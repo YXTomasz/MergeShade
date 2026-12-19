@@ -584,7 +584,7 @@ final class BounceScrollView extends ScrollView {
         int curY = sc.getCurrY();
         if (curY < 0 || curY > range) {
             // 撞到边界：立刻进入越界回弹（初值 = 越过量，初速 = scroller 瞬时速度同方向）。
-            // 注意方向：顶部越界 translationY 为正（内容往下），底部为负。
+            // 注意方向：顶部越界 translationY 为正，底部为负。
             boolean top = curY < 0;
             float overPx = top ? -(float) curY : (float) (curY - range);
             if (top) {
@@ -774,10 +774,43 @@ final class BounceScrollView extends ScrollView {
         super.onTouchEvent(ev);
         int after = getScrollY();
         boolean stuck = after == before;
+        int range = scrollRangeCompat();
+        // 如果这一帧没有边界限制，ScrollView 应停在 wanted。实际位置被钳在 0/range，
+        // 差值就是原生 customOverScrollBy 中会转成 overScroll 的那部分越界距离。
+        // 不能等 ScrollView 完全没动才进入越界：从 10px 滚到顶部的同一帧里，
+        // 前面的 10px 已被正常滚动消耗，剩下不足/超出边界的余量仍应继续跟手。
+        float wanted = before - d;
+        float topRaw = d > 0f ? Math.max(0f, -wanted) : 0f;
+        float bottomRaw = d < 0f ? Math.max(0f, wanted - range) : 0f;
         TouchTrace.frame("BSV_MOVE", "d=" + TouchTrace.fmt(d) + " before=" + before + " after=" + after
+                + " wanted=" + TouchTrace.fmt(wanted) + " range=" + range
+                + " topRaw=" + TouchTrace.fmt(topRaw) + " bottomRaw=" + TouchTrace.fmt(bottomRaw)
                 + " stuck=" + stuck + " atTop=" + atTop() + " atBottom=" + atBottom());
 
-        // 手指往下 (d > 0) 时内容应当向上滚（scrollY 减小）；在顶部且 ScrollView 这一帧没动 -> 顶部越界
+        // 通知列表按原生 drag → customOverScrollBy 的语义，把跨边界当帧的余量直接转成越界量。
+        // 仅在真实 ScrollView 已经贴住对应边界时生效，仍然由 ScrollView 负责普通滚动。
+        if (!miuixMode && after == 0 && topRaw > 0.001f) {
+            overTop = true;
+            overBottom = false;
+            overAccum = topRaw;
+            TouchTrace.ev("BSV_OVER_START", "mode=TOP d=" + TouchTrace.fmt(d)
+                    + " before=" + before + " after=" + after + " raw=" + TouchTrace.fmt(topRaw));
+            if (getParent() != null) getParent().requestDisallowInterceptTouchEvent(true);
+            setContentTranslationY(overscrollToOffset(overAccum));
+            return;
+        }
+        if (!miuixMode && after == range && bottomRaw > 0.001f) {
+            overTop = false;
+            overBottom = true;
+            overAccum = -bottomRaw;
+            TouchTrace.ev("BSV_OVER_START", "mode=BOTTOM d=" + TouchTrace.fmt(d)
+                    + " before=" + before + " after=" + after + " raw=" + TouchTrace.fmt(bottomRaw));
+            if (getParent() != null) getParent().requestDisallowInterceptTouchEvent(true);
+            setContentTranslationY(overscrollToOffset(overAccum));
+            return;
+        }
+
+        // Miuix 页面模式保持原逻辑；通知列表走到这里说明本帧完全是正常滚动或只是按下未过 slop。
         if (stuck && d > 0f && atTop()) {
             overTop = true;
             overAccum = d;
@@ -786,7 +819,6 @@ final class BounceScrollView extends ScrollView {
             setContentTranslationY(overscrollToOffset(overAccum));
             return;
         }
-        // 手指往上 (d < 0) 时内容应当向下滚（scrollY 增大）；在底部且没动 -> 底部越界
         if (stuck && d < 0f && atBottom()) {
             overBottom = true;
             overAccum = d;
