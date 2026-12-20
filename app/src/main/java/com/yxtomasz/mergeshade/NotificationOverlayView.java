@@ -6,6 +6,7 @@ import android.animation.ValueAnimator;
 import android.content.Context;
 import android.content.res.Configuration;
 import android.graphics.Bitmap;
+import android.graphics.Color;
 import android.graphics.Rect;
 import android.graphics.Typeface;
 import android.graphics.drawable.BitmapDrawable;
@@ -17,6 +18,7 @@ import android.os.Bundle;
 import android.widget.EditText;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.SystemClock;
 import android.text.Editable;
 import android.text.SpannableStringBuilder;
 import android.text.Spanned;
@@ -35,6 +37,7 @@ import android.view.View;
 import android.view.ViewConfiguration;
 import android.view.ViewGroup;
 import android.view.ViewParent;
+import android.view.ViewTreeObserver;
 import android.view.WindowManager;
 import android.view.animation.AccelerateInterpolator;
 import android.view.animation.DecelerateInterpolator;
@@ -44,6 +47,7 @@ import android.widget.FrameLayout;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
+import android.widget.SeekBar;
 import android.widget.TextView;
 import android.widget.Toast;
 
@@ -214,6 +218,11 @@ public final class NotificationOverlayView extends FrameLayout {
     private boolean richProgress = true;
     private boolean richInbox = true;
     private boolean richMessaging = true;
+    private int mediaControlStyle = ConfigStore.MEDIA_STYLE_MIUI;
+
+    void setMediaControlStyle(int style) {
+        mediaControlStyle = ConfigStore.normalizeMediaStyle(style);
+    }
 
     void setRichOptions(boolean buttons, boolean reply, boolean picture, boolean media,
                         boolean progress, boolean inbox, boolean messaging) {
@@ -236,6 +245,7 @@ public final class NotificationOverlayView extends FrameLayout {
     private final LinkedHashMap<String, GroupNode> groupNodes = new LinkedHashMap<>();
     private List<DataStore.Item> lastItems;
     private final Map<View, ValueAnimator> exitAnimators = new HashMap<>();
+    private ViewTreeObserver.OnPreDrawListener pendingEnterPreDraw;
     private int externalExiting;
     private List<DataStore.Item> pendingItems;
 
@@ -575,6 +585,7 @@ public final class NotificationOverlayView extends FrameLayout {
     /** 立即回到「隐藏待展开」状态（从左上角缩小、透明）。 */
     void resetHiddenState() {
         animate().cancel();
+        stopMediaTicker();
         setHostImeAllowed(false);
         panelWantVisible = false;
         setPivotX(0f);
@@ -605,11 +616,13 @@ public final class NotificationOverlayView extends FrameLayout {
                 .setDuration(300)
                 .setInterpolator(new DecelerateInterpolator(1.8f))
                 .start();
+        startMediaTicker();
     }
 
     /** 触发一次收起动画：往左上角缩小、淡出至不可见。 */
     void animatePanelOut() {
         animate().cancel();
+        stopMediaTicker();
         setHostImeAllowed(false);
         panelWantVisible = false;
         if (getVisibility() != VISIBLE) {
@@ -659,6 +672,7 @@ public final class NotificationOverlayView extends FrameLayout {
     void setItems(List<DataStore.Item> items) {
         exitManageMode(false);
         if (items == null) items = new ArrayList<>();
+        items = applyMediaPin(items);
         if (externalExiting > 0) {
             // 正在播放外部删除过渡动画：记下最新数据，等动画结束再重建列表
             pendingItems = new ArrayList<>(items);
@@ -671,6 +685,67 @@ public final class NotificationOverlayView extends FrameLayout {
             return;
         }
         rebuildWithEnter(items);
+    }
+
+    private void pinMediaDuringAction(String key) {
+        if (key == null) return;
+        mediaPinKey = key;
+        mediaPinUntil = SystemClock.elapsedRealtime() + 1800L;
+        main.removeCallbacks(mediaPinExpiry);
+        main.postDelayed(mediaPinExpiry, 1800L);
+    }
+
+    private void onMediaPinExpired() {
+        mediaPinKey = null;
+        listener.onRefreshRequested();
+    }
+
+    /**
+     * 媒体 APP 切换自身功能键（桌面歌词等）时可能短暂 remove → re-post 通知；在 1.8 秒的
+     * 过渡窗口内若该 key 暂时缺失或短暂失去媒体会话，就用上一帧的媒体 Item 占位，
+     * 避免控件整张消失再出现。超过窗口或真正切到非媒体通知后仍按正常逻辑移除/替换。
+     */
+    private List<DataStore.Item> applyMediaPin(List<DataStore.Item> incoming) {
+        String pinKey = mediaPinKey;
+        if (pinKey == null) return incoming;
+        long now = SystemClock.elapsedRealtime();
+        if (now > mediaPinUntil) {
+            mediaPinKey = null;
+            main.removeCallbacks(mediaPinExpiry);
+            return incoming;
+        }
+        DataStore.Item old = null;
+        List<DataStore.Item> prev = lastItems;
+        if (prev != null) {
+            for (DataStore.Item it : prev) {
+                if (it != null && pinKey.equals(it.key) && isMediaNotification(it)) {
+                    old = it;
+                    break;
+                }
+            }
+        }
+        if (old == null) return incoming;
+        int index = -1;
+        for (int i = 0; i < incoming.size(); i++) {
+            DataStore.Item it = incoming.get(i);
+            if (it != null && pinKey.equals(it.key)) {
+                index = i;
+                break;
+            }
+        }
+        if (index >= 0 && isMediaNotification(incoming.get(index))) {
+            // 媒体通知已真正回来：立即解除占位，后续使用最新会话数据。
+            mediaPinKey = null;
+            main.removeCallbacks(mediaPinExpiry);
+            return incoming;
+        }
+        List<DataStore.Item> out = new ArrayList<>(incoming);
+        if (index >= 0) {
+            out.set(index, old);
+        } else {
+            out.add(0, old);
+        }
+        return out;
     }
 
     private void rebuildWithEnter(List<DataStore.Item> items) {
@@ -691,16 +766,16 @@ public final class NotificationOverlayView extends FrameLayout {
         // 新通知是否插入在“已有通知的中间”（列表中排在它后面还有旧通知 → 需要先腾出位置再缩放出现）
         Set<String> midEnterKeys = new HashSet<>();
         if (lastItems != null && !lastItems.isEmpty()) {
-            Set<String> remainingOld = new HashSet<>(oldKeys);
-            // 从后往前看：新 key 后面（索引更大）是否还有旧通知
+            // 从后往前扫：只有“索引更大的位置还有旧通知”的新行才需要让下面的旧行腾位。
+            // 注意不能拿“尚未处理完的 oldKeys”判断，那实际表示新行上方还有旧通知，方向相反。
+            boolean hasOldBelow = false;
             for (int i = items.size() - 1; i >= 0; i--) {
                 DataStore.Item it = items.get(i);
                 if (it == null || it.key == null) continue;
-                boolean isNew = !oldKeys.contains(it.key);
-                if (isNew) {
-                    if (!remainingOld.isEmpty()) midEnterKeys.add(it.key);
+                if (!oldKeys.contains(it.key)) {
+                    if (hasOldBelow) midEnterKeys.add(it.key);
                 } else {
-                    remainingOld.remove(it.key);
+                    hasOldBelow = true;
                 }
             }
         }
@@ -725,6 +800,7 @@ public final class NotificationOverlayView extends FrameLayout {
                     || x.time != y.time
                     || x.clearable != y.clearable
                     || x.ongoing != y.ongoing
+                    || x.isMedia != y.isMedia
                     || x.progress != y.progress
                     || x.progressMax != y.progressMax
                     || x.progressIndeterminate != y.progressIndeterminate
@@ -760,6 +836,15 @@ public final class NotificationOverlayView extends FrameLayout {
                     || !TextUtils.equals(x.styleSig, y.styleSig)) {
                 return false;
             }
+            if (x.isMedia || y.isMedia) {
+                if (!x.isMedia || !y.isMedia) return false;
+                // 媒体会话的原始位置随通知刷新（部分播放器约每 500ms 一次），不能在 UI 重建列表。
+                // 播放/暂停、歌曲、时长等结构信息已进入 styleSig；只有位置/倍率/时间戳可原位刷新。
+                x.mediaPositionMs = y.mediaPositionMs;
+                x.mediaSpeed = y.mediaSpeed;
+                x.mediaUpdateRealtime = y.mediaUpdateRealtime;
+                continue;
+            }
             // 应用每 notify 一次，StatusBarNotification.getPostTime() 都可能刷新；进度通知的标题行
             // 不显示时间，不能因此拒绝原位更新。但非进度通知的 time 变化仍走重建以更新时间文本。
             boolean timeDiff = x.time != y.time;
@@ -779,6 +864,7 @@ public final class NotificationOverlayView extends FrameLayout {
             DataStore.Item x = old.get(i);
             DataStore.Item y = items.get(i);
             if (x == null || y == null) continue;
+            if (x.isMedia || y.isMedia) continue;
             // 新快照的 Item 是全新对象，展开态签名是 UI 状态，不属于数据变化。
             y.expandedSig = x.expandedSig;
             boolean timeDiff = x.time != y.time;
@@ -957,6 +1043,7 @@ public final class NotificationOverlayView extends FrameLayout {
 
     private void rebuild(List<DataStore.Item> items, Set<String> enterKeys, Set<String> enterPkgs,
                          Set<String> midEnterKeys) {
+        cancelPendingEnterAnimation();
         // 重建列表前停掉旧分组/退出/入场动画，避免旧动画继续驱动已移除的视图
         if (!groupAnimators.isEmpty()) {
             List<ValueAnimator> olds = new ArrayList<>(groupAnimators.values());
@@ -983,6 +1070,8 @@ public final class NotificationOverlayView extends FrameLayout {
         richRefs.clear();
         progressRefs.clear();
         rowActions.clear();
+        stopMediaTicker();
+        mediaRefs.clear();
 
         int n = items.size();
         countView.setText(n > 0 ? String.valueOf(n) : "");
@@ -1013,7 +1102,10 @@ public final class NotificationOverlayView extends FrameLayout {
         // 按应用包名分组（保持时间倒序的首次出现顺序）
         LinkedHashMap<String, List<DataStore.Item>> groups = new LinkedHashMap<>();
         for (DataStore.Item item : items) {
-            String key = item.pkg == null ? "" : item.pkg;
+            // 媒体控件通知独立成最顶层卡片，不和同一 APP 的其他通知一起收进分组摘要。
+            String key = isMediaNotification(item)
+                    ? "\u0000media:" + (item.key == null ? String.valueOf(System.identityHashCode(item)) : item.key)
+                    : (item.pkg == null ? "" : item.pkg);
             List<DataStore.Item> g = groups.get(key);
             if (g == null) {
                 g = new ArrayList<>();
@@ -1034,7 +1126,10 @@ public final class NotificationOverlayView extends FrameLayout {
                 listContainer.addView(row, lp);
                 if (it.key != null) rowViews.put(it.key, row);
                 GroupNode node = new GroupNode();
-                node.pkg = e.getKey();
+                // 媒体通知的 groups key 是独立的 "\0media:..."（不进同包分组），但删除动画
+                // 需要用真实包名判断“这个 APP 是否还有通知”，否则任何其他通知消失时都会把
+                // 媒体卡片当成整组已消失而折叠一瞬间。
+                node.pkg = it.pkg != null ? it.pkg : e.getKey();
                 node.block = row;
                 node.expanded = false;
                 if (it.key != null) node.keys.add(it.key);
@@ -1052,6 +1147,7 @@ public final class NotificationOverlayView extends FrameLayout {
                 || (enterPkgs != null && !enterPkgs.isEmpty())) {
             startEnterAnimations(enterKeys, enterPkgs, midEnterKeys);
         }
+        startMediaTicker();
     }
 
     /** 「全部清除」始终显示；没有可清除通知时置灰且点击无效。 */
@@ -1063,38 +1159,72 @@ public final class NotificationOverlayView extends FrameLayout {
         clearAllBg.setStroke(Math.max(1, dp(1)), enabled ? 0x59FFFFFF : 0x1FFFFFFF);
     }
 
+    private void cancelPendingEnterAnimation() {
+        if (pendingEnterPreDraw == null) return;
+        ViewTreeObserver vto = getViewTreeObserver();
+        if (vto.isAlive()) vto.removeOnPreDrawListener(pendingEnterPreDraw);
+        pendingEnterPreDraw = null;
+    }
+
     private void startEnterAnimations(final Set<String> enterKeys, final Set<String> enterPkgs,
                                       final Set<String> midEnterKeys) {
         if (getVisibility() != View.VISIBLE || getAlpha() < 0.05f) return;
-        // rebuild 刚结束，子视图还没 measure/layout（height == 0）——等下一帧布局完成再启动动画
-        post(() -> {
-            if (getVisibility() != View.VISIBLE || getAlpha() < 0.05f) return;
-            Set<View> animated = new HashSet<>();
-            if (enterPkgs != null) {
-                for (String pkg : enterPkgs) {
-                    GroupNode node = groupNodes.get(pkg);
-                    if (node == null || node.block == null) continue;
-                    View block = node.block;
-                    if (block.getParent() == null || block.getHeight() <= 0) continue;
-                    if (animated.add(block)) animateEnter(block);
+        cancelPendingEnterAnimation();
+        // rebuild 刚结束，子视图还没 measure/layout（height == 0）。必须在首帧真正绘制之前
+        // （OnPreDraw）就设置旧行的临时 translationY；post 会在首帧已以新位置画过之后才运行，
+        // 造成最下面旧通知先闪现在新位置、再被移回上方开始让位动画。
+        pendingEnterPreDraw = new ViewTreeObserver.OnPreDrawListener() {
+            @Override
+            public boolean onPreDraw() {
+                pendingEnterPreDraw = null;
+                ViewTreeObserver vto = getViewTreeObserver();
+                if (vto.isAlive()) vto.removeOnPreDrawListener(this);
+                if (getVisibility() != View.VISIBLE || getAlpha() < 0.05f) return true;
+                // 先收集本次所有新出现的顶层视图（新单行 + 新分组块），作为同一个插入集合。
+                // 这样后续计算让位时能跳过彼此，不会把同帧出现的另一条新通知也当成旧行平移，
+                // 更不会出现后处理的 ViewPropertyAnimator.cancel() 把先前让位位移取消后遗留错位的重叠。
+                Set<View> animated = new HashSet<>();
+                List<View> entering = new ArrayList<>();
+                if (enterPkgs != null) {
+                    for (String pkg : enterPkgs) {
+                        GroupNode node = groupNodes.get(pkg);
+                        if (node == null || node.block == null) continue;
+                        View block = node.block;
+                        if (block.getParent() == null || block.getHeight() <= 0) continue;
+                        // 新包名的“单条通知”也会同时出现在 enterKeys 中，交给统一的单行路径。
+                        boolean singleRowHandledByKey = node.keys.size() == 1
+                                && enterKeys != null && enterKeys.contains(node.keys.get(0))
+                                && rowViews.get(node.keys.get(0)) == block;
+                        if (singleRowHandledByKey) continue;
+                        if (animated.add(block)) entering.add(block);
+                    }
                 }
-            }
-            // 新行：插入中间时延迟一点，让下方旧行（布局里已直接落到新位置）先被“看到”，
-            // 然后卡片从 0.6 缩放到 1 并淡入（仿原生 newAddChildren 的 appear 动画）。
-            List<View> entering = new ArrayList<>();
-            if (enterKeys != null) {
-                for (String key : enterKeys) {
-                    View v = rowViews.get(key);
-                    if (v == null || v.getParent() == null || v.getHeight() <= 0) continue;
-                    if (!isShownUpTo(v)) continue; // 折叠分组里未显示的行不做入场动画
-                    if (animated.add(v)) entering.add(v);
+                if (enterKeys != null) {
+                    for (String key : enterKeys) {
+                        View v = rowViews.get(key);
+                        if (v == null || v.getParent() == null || v.getHeight() <= 0) continue;
+                        if (!isShownUpTo(v)) continue; // 折叠分组里未显示的行不做入场动画
+                        if (animated.add(v)) entering.add(v);
+                    }
                 }
+                for (View v : entering) {
+                    String key = keyOfView(v);
+                    boolean inMiddle = key != null && midEnterKeys != null && midEnterKeys.contains(key);
+                    if (key == null) inMiddle = hasFollowingSibling(v);
+                    animateEnterScaled(v, inMiddle, animated);
+                }
+                return true;
             }
-            for (View v : entering) {
-                boolean inMiddle = midEnterKeys != null && midEnterKeys.contains(keyOfView(v));
-                animateEnterScaled(v, inMiddle);
-            }
-        });
+        };
+        getViewTreeObserver().addOnPreDrawListener(pendingEnterPreDraw);
+    }
+
+    private boolean hasFollowingSibling(View v) {
+        ViewParent p = v.getParent();
+        if (!(p instanceof ViewGroup)) return false;
+        ViewGroup vg = (ViewGroup) p;
+        int idx = vg.indexOfChild(v);
+        return idx >= 0 && idx < vg.getChildCount() - 1;
     }
 
     private String keyOfView(View v) {
@@ -1126,9 +1256,12 @@ public final class NotificationOverlayView extends FrameLayout {
      *  - 该行占位已在 rebuild 里就位，下方旧行已被推下——这里只做「从 0.6 缩放起来 + 淡入」；
      *  - 插入在中间时延迟 ~90ms 起步，让下方旧行的让位先动起来，再出现新卡片。
      */
-    private void animateEnterScaled(View v, final boolean inMiddle) {
+    private void animateEnterScaled(View v, final boolean inMiddle, final Set<View> enteringViews) {
         if (v.getWidth() <= 0 || v.getHeight() <= 0) return;
         v.animate().cancel();
+        // 该 View 如果同时被同帧另一个新通知当作 sibling 平移到上方，必须先清掉那个临时位移；
+        // 否则 cancel() 会取消归位动画并把它永久留在偏移位置，和上方新卡片重叠。
+        v.setTranslationY(0f);
         v.setPivotX(v.getWidth() * 0.5f);
         v.setPivotY(v.getHeight() * 0.5f);
         v.setScaleX(0.6f);
@@ -1144,7 +1277,11 @@ public final class NotificationOverlayView extends FrameLayout {
                 int shift = Math.max(1, v.getHeight());
                 for (int i = idx + 1; i < vg.getChildCount(); i++) {
                     View sib = vg.getChildAt(i);
-                    sib.setTranslationY(-shift);   // 先停在旧位置（上方），再滑到新位置
+                    // 同帧新出现的其他卡片/分组块保持在自己的最终位置，仅做自身缩放淡入；
+                    // 只让“之前就存在”的旧行从旧位置滑回新位置。
+                    if (enteringViews != null && enteringViews.contains(sib)) continue;
+                    // 先停在旧位置（上方），再滑到新位置。用 -= 以支持同一帧插入多条新通知时累计让位。
+                    sib.setTranslationY(sib.getTranslationY() - shift);
                     sib.animate().translationY(0f)
                             .setDuration(220)
                             .setStartDelay(0)
@@ -1565,13 +1702,26 @@ public final class NotificationOverlayView extends FrameLayout {
 
     private View createRow(final DataStore.Item item, boolean showAppMeta) {
         final Context ctx = getContext();
+        final boolean mediaNotification = isMediaNotification(item);
+        if (!showAppMeta && mediaNotification) {
+            if (mediaControlStyle == ConfigStore.MEDIA_STYLE_MIUI) {
+                return createMediaCard(item, false);
+            }
+            if (mediaControlStyle == ConfigStore.MEDIA_STYLE_ANDROID) {
+                return createMediaCard(item, true);
+            }
+            if (mediaControlStyle == ConfigStore.MEDIA_STYLE_MINIMAL) {
+                return createMinimalMediaCard(item);
+            }
+            // 不显示媒体控件：继续走普通通知布局；下面不再为媒体通知附加任何动作/进度。
+        }
         // 富样式（实验性）：按需给卡片追加额外内容；不支持/关闭的样式走普通卡片
-        final boolean rich = hasRichParts(item);
-        final boolean progressOn = showsProgress(item);
+        final boolean rich = !mediaNotification && hasRichParts(item);
+        final boolean progressOn = !mediaNotification && showsProgress(item);
         final ProgressRef progressRef = progressOn ? new ProgressRef() : null;
         // 只有“可回复”或“普通文字按钮”才把展开图标移到卡片右下；媒体通知仍走旧展开方式。
         final boolean replyOn = richReply && hasFreeFormReply(item);
-        final boolean plainButtonsOn = !replyOn && !isMediaStyle(item) && btnRichOn(item);
+        final boolean plainButtonsOn = !replyOn && !mediaNotification && btnRichOn(item);
         final String actionTag = replyOn ? "r" : (plainButtonsOn ? "b" : null);
         final ActionUi actionUi = (!showAppMeta && actionTag != null) ? new ActionUi() : null;
         // 右侧头像样式：IM largeIcon 以圆角方形放在时间下方，原应用图标仍在左侧。
@@ -1809,6 +1959,61 @@ public final class NotificationOverlayView extends FrameLayout {
     }
 
     private final Map<String, ProgressRef> progressRefs = new HashMap<>();
+    private final List<MediaUi> mediaRefs = new ArrayList<>();
+    /** 跨卡片重建保留的平滑进度状态，避免媒体 APP 的延迟快照让圆点横向跳动。 */
+    private final Map<String, MediaDisplayState> mediaDisplayStates = new HashMap<>();
+    /** 切换媒体 APP 自身按钮（例如桌面歌词）时，部分 APP 会短暂撤下再重发通知；在此期间保留卡片。 */
+    private String mediaPinKey;
+    private long mediaPinUntil;
+    private final Runnable mediaPinExpiry = this::onMediaPinExpired;
+    private boolean mediaTickerRunning;
+    private final Runnable mediaTicker = new Runnable() {
+        @Override
+        public void run() {
+            mediaTickerRunning = false;
+            if (mediaRefs.isEmpty() || getVisibility() != View.VISIBLE
+                    || getWindowToken() == null) return;
+            boolean waveAnimating = false;
+            for (MediaUi ui : mediaRefs) {
+                ui.refresh();
+                if (ui.wave != null && ui.wave.isAnimating()) waveAnimating = true;
+            }
+            mediaTickerRunning = true;
+            // 蛇形进度条在播放时让进度点也跟随约 30fps 更新，避免 250ms 一跳导致波浪终点卡顿。
+            main.postDelayed(this, waveAnimating ? 33 : 250);
+        }
+    };
+
+    private void startMediaTicker() {
+        if (mediaRefs.isEmpty() || getVisibility() != View.VISIBLE
+                || getWindowToken() == null || mediaTickerRunning) return;
+        mediaTickerRunning = true;
+        main.removeCallbacks(mediaTicker);
+        main.post(mediaTicker);
+    }
+
+    private void stopMediaTicker() {
+        mediaTickerRunning = false;
+        main.removeCallbacks(mediaTicker);
+    }
+
+    /** 点击播放/暂停后先不让旧进度条起波浪，等系统回调触发的新卡片带来最终播放态再统一启动。 */
+    private void holdMediaWave(String key, long millis) {
+        if (key == null) return;
+        long until = SystemClock.elapsedRealtime() + millis;
+        for (MediaUi ui : mediaRefs) {
+            if (key.equals(ui.key)) ui.waveHoldUntil = until;
+        }
+    }
+
+    private DataStore.Item mediaItemByKey(String key) {
+        List<DataStore.Item> list = lastItems;
+        if (key == null || list == null) return null;
+        for (DataStore.Item it : list) {
+            if (it != null && key.equals(it.key)) return it;
+        }
+        return null;
+    }
 
     private void recomputeExpandedSig(DataStore.Item item) {
         if (item == null) return;
@@ -1850,6 +2055,10 @@ public final class NotificationOverlayView extends FrameLayout {
 
     private static boolean isMediaStyle(DataStore.Item item) {
         return item != null && item.template != null && item.template.contains("MediaStyle");
+    }
+
+    private static boolean isMediaNotification(DataStore.Item item) {
+        return item != null && (item.isMedia || isMediaStyle(item));
     }
 
     private static boolean isInboxStyle(DataStore.Item item) {
@@ -2742,6 +2951,9 @@ public final class NotificationOverlayView extends FrameLayout {
 
     private void onActionClick(final DataStore.Item item, final DataStore.Item.ActionInfo ai) {
         if (item == null || ai == null) return;
+        if (isMediaNotification(item) && alternateMediaActionIconId(item, ai) != null) {
+            pinMediaDuringAction(item.key);
+        }
         try {
             DataStore.fireAction(item, ai, null, null);
         } catch (Throwable t) {
@@ -2750,6 +2962,1119 @@ public final class NotificationOverlayView extends FrameLayout {
         // 普通按钮点击后不收起控制中心，但退出管理态回到通知列表，让应用更新/清除通知后的
         // 结果能立即重建显示（否则管理态期间刷新被暂停，会一直停留在旧卡片）。
         if (manageLayer != null) exitManageMode(true);
+    }
+
+    // ================================================================ 媒体控件通知
+
+    private static final int MEDIA_ROLE_CUSTOM = 0;
+    private static final int MEDIA_ROLE_PREVIOUS = 1;
+    private static final int MEDIA_ROLE_PLAY_PAUSE = 2;
+    private static final int MEDIA_ROLE_NEXT = 3;
+
+    /** 媒体按钮通用按压反馈：按下缩短到 0.86，松手/取消回弹到 1。 */
+    private final class MediaPressFeedback implements View.OnTouchListener {
+        private boolean down;
+
+        @Override
+        public boolean onTouch(View v, MotionEvent ev) {
+            if (!v.isEnabled()) return false;
+            switch (ev.getActionMasked()) {
+                case MotionEvent.ACTION_DOWN:
+                    down = true;
+                    v.animate().cancel();
+                    v.animate().scaleX(0.86f).scaleY(0.86f).setDuration(90)
+                            .setInterpolator(new DecelerateInterpolator()).start();
+                    break;
+                case MotionEvent.ACTION_UP:
+                case MotionEvent.ACTION_CANCEL:
+                    if (down) {
+                        down = false;
+                        v.animate().cancel();
+                        v.animate().scaleX(1f).scaleY(1f).setDuration(190)
+                                .setInterpolator(new DecelerateInterpolator(1.5f)).start();
+                    }
+                    break;
+                default:
+                    break;
+            }
+            // 不消费事件，保留 View 自身的 OnClick（以及普通的按下可点击区域）。
+            return false;
+        }
+    }
+
+    private static final class MediaDisplayState {
+        String track;
+        long pos;
+        long at;
+        float speed;
+        long lastDesired;
+    }
+
+    private final class MediaUi implements SeekBar.OnSeekBarChangeListener {
+        final String key;
+        DataStore.Item item;
+        final SeekBar seek;
+        final TextView elapsed;
+        final TextView total;
+        final SquigglyProgressDrawable wave;
+        boolean userSeeking;
+        /** 点击播放/暂停后，等待系统快照重建期间的短暂抑制，避免旧卡片先起一次波浪再被重建重置。 */
+        long waveHoldUntil;
+
+        MediaUi(String key, DataStore.Item item, SeekBar seek, TextView elapsed, TextView total) {
+            this.key = key;
+            this.item = item;
+            this.seek = seek;
+            this.elapsed = elapsed;
+            this.total = total;
+            this.wave = (seek != null && seek.getProgressDrawable() instanceof SquigglyProgressDrawable)
+                    ? (SquigglyProgressDrawable) seek.getProgressDrawable() : null;
+            if (seek != null) seek.setOnSeekBarChangeListener(this);
+        }
+
+        DataStore.Item current() {
+            DataStore.Item fresh = mediaItemByKey(key);
+            if (fresh != null) item = fresh;
+            return item;
+        }
+
+        /**
+         * UI 的平滑媒体时钟：正常按播放倍率前进；媒体 APP 的快照位置可能有数百毫秒延迟，
+         * 负偏差不往回拉、正偏差用约 0.32s 时间常数平滑追上去，绝不把圆点瞬移。
+         * 状态保存在 view 级 map 中，卡片因播放态变化重建时也不会重置位置。
+         */
+        long displayPosition(DataStore.Item it, long now) {
+            String track = (it.mediaTitle == null ? "" : it.mediaTitle) + '\u0000'
+                    + (it.mediaText == null ? "" : it.mediaText) + '\u0000' + it.mediaDurationMs;
+            long duration = Math.max(0L, it.mediaDurationMs);
+            long desired = DataStore.currentMediaPosition(it);
+            float itemSpeed = it.mediaPlaying ? (it.mediaSpeed > 0f ? it.mediaSpeed : 1f) : 0f;
+            MediaDisplayState st = mediaDisplayStates.get(key);
+            if (st == null || !track.equals(st.track)) {
+                st = new MediaDisplayState();
+                st.track = track;
+                st.pos = desired;
+                st.at = now;
+                st.speed = itemSpeed;
+                st.lastDesired = desired;
+                mediaDisplayStates.put(key, st);
+                return desired;
+            }
+            boolean wasAdvancing = st.speed > 0.001f;
+            long dtMs = Math.max(0L, now - st.at);
+            long predicted = st.pos + Math.round(dtMs * (double) st.speed);
+            if (predicted < st.pos) predicted = st.pos;
+            if (duration > 0L) predicted = Math.min(predicted, duration);
+            if (itemSpeed > 0.001f) {
+                long delta = desired - predicted;
+                if (delta > 0L) {
+                    if (delta > 3000L) {
+                        predicted = desired;
+                    } else {
+                        double dt = Math.max(0.001, dtMs / 1000.0);
+                        double alpha = 1.0 - Math.exp(-dt / 0.32);
+                        predicted += Math.round(delta * alpha);
+                    }
+                } else if (delta < -3000L) {
+                    // 单曲循环回到开头或来自 APP 的大幅回退 seek：明显不是快照延迟，立即校正。
+                    predicted = desired;
+                }
+                // 负偏差（快照比平滑时钟旧）忽略：播放位置不应倒退，否则圆点会周期性向左跳。
+                st.speed = itemSpeed;
+            } else {
+                if (wasAdvancing) {
+                    // 播放→暂停：停在预测到的最新位置；APP 的暂停快照常比这个位置旧。
+                } else if (desired != st.lastDesired) {
+                    // 一直暂停时新快照才视为外部 seek（用户拖动由 onStopTrackingTouch 单独重置）。
+                    predicted = desired;
+                }
+                st.speed = 0f;
+            }
+            if (duration > 0L) predicted = Math.min(predicted, duration);
+            st.pos = Math.max(0L, predicted);
+            st.at = now;
+            st.lastDesired = desired;
+            return st.pos;
+        }
+
+        void refresh() {
+            DataStore.Item it = current();
+            if (it == null) return;
+            long duration = it.mediaDurationMs;
+            long now = SystemClock.elapsedRealtime();
+            if (userSeeking) {
+                if (wave != null) wave.setAnimate(false);
+                return;
+            }
+            long pos = displayPosition(it, now);
+            if (seek != null) {
+                int p = (int) Math.max(0L, Math.min((long) seek.getMax(), pos));
+                if (seek.getProgress() != p) seek.setProgress(p);
+            }
+            if (waveHoldUntil > 0L && SystemClock.elapsedRealtime() >= waveHoldUntil) waveHoldUntil = 0L;
+            if (wave != null) wave.setAnimate(it.mediaPlaying && !userSeeking && waveHoldUntil == 0L);
+            if (elapsed != null && !userSeeking) elapsed.setText(formatMediaTime(pos));
+            if (total != null) total.setText(formatMediaTime(duration));
+        }
+
+        @Override
+        public void onProgressChanged(SeekBar seekBar, int progress, boolean fromUser) {
+            if (fromUser && elapsed != null) elapsed.setText(formatMediaTime(progress));
+        }
+
+        @Override
+        public void onStartTrackingTouch(SeekBar seekBar) {
+            userSeeking = true;
+            if (wave != null) wave.setAnimate(false);
+            Log.i(MergeShadeModule.TAG, "media seek start key=" + key + " from=" + seekBar.getProgress());
+        }
+
+        @Override
+        public void onStopTrackingTouch(SeekBar seekBar) {
+            userSeeking = false;
+            DataStore.Item it = current();
+            if (it == null) return;
+            long pos = Math.max(0L, seekBar.getProgress());
+            it.mediaPositionMs = pos;
+            it.mediaUpdateRealtime = SystemClock.elapsedRealtime();
+            boolean ok = DataStore.mediaSeekTo(it, pos);
+            Log.i(MergeShadeModule.TAG, "media seek stop key=" + key + " pos=" + pos
+                    + " duration=" + it.mediaDurationMs + " token=" + (it.mediaToken != null) + " ok=" + ok);
+            TouchTrace.ev("MEDIA_SEEK", "key=" + key + " pos=" + pos + " duration=" + it.mediaDurationMs
+                    + " ok=" + ok);
+            // 用户主动拖动/点击 seek 是权威位置：立即重置平滑时钟，不参与上面的防倒退/缓追逻辑。
+            mediaDisplayStates.remove(key);
+            refresh();
+            startMediaTicker();
+        }
+    }
+
+    private static String formatMediaTime(long ms) {
+        if (ms < 0L) return "--:--";
+        long totalSec = ms / 1000L;
+        long h = totalSec / 3600L;
+        long m = (totalSec % 3600L) / 60L;
+        long s = totalSec % 60L;
+        if (h > 0) return String.format(Locale.US, "%d:%02d:%02d", h, m, s);
+        return String.format(Locale.US, "%d:%02d", m, s);
+    }
+
+    private static String actionTitle(DataStore.Item.ActionInfo ai) {
+        return ai == null || ai.title == null ? "" : ai.title.trim();
+    }
+
+    private static int mediaActionRole(DataStore.Item.ActionInfo ai) {
+        String raw = actionTitle(ai).toLowerCase(Locale.ROOT);
+        String t = raw.replaceAll("\\s+", "");
+        if (t.equals("上一首") || t.equals("上一曲") || t.equals("上一首歌曲")
+                || t.equals("previous") || t.equals("prev") || t.equals("previoustrack")
+                || t.equals("skipprevious") || t.equals("skiptoprevious")) {
+            return MEDIA_ROLE_PREVIOUS;
+        }
+        if (t.equals("下一首") || t.equals("下一曲") || t.equals("下一首歌曲")
+                || t.equals("next") || t.equals("skiptonext") || t.equals("nexttrack")) {
+            return MEDIA_ROLE_NEXT;
+        }
+        if (t.equals("播放") || t.equals("暂停") || t.equals("播放音乐") || t.equals("暂停音乐")
+                || t.equals("播放/暂停") || t.equals("暂停/播放") || t.equals("play") || t.equals("pause")
+                || t.equals("play/pause") || t.equals("pause/play") || t.equals("playpause")) {
+            return MEDIA_ROLE_PLAY_PAUSE;
+        }
+        return MEDIA_ROLE_CUSTOM;
+    }
+
+    private static DataStore.Item.ActionInfo findMediaAction(DataStore.Item item, int role) {
+        if (item == null || item.actions == null) return null;
+        for (DataStore.Item.ActionInfo ai : item.actions) {
+            if (ai != null && mediaActionRole(ai) == role) return ai;
+        }
+        return null;
+    }
+
+    private static List<DataStore.Item.ActionInfo> mediaCustomActions(DataStore.Item item) {
+        List<DataStore.Item.ActionInfo> out = new ArrayList<>();
+        if (item == null || item.actions == null) return out;
+        for (DataStore.Item.ActionInfo ai : item.actions) {
+            if (ai == null) continue;
+            if (mediaActionRole(ai) == MEDIA_ROLE_CUSTOM) out.add(ai);
+        }
+        return out;
+    }
+
+    private View makeMediaArtwork(final DataStore.Item item, int sizePx, boolean showAppBadge) {
+        FrameLayout box = new FrameLayout(getContext());
+        GradientDrawable bg = new GradientDrawable();
+        bg.setShape(GradientDrawable.RECTANGLE);
+        bg.setCornerRadius(sizePx * 0.22f);
+        bg.setColor(0x2EFFFFFF);
+        box.setBackground(bg);
+        if (item.largeIcon != null) {
+            AvatarView art = new AvatarView(getContext());
+            art.setRoundedSquare(true);
+            art.setBitmap(item.largeIcon);
+            box.addView(art, new FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        } else {
+            ImageView icon = new ImageView(getContext());
+            if (item.icon != null) icon.setImageDrawable(item.icon);
+            icon.setScaleType(ImageView.ScaleType.CENTER_INSIDE);
+            int p = Math.max(6, sizePx / 5);
+            icon.setPadding(p, p, p, p);
+            box.addView(icon, new FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        }
+        if (showAppBadge && item.icon != null) {
+            // 参考 HyperOS 媒体卡片：应用图标叠在专辑封面右下角内部，而不是单独占一列。
+            ImageView app = new ImageView(getContext());
+            app.setImageDrawable(item.icon);
+            app.setScaleType(ImageView.ScaleType.FIT_CENTER);
+            // 参考图中的 APP 角标约为封面边长的 27%；比上一版缩小，且不再添加额外白底。
+            int bs = Math.max(dp(14), Math.round(sizePx * 0.27f));
+            FrameLayout.LayoutParams blp = new FrameLayout.LayoutParams(bs, bs);
+            blp.gravity = Gravity.END | Gravity.BOTTOM;
+            blp.rightMargin = Math.max(1, Math.round(sizePx * 0.025f));
+            blp.bottomMargin = Math.max(1, Math.round(sizePx * 0.025f));
+            box.addView(app, blp);
+        }
+        return box;
+    }
+
+    private void addMediaTransportRow(final LinearLayout card, final DataStore.Item item,
+                                      final boolean androidStyle) {
+        if (!androidStyle) {
+            addMiuiMediaControlsRow(card, item, false, 0xFFFFFFFF, 0x33FFFFFF);
+            return;
+        }
+        final Context ctx = getContext();
+        final int glyphColor = androidStyle ? 0xFFD0BCFF : 0xFFFFFFFF;
+        final int playGlyphColor = androidStyle ? 0xFF241F35 : 0xFFFFFFFF;
+        LinearLayout row = new LinearLayout(ctx);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setPadding(0, dp(androidStyle ? 2 : 4), 0, dp(androidStyle ? 0 : 2));
+        row.setBaselineAligned(false);
+
+        DataStore.Item.ActionInfo prev = findMediaAction(item, MEDIA_ROLE_PREVIOUS);
+        DataStore.Item.ActionInfo playPause = findMediaAction(item, MEDIA_ROLE_PLAY_PAUSE);
+        DataStore.Item.ActionInfo next = findMediaAction(item, MEDIA_ROLE_NEXT);
+
+        row.addView(new View(ctx), new LinearLayout.LayoutParams(0, 1, 1f));
+        row.addView(makeMediaTransportButton(item, prev, MEDIA_ROLE_PREVIOUS, androidStyle, false,
+                dp(androidStyle ? 46 : 44), glyphColor), centeredLp(androidStyle ? 3 : 2));
+        row.addView(makeMediaTransportButton(item, playPause, MEDIA_ROLE_PLAY_PAUSE, androidStyle, true,
+                dp(androidStyle ? 56 : 54), playGlyphColor), centeredLp(androidStyle ? 2 : 2));
+        row.addView(makeMediaTransportButton(item, next, MEDIA_ROLE_NEXT, androidStyle, false,
+                dp(androidStyle ? 46 : 44), glyphColor), centeredLp(androidStyle ? 3 : 2));
+        row.addView(new View(ctx), new LinearLayout.LayoutParams(0, 1, 1f));
+        card.addView(row, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+    }
+
+    /**
+     * 小米原生媒体卡片的一行等宽功能键：自定义操作分居两侧，三个基本播放键居中。
+     * 5 个按钮时每个占 1/5 宽度；没有自定义按钮时三个播放键仍各占 1/3。
+     */
+    private void addMiuiMediaControlsRow(final LinearLayout card, final DataStore.Item item,
+                                         final boolean androidStyle, final int onColor,
+                                         final int playBg) {
+        final Context ctx = getContext();
+        LinearLayout row = new LinearLayout(ctx);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setPadding(dp(8), dp(2), dp(8), dp(0));
+        row.setBaselineAligned(false);
+
+        List<DataStore.Item.ActionInfo> customs = mediaCustomActions(item);
+        int customLeft = (customs.size() + 1) / 2;
+        for (int i = 0; i < customLeft; i++) {
+            row.addView(makeMiuiMediaCell(item, customs.get(i), MEDIA_ROLE_CUSTOM,
+                    androidStyle, onColor, playBg), mediaCellLp());
+        }
+        row.addView(makeMiuiMediaCell(item, findMediaAction(item, MEDIA_ROLE_PREVIOUS),
+                MEDIA_ROLE_PREVIOUS, androidStyle, onColor, playBg), mediaCellLp());
+        row.addView(makeMiuiMediaCell(item, findMediaAction(item, MEDIA_ROLE_PLAY_PAUSE),
+                MEDIA_ROLE_PLAY_PAUSE, androidStyle, onColor, playBg), mediaCellLp());
+        row.addView(makeMiuiMediaCell(item, findMediaAction(item, MEDIA_ROLE_NEXT),
+                MEDIA_ROLE_NEXT, androidStyle, onColor, playBg), mediaCellLp());
+        for (int i = customLeft; i < customs.size(); i++) {
+            row.addView(makeMiuiMediaCell(item, customs.get(i), MEDIA_ROLE_CUSTOM,
+                    androidStyle, onColor, playBg), mediaCellLp());
+        }
+        card.addView(row, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+    }
+
+    private LinearLayout.LayoutParams mediaCellLp() {
+        return new LinearLayout.LayoutParams(0, dp(56), 1f);
+    }
+
+    private View makeMiuiMediaCell(final DataStore.Item item, final DataStore.Item.ActionInfo action,
+                                    final int role, final boolean androidStyle,
+                                    final int onColor, final int playBg) {
+        FrameLayout cell = new FrameLayout(getContext());
+        cell.setClickable(true);
+        cell.setFocusable(true);
+        String desc;
+        boolean available = true;
+        if (role == MEDIA_ROLE_CUSTOM) {
+            desc = action == null ? "" : actionTitle(action);
+            available = action != null;
+        } else if (role == MEDIA_ROLE_PREVIOUS) {
+            desc = "上一首";
+            available = item.mediaToken != null || action != null;
+        } else if (role == MEDIA_ROLE_NEXT) {
+            desc = "下一首";
+            available = item.mediaToken != null || action != null;
+        } else {
+            desc = item.mediaPlaying ? "暂停" : "播放";
+            available = item.mediaToken != null || action != null;
+        }
+        cell.setContentDescription(desc);
+        cell.setEnabled(available);
+        cell.setAlpha(available ? 1f : 0.4f);
+
+        if (role == MEDIA_ROLE_CUSTOM) {
+            Drawable appIcon = loadMediaActionIcon(item, action, onColor);
+            if (appIcon != null) {
+                ImageView iv = new ImageView(getContext());
+                iv.setImageDrawable(appIcon);
+                iv.setScaleType(ImageView.ScaleType.FIT_CENTER);
+                // APP 自定义功能键放大到 40dp，和三个原生播放图标的可见大小相近。
+                FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(dp(40), dp(40));
+                lp.gravity = Gravity.CENTER;
+                cell.addView(iv, lp);
+            } else {
+                TextView glyph = new TextView(getContext());
+                String title = desc == null ? "" : desc.trim();
+                glyph.setText(title.isEmpty() ? "…" : title.substring(0, 1));
+                glyph.setTextColor(onColor);
+                glyph.setTextSize(TypedValue.COMPLEX_UNIT_SP, 32f);
+                glyph.setGravity(Gravity.CENTER);
+                glyph.setSingleLine(true);
+                cell.addView(glyph, new FrameLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+            }
+        } else {
+            // 安卓原生风格也复用小米的三个圆角播放图标（用户指定的统一形态）。
+            cell.addView(makeMiuiTransportGlyph(role, item.mediaPlaying));
+        }
+        if (role == MEDIA_ROLE_CUSTOM) {
+            cell.setOnClickListener(v -> {
+                if (action == null) return;
+                Integer alternate = alternateMediaActionIconId(item, action);
+                onActionClick(item, action);
+                if (alternate != null) {
+                    Drawable next = loadMediaActionIconById(item, alternate, onColor);
+                    if (next != null) {
+                        if (item.mediaCustomActionIcons == null) item.mediaCustomActionIcons = new HashMap<>();
+                        item.mediaCustomActionIcons.put(actionTitle(action), alternate);
+                        animateMiuiCustomIconSwap(cell, next, alternate);
+                    }
+                }
+            });
+        } else if (role == MEDIA_ROLE_PLAY_PAUSE) {
+            cell.setOnClickListener(v -> {
+                boolean before = item.mediaPlaying;
+                boolean ok = onMediaTransportClick(item, action, role);
+                if (ok) {
+                    holdMediaWave(item.key, 1500L);
+                    item.mediaPlaying = !before;
+                    animateMiuiPlayPauseSwap(cell, !before);
+                }
+            });
+        } else {
+            cell.setOnClickListener(v -> onMediaTransportClick(item, action, role));
+        }
+        cell.setOnTouchListener(new MediaPressFeedback());
+        return cell;
+    }
+
+    /** 绘制一个 MIUI 标准播放键图标（带 42/48dp 的点击外框）；不可用时回退自绘。 */
+    private View makeMiuiTransportGlyph(int role, boolean playing) {
+        // 暂停：MIUI 的暂停 PNG 是直角竖条，动效资源第一帧又是三角形；改为按原生暂停动效的
+        // 圆角胶囊路径自绘两根全圆角竖条。播放继续使用 MIUI 的圆角三角矢量图标。
+        Drawable builtIn = (role == MEDIA_ROLE_PLAY_PAUSE && playing)
+                ? null : loadMiuiTransportIcon(role, playing);
+        if (builtIn != null) {
+            ImageView iv = new ImageView(getContext());
+            iv.setImageDrawable(builtIn);
+            iv.setScaleType(ImageView.ScaleType.FIT_CENTER);
+            // MIUI 的这几个图标带 120 的画布内边距，ImageView 需要给到 42–48dp，实际图形才约 24–30dp。
+            int edge = dp(role == MEDIA_ROLE_PLAY_PAUSE ? 42 : 48);
+            FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(edge, edge);
+            lp.gravity = Gravity.CENTER;
+            iv.setLayoutParams(lp);
+            iv.setPivotX(edge / 2f);
+            iv.setPivotY(edge / 2f);
+            return iv;
+        }
+        MediaGlyphView glyph = new MediaGlyphView(getContext());
+        glyph.setGlyph(role == MEDIA_ROLE_PREVIOUS ? MediaGlyphView.PREVIOUS
+                : role == MEDIA_ROLE_NEXT ? MediaGlyphView.NEXT
+                : (playing ? MediaGlyphView.PAUSE : MediaGlyphView.PLAY));
+        glyph.setGlyphColor(0xFFFFFFFF);
+        int gs = dp(role == MEDIA_ROLE_PLAY_PAUSE ? 36 : 28);
+        FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(gs, gs);
+        lp.gravity = Gravity.CENTER;
+        glyph.setLayoutParams(lp);
+        glyph.setPivotX(gs / 2f);
+        glyph.setPivotY(gs / 2f);
+        return glyph;
+    }
+
+    /** Android 原生风格用圆角自绘传输图标，颜色取自唱片封面的 Material 强调色。 */
+    private View makeAndroidGlyph(int role, boolean playing, int color) {
+        MediaGlyphView glyph = new MediaGlyphView(getContext());
+        glyph.setGlyph(role == MEDIA_ROLE_PREVIOUS ? MediaGlyphView.PREVIOUS
+                : role == MEDIA_ROLE_NEXT ? MediaGlyphView.NEXT
+                : (playing ? MediaGlyphView.PAUSE : MediaGlyphView.PLAY));
+        glyph.setGlyphColor(color);
+        int gs = dp(role == MEDIA_ROLE_PLAY_PAUSE ? 28 : 30);
+        FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(gs, gs);
+        lp.gravity = Gravity.CENTER;
+        glyph.setLayoutParams(lp);
+        glyph.setPivotX(gs / 2f);
+        glyph.setPivotY(gs / 2f);
+        return glyph;
+    }
+
+    /**
+     * 播放/暂停切换：旧图标边缩小边淡出，新图标淡入并放大到原大小；
+     * 外部按钮本身的按压反馈由 MediaPressFeedback 同步缩小/恢复。
+     */
+    private void animateMiuiPlayPauseSwap(final FrameLayout cell, boolean newPlaying) {
+        if (cell == null || cell.getChildCount() != 1) return;
+        final View oldIcon = cell.getChildAt(0);
+        final View newIcon = makeMiuiTransportGlyph(MEDIA_ROLE_PLAY_PAUSE, newPlaying);
+        newIcon.setAlpha(0f);
+        newIcon.setScaleX(0.58f);
+        newIcon.setScaleY(0.58f);
+        cell.addView(newIcon);
+        oldIcon.setPivotX(oldIcon.getWidth() / 2f);
+        oldIcon.setPivotY(oldIcon.getHeight() / 2f);
+        oldIcon.animate().alpha(0f).scaleX(0.58f).scaleY(0.58f)
+                .setDuration(150).setInterpolator(new AccelerateInterpolator(1.2f))
+                .withEndAction(() -> {
+                    if (oldIcon.getParent() == cell) cell.removeView(oldIcon);
+                }).start();
+        newIcon.animate().alpha(1f).scaleX(1f).scaleY(1f)
+                .setDuration(220).setStartDelay(40)
+                .setInterpolator(new DecelerateInterpolator(1.35f)).start();
+    }
+
+    /** 优先加载小米 / MIUI 原生媒体图标；资源不存在时返回 null，由调用方回退。 */
+    private Drawable loadMiuiTransportIcon(int role, boolean playing) {
+        String[] names;
+        if (role == MEDIA_ROLE_PREVIOUS) {
+            names = new String[]{ "$ic_media_prev__0", "ic_media_prev", "ic_media_previous" };
+        } else if (role == MEDIA_ROLE_NEXT) {
+            names = new String[]{ "$ic_media_next__0", "ic_media_next" };
+        } else {
+            names = playing
+                    ? new String[]{ "ic_media_pause_dark", "$ic_media_pause_button__0", "$ic_media_pause_animation__0", "ic_media_pause" }
+                    : new String[]{ "$ic_media_play__0", "ic_media_play_dark", "ic_media_play" };
+        }
+        String[] packages = { "miui.systemui.plugin", "com.android.systemui" };
+        for (String base : names) {
+            for (String pkg : packages) {
+                try {
+                    int id = getResources().getIdentifier(base, "drawable", pkg);
+                    if (id == 0) continue;
+                    Drawable d = getResources().getDrawable(id, getContext().getTheme());
+                    if (d != null) {
+                        Log.i(MergeShadeModule.TAG, "media builtin icon " + pkg + "/" + base + " id=" + id);
+                        d = d.mutate();
+                        d.setTint(0xFFFFFFFF);
+                        return d;
+                    }
+                } catch (Throwable ignored) {
+                }
+            }
+        }
+        Log.w(MergeShadeModule.TAG, "media builtin icon unavailable role=" + role + " playing=" + playing);
+        return null;
+    }
+
+    /**
+     * 自定义操作图标优先级：Notification.Action 的完整 Icon（若系统保留了包名）→
+     * MediaSession PlaybackState.CustomAction 的图标资源 id → 无图标时文字首字。
+     * 监听服务拿到的 Notification.Action.icon 只有资源 id、包名是空串，不能直接 loadDrawable；
+     * PlaybackState.CustomAction 的图标 id 属于媒体 APP 自己，可用 getResourcesForApplication 加载。
+     */
+    private Drawable loadMediaActionIcon(DataStore.Item item, DataStore.Item.ActionInfo action, int tint) {
+        Drawable d = null;
+        if (action != null && action.icon != null) {
+            try {
+                String pkg = action.icon.getResPackage();
+                if (pkg != null && !pkg.isEmpty()) d = action.icon.loadDrawable(getContext());
+            } catch (Throwable ignored) {
+            }
+        }
+        if (d == null && item != null && action != null && item.mediaCustomActionIcons != null) {
+            Integer resId = item.mediaCustomActionIcons.get(actionTitle(action));
+            if (resId != null && resId != 0 && item.pkg != null) {
+                d = loadMediaActionIconById(item, resId, 0xFFFFFFFF);
+            }
+        }
+        if (d != null) {
+            d = d.mutate();
+            d.setTint(tint);
+        } else if (action != null) {
+            Log.w(MergeShadeModule.TAG, "media app action icon unavailable title=" + actionTitle(action));
+        }
+        return d;
+    }
+
+    /** 用媒体 APP 自己的 Resources 加载指定自定义动作图标 id，并按目标按钮着色。 */
+    private Drawable loadMediaActionIconById(DataStore.Item item, int resId, int tint) {
+        if (item == null || item.pkg == null || resId == 0) return null;
+        try {
+            android.content.res.Resources appRes = getContext().getPackageManager()
+                    .getResourcesForApplication(item.pkg);
+            Drawable d = appRes.getDrawable(resId, null);
+            if (d == null) return null;
+            d = d.mutate();
+            d.setTint(tint);
+            return d;
+        } catch (Throwable t) {
+            Log.w(MergeShadeModule.TAG, "media custom action icon load failed pkg=" + item.pkg
+                    + " res=" + Integer.toHexString(resId), t);
+            return null;
+        }
+    }
+
+    /**
+     * 自定义功能键的“另一状态”图标：优先用 APP 资源里成对的 _open / 无后缀（或 _on / 无后缀）
+     * 图标。例如 Salt Player 的桌面歌词：ic_hyper_os_desktop_lyrics ⇄ ic_hyper_os_desktop_lyrics_open。
+     * 找不到成对资源时返回 null，点击仍保留按压缩放，只等待 APP 自己更新图标。
+     */
+    private Integer alternateMediaActionIconId(DataStore.Item item, DataStore.Item.ActionInfo action) {
+        if (item == null || item.pkg == null || item.mediaCustomActionIcons == null) return null;
+        Integer current = item.mediaCustomActionIcons.get(actionTitle(action));
+        if (current == null || current == 0) return null;
+        try {
+            android.content.res.Resources appRes = getContext().getPackageManager()
+                    .getResourcesForApplication(item.pkg);
+            String name = appRes.getResourceEntryName(current);
+            List<String> candidates = new ArrayList<>();
+            if (name.endsWith("_open")) {
+                candidates.add(name.substring(0, name.length() - 5));
+            } else if (name.endsWith("_on")) {
+                candidates.add(name.substring(0, name.length() - 3));
+            } else {
+                candidates.add(name + "_open");
+                candidates.add(name + "_on");
+            }
+            for (String candidate : candidates) {
+                int id = appRes.getIdentifier(candidate, "drawable", item.pkg);
+                if (id != 0 && id != current) return id;
+            }
+        } catch (Throwable ignored) {
+        }
+        return null;
+    }
+
+    /** 点击自定义动作后立即切换图标：旧图标缩小淡出，新图标淡入放大，同时外层按钮回弹。 */
+    private void animateMiuiCustomIconSwap(final FrameLayout cell, Drawable nextDrawable, int resId) {
+        if (cell == null || nextDrawable == null || cell.getChildCount() != 1) return;
+        final View oldIcon = cell.getChildAt(0);
+        ImageView next = new ImageView(getContext());
+        next.setImageDrawable(nextDrawable);
+        next.setScaleType(ImageView.ScaleType.FIT_CENTER);
+        FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(dp(40), dp(40));
+        lp.gravity = Gravity.CENTER;
+        next.setLayoutParams(lp);
+        next.setPivotX(dp(40) / 2f);
+        next.setPivotY(dp(40) / 2f);
+        next.setAlpha(0f);
+        next.setScaleX(0.58f);
+        next.setScaleY(0.58f);
+        cell.addView(next);
+        oldIcon.setPivotX(oldIcon.getWidth() / 2f);
+        oldIcon.setPivotY(oldIcon.getHeight() / 2f);
+        oldIcon.animate().alpha(0f).scaleX(0.58f).scaleY(0.58f)
+                .setDuration(150).setInterpolator(new AccelerateInterpolator(1.2f))
+                .withEndAction(() -> {
+                    if (oldIcon.getParent() == cell) cell.removeView(oldIcon);
+                }).start();
+        next.animate().alpha(1f).scaleX(1f).scaleY(1f)
+                .setDuration(220).setStartDelay(40)
+                .setInterpolator(new DecelerateInterpolator(1.35f)).start();
+        Log.i(MergeShadeModule.TAG, "media custom icon optimistic switch res="
+                + Integer.toHexString(resId));
+    }
+
+    private LinearLayout.LayoutParams centeredLp(int sideMarginDp) {
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        lp.leftMargin = dp(sideMarginDp);
+        lp.rightMargin = dp(sideMarginDp);
+        return lp;
+    }
+
+    private View makeMediaTransportButton(final DataStore.Item item, final DataStore.Item.ActionInfo action,
+                                          final int role, final boolean androidStyle, final boolean primary,
+                                          final int sizePx, final int glyphColor) {
+        FrameLayout button = new FrameLayout(getContext());
+        GradientDrawable bg = new GradientDrawable();
+        bg.setShape(GradientDrawable.OVAL);
+        if (primary) {
+            bg.setColor(androidStyle ? 0xFFD0BCFF : 0x33FFFFFF);
+            if (!androidStyle) bg.setStroke(Math.max(1, dp(1)), 0x66FFFFFF);
+        } else {
+            bg.setColor(0x00000000);
+        }
+        button.setBackground(bg);
+        button.setClickable(true);
+        button.setFocusable(true);
+        boolean available = item.mediaToken != null || action != null;
+        button.setEnabled(available);
+        button.setAlpha(available ? 1f : 0.4f);
+        button.setContentDescription(role == MEDIA_ROLE_PREVIOUS ? "上一首"
+                : role == MEDIA_ROLE_NEXT ? "下一首"
+                : (item.mediaPlaying ? "暂停" : "播放"));
+
+        MediaGlyphView glyph = new MediaGlyphView(getContext());
+        glyph.setGlyph(role == MEDIA_ROLE_PREVIOUS ? MediaGlyphView.PREVIOUS
+                : role == MEDIA_ROLE_NEXT ? MediaGlyphView.NEXT
+                : (item.mediaPlaying ? MediaGlyphView.PAUSE : MediaGlyphView.PLAY));
+        glyph.setGlyphColor(glyphColor);
+        int gs = Math.round(sizePx * (primary ? 0.48f : 0.50f));
+        FrameLayout.LayoutParams glp = new FrameLayout.LayoutParams(gs, gs);
+        glp.gravity = Gravity.CENTER;
+        button.addView(glyph, glp);
+        button.setOnClickListener(v -> onMediaTransportClick(item, action, role));
+        button.setOnTouchListener(new MediaPressFeedback());
+        return button;
+    }
+
+    private boolean onMediaTransportClick(final DataStore.Item item,
+                                          final DataStore.Item.ActionInfo action, int role) {
+        if (item == null) return false;
+        boolean ok;
+        if (role == MEDIA_ROLE_PLAY_PAUSE) {
+            ok = DataStore.mediaPlayPause(item);
+            if (!ok && action != null) {
+                DataStore.fireAction(item, action, null, null);
+                ok = true;
+            }
+        } else {
+            ok = DataStore.mediaSkip(item, role == MEDIA_ROLE_NEXT);
+            if (!ok && action != null) {
+                DataStore.fireAction(item, action, null, null);
+                ok = true;
+            }
+        }
+        TouchTrace.ev("MEDIA_CONTROL", "role=" + role + " ok=" + ok);
+        if (manageLayer != null) exitManageMode(true);
+        return ok;
+    }
+
+    private void addMediaProgressSection(final LinearLayout card, final DataStore.Item item,
+                                         final boolean androidStyle, final int padH,
+                                         final int onColor) {
+        final Context ctx = getContext();
+        long duration = Math.max(0L, item.mediaDurationMs);
+        long pos = DataStore.currentMediaPosition(item);
+
+        SeekBar seek = null;
+        if (duration > 0L) {
+            seek = makeMediaSeekBar(duration, pos, androidStyle, onColor);
+        }
+
+        TextView elapsed = new TextView(ctx);
+        elapsed.setText(formatMediaTime(pos));
+        elapsed.setTextColor(androidStyle ? withAlpha(onColor, 0xC7) : 0xB8D9E1FF);
+        elapsed.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
+        elapsed.setGravity(Gravity.CENTER_VERTICAL);
+        elapsed.setMinWidth(dp(androidStyle ? 0 : 44));
+        TextView total = new TextView(ctx);
+        total.setText(formatMediaTime(duration));
+        total.setTextColor(androidStyle ? withAlpha(onColor, 0xC7) : 0xB8D9E1FF);
+        total.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
+        total.setGravity(Gravity.END | Gravity.CENTER_VERTICAL);
+        total.setMinWidth(dp(androidStyle ? 0 : 44));
+
+        LinearLayout section = new LinearLayout(ctx);
+        // 两种完整风格都采用参考卡片的时间布局：已播放时间、进度条、总时长同一行。
+        section.setOrientation(LinearLayout.HORIZONTAL);
+        section.setGravity(Gravity.CENTER_VERTICAL);
+        section.setPadding(padH, 0, padH, dp(androidStyle ? 14 : 12));
+        section.addView(elapsed, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        if (seek != null) {
+            LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+            slp.leftMargin = dp(10);
+            slp.rightMargin = dp(10);
+            section.addView(seek, slp);
+        } else {
+            section.addView(new View(ctx), new LinearLayout.LayoutParams(0, 1, 1f));
+        }
+        section.addView(total, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        MediaUi ui = new MediaUi(item.key, item, seek, elapsed, total);
+        mediaRefs.add(ui);
+        ui.refresh();
+        card.addView(section, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+    }
+
+    private SeekBar makeMediaSeekBar(long duration, long position, boolean androidStyle, int onColor) {
+        final Context ctx = getContext();
+        SeekBar seek = new SeekBar(ctx);
+        int max = (int) Math.max(1L, Math.min(Integer.MAX_VALUE, duration));
+        seek.setMax(max);
+        seek.setSplitTrack(false);
+        seek.setProgressTintList(null);
+        seek.setProgressBackgroundTintList(null);
+        seek.setThumbTintList(null);
+        int active = androidStyle ? withAlpha(onColor, 0xF0) : 0xB3FFFFFF;
+        int track = androidStyle ? withAlpha(onColor, 0x42) : 0x18FFFFFF;
+        int thumb = 0x00FFFFFF;
+        int trackH = dp(6);
+        int thumbSize = dp(20);
+
+        if (androidStyle) {
+            // AOSP SquigglyProgress 参数：约 22dp 波长、3.2dp 振幅、2.6dp 圆头描边、18dp/s 相位速度。
+            seek.setProgressDrawable(new SquigglyProgressDrawable(
+                    dpF(22), dpF(3.2f), dpF(18), dpF(2.6f), active, track));
+        } else {
+            seek.setProgressDrawable(new MediaProgressDrawable(track, active, trackH));
+        }
+
+        GradientDrawable thumbDrawable = new GradientDrawable();
+        thumbDrawable.setShape(GradientDrawable.OVAL);
+        thumbDrawable.setColor(thumb);
+        thumbDrawable.setSize(thumbSize, thumbSize);
+        seek.setThumb(thumbDrawable);
+        seek.setThumbOffset(0);
+        seek.setPadding(0, dp(10), 0, dp(10));
+        seek.setMinimumHeight(dp(androidStyle ? 40 : 36));
+        // 必须在 progressDrawable/thumb 设置完成后再写入进度：新 drawable 的 level 初始为 0，
+        // 否则暂停重建时进度条停在 0，看起来像“暂停后没有已播放进度”。
+        seek.setProgress((int) Math.max(0L, Math.min(max, position)));
+        return seek;
+    }
+
+    private void addMediaCustomRow(final LinearLayout card, final DataStore.Item item,
+                                   final boolean androidStyle, final int padH) {
+        final List<DataStore.Item.ActionInfo> customs = mediaCustomActions(item);
+        if (customs.isEmpty()) return;
+        LinearLayout row = new LinearLayout(getContext());
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setPadding(padH, dp(3), padH, dp(androidStyle ? 12 : 10));
+        for (DataStore.Item.ActionInfo ai : customs) {
+            View btn = makeMediaCustomButton(item, ai, androidStyle);
+            if (btn == null) continue;
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            if (row.getChildCount() > 0) lp.leftMargin = dp(7);
+            row.addView(btn, lp);
+        }
+        if (row.getChildCount() > 0) {
+            card.addView(row, new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        }
+    }
+
+    private View makeMediaCustomButton(final DataStore.Item item, final DataStore.Item.ActionInfo ai,
+                                       final boolean androidStyle) {
+        String title = actionTitle(ai);
+        Drawable d = loadMediaActionIcon(item, ai, androidStyle ? 0xFFEADDFF : 0xFFFFFFFF);
+        if (title.isEmpty() && d == null) return null;
+        final Context ctx = getContext();
+        TextView btn = new TextView(ctx);
+        btn.setText(title.isEmpty() ? "操作" : title);
+        btn.setTextColor(androidStyle ? 0xFFEADDFF : 0xE6FFFFFF);
+        btn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
+        btn.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        btn.setSingleLine(true);
+        btn.setEllipsize(TextUtils.TruncateAt.END);
+        btn.setMaxWidth(dp(androidStyle ? 190 : 150));
+        btn.setGravity(Gravity.CENTER_VERTICAL);
+        btn.setIncludeFontPadding(false);
+        btn.setPadding(dp(11), dp(7), dp(11), dp(7));
+        btn.setMinHeight(dp(32));
+        btn.setClickable(true);
+        btn.setFocusable(true);
+        btn.setContentDescription(title.isEmpty() ? "自定义操作" : title);
+        GradientDrawable bg = new GradientDrawable();
+        bg.setColor(androidStyle ? 0x33D0BCFF : 0x24FFFFFF);
+        bg.setCornerRadius(dp(androidStyle ? 18 : 16));
+        if (!androidStyle) bg.setStroke(Math.max(1, dp(1)), 0x4DFFFFFF);
+        btn.setBackground(bg);
+        if (d != null) {
+            d.setBounds(0, 0, dp(18), dp(18));
+            btn.setCompoundDrawables(d, null, null, null);
+            btn.setCompoundDrawablePadding(dp(6));
+        }
+        btn.setOnClickListener(v -> onActionClick(item, ai));
+        btn.setOnTouchListener(new MediaPressFeedback());
+        return btn;
+    }
+
+    private static int withAlpha(int color, int alpha) {
+        return (color & 0x00FFFFFF) | ((alpha & 0xFF) << 24);
+    }
+
+    private static final class MediaTheme {
+        final int top, bottom, on, onMuted, playBg;
+
+        MediaTheme(int top, int bottom, int on, int onMuted, int playBg) {
+            this.top = top;
+            this.bottom = bottom;
+            this.on = on;
+            this.onMuted = onMuted;
+            this.playBg = playBg;
+        }
+    }
+
+    /**
+     * 安卓原生风格不展示专辑图，但把专辑图的主色转为深色 Material 容器色：
+     * 取高饱和色相中权重最大的区间，再归一化为可承载白字的低明度渐变。
+     */
+    private static MediaTheme deriveMediaTheme(Bitmap artwork) {
+        int base = dominantArtworkColor(artwork);
+        float[] hsv = new float[3];
+        Color.colorToHSV(base, hsv);
+        if (hsv[1] < 0.20f) hsv[1] = 0.36f;
+        hsv[1] = Math.max(0.40f, Math.min(0.82f, hsv[1]));
+        float[] top = hsv.clone();
+        float[] bottom = hsv.clone();
+        top[2] = 0.44f;
+        bottom[2] = 0.30f;
+        int cTop = Color.HSVToColor(top);
+        int cBottom = Color.HSVToColor(bottom);
+        int on = 0xFFFDF7FF;
+        return new MediaTheme(cTop, cBottom, on, withAlpha(on, 0xCD), withAlpha(on, 0x33));
+    }
+
+    private static int dominantArtworkColor(Bitmap art) {
+        final int fallback = 0xFF3D3B63;
+        if (art == null || art.getWidth() <= 0 || art.getHeight() <= 0) return fallback;
+        float[] weight = new float[24];
+        float[] sumR = new float[24];
+        float[] sumG = new float[24];
+        float[] sumB = new float[24];
+        int w = art.getWidth();
+        int h = art.getHeight();
+        int step = Math.max(1, Math.max(w, h) / 32);
+        float[] hsv = new float[3];
+        for (int y = step / 2; y < h; y += step) {
+            for (int x = step / 2; x < w; x += step) {
+                int c = art.getPixel(x, y);
+                if (Color.alpha(c) < 160) continue;
+                Color.colorToHSV(c, hsv);
+                if (hsv[2] < 0.10f || hsv[1] < 0.12f) continue;
+                int bin = Math.min(23, (int) (hsv[0] / 15f));
+                float wt = (0.20f + 0.80f * hsv[1]) * (0.45f + 0.55f * hsv[2]);
+                weight[bin] += wt;
+                sumR[bin] += Color.red(c) * wt;
+                sumG[bin] += Color.green(c) * wt;
+                sumB[bin] += Color.blue(c) * wt;
+            }
+        }
+        int best = -1;
+        for (int i = 0; i < 24; i++) {
+            if (weight[i] > 0f && (best < 0 || weight[i] > weight[best])) best = i;
+        }
+        if (best < 0) return fallback;
+        return Color.rgb(Math.round(sumR[best] / weight[best]),
+                Math.round(sumG[best] / weight[best]), Math.round(sumB[best] / weight[best]));
+    }
+
+    /**
+     * 完整媒体卡片。小米原生：系统玻璃卡片 + 专辑封面与 APP 角标 + 五个等宽功能键。
+     * 安卓原生：沿用同一套布局与按钮，但不显示专辑图和 APP 图；卡片渐变、文字、图标与进度
+     * 都取自专辑封面的主色，采用 Material 3 的大圆角动态色卡片语言。
+     */
+    private View createMediaCard(final DataStore.Item item, final boolean androidStyle) {
+        final Context ctx = getContext();
+        final LinearLayout card = new LinearLayout(ctx);
+        card.setOrientation(LinearLayout.VERTICAL);
+        card.setClipChildren(false);
+        card.setClipToPadding(false);
+        final MediaTheme theme = androidStyle ? deriveMediaTheme(item.largeIcon) : null;
+        final int onColor = theme != null ? theme.on : 0xFFFFFFFF;
+        if (androidStyle) {
+            // 安卓风格：整张卡片以专辑封面铺底（取色只用于无封面回退与 Material 控件强调色）。
+            card.setBackground(new MediaAlbumBackgroundDrawable(
+                    item.largeIcon, dpF(28), theme.top, theme.bottom));
+        } else {
+            card.setBackground(cardBackground());
+        }
+        final int padH = dp(androidStyle ? 18 : 15);
+
+        LinearLayout top = new LinearLayout(ctx);
+        top.setOrientation(androidStyle ? LinearLayout.VERTICAL : LinearLayout.HORIZONTAL);
+        top.setGravity(androidStyle ? Gravity.START : Gravity.CENTER_VERTICAL);
+        top.setPadding(padH, dp(androidStyle ? 16 : 14), padH, dp(7));
+        if (androidStyle) {
+            // 安卓风格：媒体 APP 小图标独占曲名上方一行，缩小到 12dp；封面只在卡片背景里。
+            int appSize = dp(12);
+            FrameLayout appBox = new FrameLayout(ctx);
+            if (item.icon != null) {
+                ImageView app = new ImageView(ctx);
+                app.setImageDrawable(item.icon);
+                app.setScaleType(ImageView.ScaleType.FIT_CENTER);
+                appBox.addView(app, new FrameLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+            } else {
+                GradientDrawable placeholder = new GradientDrawable();
+                placeholder.setShape(GradientDrawable.RECTANGLE);
+                placeholder.setCornerRadius(dpF(3));
+                placeholder.setColor(0x33FFFFFF);
+                appBox.setBackground(placeholder);
+            }
+            LinearLayout.LayoutParams appLp = new LinearLayout.LayoutParams(appSize, appSize);
+            appLp.bottomMargin = dp(4);
+            top.addView(appBox, appLp);
+        } else {
+            int artSize = dp(60);
+            top.addView(makeMediaArtwork(item, artSize, true),
+                    new LinearLayout.LayoutParams(artSize, artSize));
+        }
+
+        LinearLayout texts = new LinearLayout(ctx);
+        texts.setOrientation(LinearLayout.VERTICAL);
+        texts.setPadding(dp(androidStyle ? 0 : 14), 0, 0, 0);
+        TextView title = new TextView(ctx);
+        String song = !TextUtils.isEmpty(item.mediaTitle) ? item.mediaTitle : item.title;
+        title.setText(song == null ? "" : song);
+        title.setTextColor(onColor);
+        title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 17f);
+        title.setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD));
+        title.setSingleLine(true);
+        title.setEllipsize(TextUtils.TruncateAt.END);
+        texts.addView(title, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        TextView artist = new TextView(ctx);
+        String sub = !TextUtils.isEmpty(item.mediaText) ? item.mediaText : item.text;
+        artist.setText(sub == null ? "" : sub);
+        artist.setTextColor(theme != null ? theme.onMuted : 0xD9FFFFFF);
+        artist.setTextSize(TypedValue.COMPLEX_UNIT_SP, androidStyle ? 13f : 13.5f);
+        artist.setSingleLine(true);
+        artist.setEllipsize(TextUtils.TruncateAt.END);
+        LinearLayout.LayoutParams alp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        alp.topMargin = dp(3);
+        texts.addView(artist, alp);
+        if (androidStyle) {
+            top.addView(texts, new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        } else {
+            top.addView(texts, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        }
+        card.addView(top, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        // 两种完整风格使用完全相同的信息顺序：标题区 → 五个等宽功能键 → 时间—进度条—时间。
+        // 安卓风格只替换颜色、字体层级和图标语言；不再保留旧版独立专辑图和 Assist Chip 行。
+        addMiuiMediaControlsRow(card, item, androidStyle, onColor,
+                theme != null ? theme.playBg : 0x33FFFFFF);
+        addMediaProgressSection(card, item, androidStyle, padH, onColor);
+
+        final RowTouch touch = new RowTouch(card, item, true);
+        rowTouchMap.put(card, touch);
+        card.setOnTouchListener(touch);
+        return card;
+    }
+
+    /** 最简媒体通知：普通通知的两行布局与高度，无时间、无传输按钮，只保留自定义操作键。 */
+    private View createMinimalMediaCard(final DataStore.Item item) {
+        final Context ctx = getContext();
+        final LinearLayout row = new LinearLayout(ctx);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setBackground(cardBackground());
+        row.setClickable(true);
+        row.setFocusable(true);
+        row.setClipChildren(false);
+        row.setClipToPadding(false);
+        // 右侧给自定义按键让出更多空间，使两个图标整体左移；上下改为 8dp 配合放大后的按键，行高仍约 64dp。
+        row.setPadding(dp(14), dp(8), dp(18), dp(8));
+
+        row.addView(createLeadingIcon(item), new LinearLayout.LayoutParams(dp(40), dp(40)));
+        LinearLayout texts = new LinearLayout(ctx);
+        texts.setOrientation(LinearLayout.VERTICAL);
+        texts.setPadding(dp(13), 0, 0, 0);
+        TextView title = new TextView(ctx);
+        title.setText(item.title == null ? "" : item.title);
+        title.setTextColor(0xFFFFFFFF);
+        title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f);
+        title.setTypeface(Typeface.DEFAULT_BOLD);
+        title.setSingleLine(true);
+        title.setEllipsize(TextUtils.TruncateAt.END);
+        texts.addView(title, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        TextView body = new TextView(ctx);
+        body.setText(item.text == null ? "" : item.text);
+        body.setTextColor(0xE6FFFFFF);
+        body.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14.5f);
+        body.setMaxLines(2);
+        body.setEllipsize(TextUtils.TruncateAt.END);
+        LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        blp.topMargin = dp(2);
+        texts.addView(body, blp);
+        row.addView(texts, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        List<DataStore.Item.ActionInfo> customs = mediaCustomActions(item);
+        if (!customs.isEmpty()) {
+            LinearLayout actions = new LinearLayout(ctx);
+            actions.setOrientation(LinearLayout.HORIZONTAL);
+            actions.setGravity(Gravity.CENTER_VERTICAL);
+            actions.setPadding(dp(4), 0, 0, 0);
+            for (DataStore.Item.ActionInfo ai : customs) {
+                View btn = makeMinimalMediaAction(item, ai);
+                if (btn == null) continue;
+                LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(dp(48), dp(48));
+                if (actions.getChildCount() > 0) lp.leftMargin = dp(4);
+                actions.addView(btn, lp);
+            }
+            if (actions.getChildCount() > 0) row.addView(actions);
+        }
+
+        final RowTouch touch = new RowTouch(row, item, true);
+        rowTouchMap.put(row, touch);
+        row.setOnTouchListener(touch);
+        return row;
+    }
+
+    private View makeMinimalMediaAction(final DataStore.Item item, final DataStore.Item.ActionInfo ai) {
+        String title = actionTitle(ai);
+        Drawable d = loadMediaActionIcon(item, ai, 0xFFFFFFFF);
+        if (d == null && title.isEmpty()) return null;
+        FrameLayout btn = new FrameLayout(getContext());
+        // 最简风格的自定义键直接显示 APP 图标，不加白色圆形底色/描边。
+        btn.setBackground(null);
+        btn.setClickable(true);
+        btn.setFocusable(true);
+        btn.setContentDescription(title.isEmpty() ? "自定义操作" : title);
+        if (d != null) {
+            ImageView iv = new ImageView(getContext());
+            iv.setImageDrawable(d);
+            iv.setScaleType(ImageView.ScaleType.FIT_CENTER);
+            // 可见图标从 20dp 放大一倍到 40dp；容器 48dp 保留舒适的点击区域。
+            FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(dp(40), dp(40));
+            lp.gravity = Gravity.CENTER;
+            btn.addView(iv, lp);
+        } else {
+            TextView tv = new TextView(getContext());
+            String shortTitle = title.length() > 2 ? title.substring(0, 2) : title;
+            tv.setText(shortTitle);
+            tv.setTextColor(0xE6FFFFFF);
+            tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 23f);
+            tv.setGravity(Gravity.CENTER);
+            tv.setSingleLine(true);
+            btn.addView(tv, new FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        }
+        btn.setOnClickListener(v -> onActionClick(item, ai));
+        btn.setOnTouchListener(new MediaPressFeedback());
+        return btn;
     }
 
     // ---------------------------------------------------------------- 底部空白区域：点击/上滑收起控制中心

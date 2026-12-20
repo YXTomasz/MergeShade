@@ -82,6 +82,7 @@ final class OverlayController {
     private volatile boolean richProgress = true;
     private volatile boolean richInbox = true;
     private volatile boolean richMessaging = true;
+    private volatile int mediaControlStyle = ConfigStore.MEDIA_STYLE_MIUI;
     private int savedMarginLandscape = -1;
     private int savedMarginPortrait = -1;
     private int savedListInsetLandscape = -1;
@@ -297,6 +298,7 @@ final class OverlayController {
             overlay.setTouchLogEnabled(touchLogEnabled);
             overlay.setAvatarDisplayMode(avatarDisplayMode);
             overlay.setRichOptions(richButtons, richReply, richPicture, richMedia, richProgress, richInbox, richMessaging);
+            overlay.setMediaControlStyle(mediaControlStyle);
             overlay.setTopClipRequestListener(requested -> refreshHeaderClipTrigger());
             overlay.resetHiddenState();
             panelExpanded = false;
@@ -745,6 +747,8 @@ final class OverlayController {
             richProgress = cfg.optBoolean(ConfigStore.KEY_RICH_PROGRESS, true);
             richInbox = cfg.optBoolean(ConfigStore.KEY_RICH_INBOX, true);
             richMessaging = cfg.optBoolean(ConfigStore.KEY_RICH_MESSAGING, true);
+            mediaControlStyle = ConfigStore.normalizeMediaStyle(
+                    cfg.optInt(ConfigStore.KEY_MEDIA_CONTROL_STYLE, ConfigStore.MEDIA_STYLE_MIUI));
             Log.i(TAG, "startup config fixed: left=" + marginLandscape
                     + " top=" + topMarginLandscape
                     + " listInset=" + listInsetLandscape + "/" + listInsetPortrait

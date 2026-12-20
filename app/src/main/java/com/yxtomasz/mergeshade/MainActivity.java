@@ -70,12 +70,11 @@ public class MainActivity extends Activity {
 
     private static final String[] RICH_KEYS = {
             ConfigStore.KEY_RICH_BUTTON, ConfigStore.KEY_RICH_REPLY, ConfigStore.KEY_RICH_PICTURE,
-            ConfigStore.KEY_RICH_MEDIA, ConfigStore.KEY_RICH_PROGRESS, ConfigStore.KEY_RICH_INBOX,
-            ConfigStore.KEY_RICH_MESSAGING };
+            ConfigStore.KEY_RICH_PROGRESS, ConfigStore.KEY_RICH_INBOX, ConfigStore.KEY_RICH_MESSAGING };
     private static final String[] RICH_TITLES = {
-            "按钮通知", "回复通知", "图片通知", "播放控件通知", "进度条通知",
+            "按钮通知", "回复通知", "图片通知", "进度条通知",
             "多行通知（Inbox）", "聊天消息（Messaging）" };
-    private static final String[] RICH_GLYPHS = { "▣", "↩", "▧", "▶", "║", "≡", "◌" };
+    private static final String[] RICH_GLYPHS = { "▣", "↩", "▧", "║", "≡", "◌" };
 
     private final Handler handler = new Handler(Looper.getMainLooper());
     private int page = PAGE_PERMISSION;
@@ -1307,10 +1306,11 @@ public class MainActivity extends Activity {
         // ---- 通知样式
         content.addView(UiKit.sectionLabel(this, "通知样式"));
         LinearLayout richCard = UiKit.card(this);
+        addMediaStyleRow(richCard, cfg);
         for (int i = 0; i < RICH_KEYS.length; i++) {
-            // 已实现：按钮(0) / 回复(1) / 进度条(4)。
-            // 未实现：图片(2) / 播放控件(3) / Inbox(5) / Messaging(6) 强制关闭、灰色不可点击并标注（未实现）。
-            boolean implemented = !(i == 2 || i == 3 || i == 5 || i == 6);
+            // 已实现：按钮(0) / 回复(1) / 进度条(3)。
+            // 未实现：图片(2) / Inbox(4) / Messaging(5) 强制关闭、灰色不可点击并标注（未实现）。
+            boolean implemented = i == 0 || i == 1 || i == 3;
             addSwitchRow(richCard, RICH_TITLES[i], null, RICH_KEYS[i], true, implemented);
         }
         content.addView(richCard);
@@ -1473,6 +1473,63 @@ public class MainActivity extends Activity {
             seek.setMinimumHeight(UiKit.dp(this, 56));
         } catch (Throwable ignored) {
         }
+    }
+
+    private void addMediaStyleRow(LinearLayout card, JSONObject cfg) {
+        LinearLayout row = UiKit.vbox(this);
+        row.setPadding(0, UiKit.dp(this, 12), 0, UiKit.dp(this, 12));
+        TextView title = UiKit.tv(this, "媒体控件样式", 15.5f, UiKit.TEXT, true);
+        row.addView(title);
+        TextView desc = UiKit.tv(this,
+                "小米原生：卡片式封面、进度与全部按钮；安卓原生：Material 风格；最简：普通通知高度、仅保留自定义操作；不显示媒体控件。修改后重启 SystemUI 生效",
+                12f, UiKit.SUB, false);
+        desc.setPadding(0, UiKit.dp(this, 4), 0, UiKit.dp(this, 10));
+        desc.setLineSpacing(0, 1.15f);
+        row.addView(desc);
+
+        LinearLayout seg = UiKit.hbox(this);
+        seg.setBackground(UiKit.round(UiKit.CARD_ELEV, 16f, this));
+        seg.setPadding(UiKit.dp(this, 4), UiKit.dp(this, 4), UiKit.dp(this, 4), UiKit.dp(this, 4));
+        final int[] modes = {
+                ConfigStore.MEDIA_STYLE_MIUI, ConfigStore.MEDIA_STYLE_ANDROID,
+                ConfigStore.MEDIA_STYLE_MINIMAL, ConfigStore.MEDIA_STYLE_NONE };
+        final String[] labels = { "小米原生", "安卓原生", "最简", "不显示" };
+        final int current = ConfigStore.normalizeMediaStyle(
+                cfg.optInt(ConfigStore.KEY_MEDIA_CONTROL_STYLE, ConfigStore.MEDIA_STYLE_MIUI));
+        final TextView[] opts = new TextView[modes.length];
+        for (int i = 0; i < modes.length; i++) {
+            final int mode = modes[i];
+            final int idx = i;
+            boolean selected = current == mode;
+            TextView o = UiKit.tv(this, labels[i], 12.5f,
+                    selected ? 0xFFFFFFFF : UiKit.SUB, selected);
+            o.setGravity(Gravity.CENTER);
+            o.setMaxLines(1);
+            o.setPadding(UiKit.dp(this, 4), UiKit.dp(this, 9), UiKit.dp(this, 4), UiKit.dp(this, 9));
+            o.setBackground(selected ? UiKit.round(UiKit.ACCENT, 12f, this) : null);
+            o.setOnClickListener(v -> {
+                try {
+                    JSONObject c = ConfigStore.load(MainActivity.this);
+                    c.put(ConfigStore.KEY_MEDIA_CONTROL_STYLE, mode);
+                    ConfigStore.save(MainActivity.this, c);
+                } catch (Throwable ignored) {
+                }
+                for (int j = 0; j < modes.length; j++) {
+                    boolean sel = j == idx;
+                    opts[j].setTextColor(sel ? 0xFFFFFFFF : UiKit.SUB);
+                    opts[j].setTypeface(Typeface.create("sans-serif-medium",
+                            sel ? Typeface.BOLD : Typeface.NORMAL));
+                    opts[j].setBackground(sel ? UiKit.round(UiKit.ACCENT, 12f, MainActivity.this) : null);
+                }
+            });
+            opts[i] = o;
+            seg.addView(o, new LinearLayout.LayoutParams(0,
+                    ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        }
+        row.addView(seg, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        card.addView(row, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
     }
 
     private void addAvatarRow(LinearLayout card, JSONObject cfg) {

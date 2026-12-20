@@ -3,11 +3,17 @@ package com.yxtomasz.mergeshade;
 import android.app.Notification;
 import android.app.PendingIntent;
 import android.content.Context;
+import android.content.ContextWrapper;
 import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.graphics.drawable.Drawable;
+import android.media.MediaMetadata;
+import android.media.session.MediaController;
+import android.media.session.MediaSession;
+import android.media.session.PlaybackState;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.SystemClock;
 import android.service.notification.NotificationListenerService;
 import android.service.notification.StatusBarNotification;
 import android.text.TextUtils;
@@ -15,7 +21,9 @@ import android.util.Log;
 
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 
 /**
  * 通知数据源：通过 SystemUI 进程里已经注册的系统通知监听器（MiuiNotificationListener）
@@ -36,10 +44,36 @@ final class DataStore {
     private static final String EXTRA_MESSAGES = "android.messages";
     private static final String EXTRA_HAS_REMOTE_INPUT = "android.hasRemoteInput";
     private static final String EXTRA_TITLE_BIG = "android.title.big";
+    private static final String EXTRA_MEDIA_SESSION = "android.mediaSession";
 
 
     private static volatile NotificationListenerService listener;
     private static volatile Context context;
+
+    /**
+     * 插件窗口的 Context 包名是 miui.systemui.plugin，而实际调用 UID 是 com.android.systemui。
+     * MediaController 的 TransportControls 会校验调用方包名必须属于该 UID，因此必须用 SystemUI
+     * 包名的 Context；读取元数据不用校验，但统一使用可以避免两条路径行为不一致。
+     */
+    private static Context mediaControllerContext(Context ctx) {
+        if (ctx == null) return null;
+        final String systemUi = "com.android.systemui";
+        try {
+            if (systemUi.equals(ctx.getPackageName()) && systemUi.equals(ctx.getOpPackageName())) return ctx;
+        } catch (Throwable ignored) {
+        }
+        return new ContextWrapper(ctx) {
+            @Override
+            public String getPackageName() {
+                return systemUi;
+            }
+
+            @Override
+            public String getOpPackageName() {
+                return systemUi;
+            }
+        };
+    }
 
     static final class Item {
         StatusBarNotification sbn;
@@ -80,6 +114,17 @@ final class DataStore {
         boolean isMedia;
         /** 媒体标题（歌曲名）、副标题（歌手/专辑）。 */
         String mediaTitle, mediaText;
+        String mediaAlbum;
+        /** 捕获快照时的原生媒体会话状态（毫秒/倍率）；进度条在 UI 端按倍率本地推进。 */
+        long mediaDurationMs;
+        long mediaPositionMs;
+        float mediaSpeed;
+        long mediaUpdateRealtime;
+        boolean mediaPlaying;
+        boolean mediaStateKnown;
+        MediaSession.Token mediaToken;
+        /** PlaybackState 的自定义动作图标资源（图标 id，属于 item.pkg）；通知里的 Icon 包名会被监听服务清空。 */
+        Map<String, Integer> mediaCustomActionIcons;
         /** 是否“可回复/可发送”的远程输入（MessagingStyle 快捷回复）。 */
         android.app.PendingIntent replyIntent;
         /** 通知自带的 RemoteViews（contentView / bigContentView），可按原生样式贴图渲染。 */
@@ -188,6 +233,8 @@ final class DataStore {
         // 常驻通知（ongoing）始终置顶，同组内按时间倒序；避免删掉部分常驻通知后
         // 其余应用通知顶上来导致顺序跳动。
         Collections.sort(out, (a, b) -> {
+            // 媒体播放控件始终排在通知列表最上方，不被其他常驻/普通通知压到下面。
+            if (a.isMedia != b.isMedia) return a.isMedia ? -1 : 1;
             if (a.ongoing != b.ongoing) return a.ongoing ? -1 : 1;
             return Long.compare(b.time, a.time);
         });
@@ -330,11 +377,34 @@ final class DataStore {
                 }
                 if (!list.isEmpty()) item.actions = list;
             }
-            // MediaStyle：模板 + 标题/文本（播放控件用 actions 渲染按钮）
-            if (item.template != null && item.template.contains("MediaStyle")) {
-                item.isMedia = true;
+            // 媒体通知：优先使用 MediaSession 的元数据/播放态/时长；无会话时退回通知文本与 actions。
+            Object tokenObj = ex.get(EXTRA_MEDIA_SESSION);
+            if (tokenObj instanceof MediaSession.Token) {
+                item.mediaToken = (MediaSession.Token) tokenObj;
+            }
+            boolean mediaTemplate = item.template != null && item.template.contains("MediaStyle");
+            item.isMedia = mediaTemplate || item.mediaToken != null;
+            if (item.isMedia) {
                 item.mediaTitle = item.title;
                 item.mediaText = item.text;
+                fillMediaSession(item);
+                if (item.actions != null) {
+                    for (Item.ActionInfo ai : item.actions) {
+                        Log.i(TAG, "media action title=" + ai.title + " icon="
+                                + (ai.icon == null ? "null" : ai.icon + " type=" + ai.icon.getType())
+                                + " pi=" + (ai.pi != null));
+                    }
+                }
+                if (TextUtils.isEmpty(item.mediaTitle)) item.mediaTitle = item.title;
+                if (TextUtils.isEmpty(item.mediaText)) item.mediaText = item.text;
+                item.styleSig = item.styleSig + "|media=" + item.mediaPlaying + ':' + item.mediaStateKnown
+                        + '|' + item.mediaDurationMs + '|' + item.mediaTitle + '|' + item.mediaText
+                        + '|' + item.mediaAlbum;
+                if (item.mediaCustomActionIcons != null) {
+                    for (Map.Entry<String, Integer> icon : item.mediaCustomActionIcons.entrySet()) {
+                        item.styleSig += "|cai=" + icon.getKey() + ':' + icon.getValue();
+                    }
+                }
             }
             Log.i(TAG, "rich " + item.key + " tpl=" + item.template
                     + " cat=" + n.category + " largeIcon=" + (item.largeIcon != null)
@@ -342,9 +412,152 @@ final class DataStore {
                     + " reply=" + item.hasReply + " big=" + (item.bigPicture != null)
                     + " prog=" + item.progress + "/" + item.progressMax
                     + " lines=" + (item.textLines == null ? 0 : item.textLines.length)
-                    + " msgs=" + (item.messages == null ? 0 : item.messages.size()));
+                    + " msgs=" + (item.messages == null ? 0 : item.messages.size())
+                    + " media=" + item.isMedia + " dur=" + item.mediaDurationMs
+                    + " pos=" + item.mediaPositionMs + " speed=" + item.mediaSpeed
+                    + " playing=" + item.mediaPlaying + " stateKnown=" + item.mediaStateKnown
+                    + " token=" + (item.mediaToken != null)
+                    + " mediaTitle=" + item.mediaTitle + " mediaText=" + item.mediaText
+                    + " album=" + item.mediaAlbum);
         } catch (Throwable t) {
             Log.w(TAG, "fillRich failed", t);
+        }
+    }
+
+    /** 读取媒体会话的歌曲信息、时长、当前播放位置与播放倍率（仅自绘进度/切歌按钮使用）。 */
+    private static void fillMediaSession(Item item) {
+        Context ctx = context;
+        MediaSession.Token token = item.mediaToken;
+        if (ctx == null || token == null) return;
+        try {
+            MediaController mc = new MediaController(mediaControllerContext(ctx), token);
+            MediaMetadata md = mc.getMetadata();
+            if (md != null) {
+                CharSequence title = md.getText(MediaMetadata.METADATA_KEY_TITLE);
+                if (TextUtils.isEmpty(title)) title = md.getText(MediaMetadata.METADATA_KEY_DISPLAY_TITLE);
+                if (!TextUtils.isEmpty(title)) item.mediaTitle = title.toString();
+
+                CharSequence artist = md.getText(MediaMetadata.METADATA_KEY_ARTIST);
+                if (TextUtils.isEmpty(artist)) artist = md.getText(MediaMetadata.METADATA_KEY_DISPLAY_SUBTITLE);
+                if (TextUtils.isEmpty(artist)) artist = md.getText(MediaMetadata.METADATA_KEY_DISPLAY_DESCRIPTION);
+                if (!TextUtils.isEmpty(artist)) item.mediaText = artist.toString();
+
+                CharSequence album = md.getText(MediaMetadata.METADATA_KEY_ALBUM);
+                if (!TextUtils.isEmpty(album)) item.mediaAlbum = album.toString();
+                long duration = md.getLong(MediaMetadata.METADATA_KEY_DURATION);
+                if (duration > 0) item.mediaDurationMs = duration;
+                // 通知的 largeIcon 经常被通知系统压成小图；安卓全卡片背景必须优先使用
+                // MediaSession 提供的原始专辑图，只有拿不到或更小时才保留通知图标。
+                android.graphics.Bitmap art = md.getBitmap(MediaMetadata.METADATA_KEY_ALBUM_ART);
+                if (art == null) art = md.getBitmap(MediaMetadata.METADATA_KEY_ART);
+                if (art != null) {
+                    int oldW = item.largeIcon == null ? 0 : item.largeIcon.getWidth();
+                    int oldH = item.largeIcon == null ? 0 : item.largeIcon.getHeight();
+                    Log.i(TAG, "media artwork pkg=" + item.pkg + " session=" + art.getWidth() + "x" + art.getHeight()
+                            + " notificationLarge=" + oldW + "x" + oldH);
+                    if (item.largeIcon == null || art.getWidth() > oldW * 3 / 2
+                            || art.getHeight() > oldH * 3 / 2) {
+                        item.largeIcon = art;
+                    }
+                }
+            }
+            PlaybackState ps = mc.getPlaybackState();
+            if (ps != null) {
+                item.mediaStateKnown = true;
+                item.mediaPositionMs = Math.max(0, ps.getPosition());
+                item.mediaSpeed = ps.getPlaybackSpeed();
+                item.mediaUpdateRealtime = SystemClock.elapsedRealtime();
+                item.mediaPlaying = ps.getState() == PlaybackState.STATE_PLAYING
+                        || ps.getPlaybackSpeed() > 0.01f;
+                try {
+                    List<PlaybackState.CustomAction> cas = ps.getCustomActions();
+                    if (cas != null) {
+                        for (PlaybackState.CustomAction ca : cas) {
+                            Log.i(TAG, "media session custom action name=" + ca.getName()
+                                    + " icon=" + ca.getIcon() + " action=" + ca.getAction());
+                            if (ca.getName() != null && ca.getIcon() != 0) {
+                                if (item.mediaCustomActionIcons == null) {
+                                    item.mediaCustomActionIcons = new HashMap<>();
+                                }
+                                item.mediaCustomActionIcons.put(ca.getName().toString(), ca.getIcon());
+                            }
+                        }
+                    }
+                } catch (Throwable ignored) {
+                }
+            }
+        } catch (Throwable t) {
+            Log.w(TAG, "read media session failed pkg=" + item.pkg, t);
+        }
+        if (!item.mediaStateKnown && item.actions != null) {
+            // 极少数应用不返回 PlaybackState：只作为图标判断的兜底。
+            for (Item.ActionInfo ai : item.actions) {
+                String t = ai == null || ai.title == null ? "" : ai.title.trim().toLowerCase();
+                if (t.contains("暂停") || t.equals("pause")) {
+                    item.mediaPlaying = true;
+                    break;
+                }
+            }
+        }
+    }
+
+    /** 当前媒体播放位置（毫秒）：快照位置 + 经过时间 × 播放倍率。 */
+    static long currentMediaPosition(Item item) {
+        if (item == null) return 0;
+        long pos = item.mediaPositionMs;
+        if (item.mediaSpeed > 0f && item.mediaUpdateRealtime > 0L) {
+            long elapsed = Math.max(0L, SystemClock.elapsedRealtime() - item.mediaUpdateRealtime);
+            pos += (long) (elapsed * (double) item.mediaSpeed);
+        }
+        if (item.mediaDurationMs > 0L) pos = Math.min(pos, item.mediaDurationMs);
+        return Math.max(0L, pos);
+    }
+
+    /** 通知没有可点的播放/暂停动作时的会话兜底。 */
+    static boolean mediaPlayPause(Item item) {
+        Context ctx = context;
+        if (ctx == null || item == null || item.mediaToken == null) return false;
+        try {
+            MediaController.TransportControls tc = new MediaController(
+                    mediaControllerContext(ctx), item.mediaToken).getTransportControls();
+            if (tc == null) return false;
+            if (item.mediaPlaying) tc.pause();
+            else tc.play();
+            return true;
+        } catch (Throwable t) {
+            Log.w(TAG, "media play/pause failed", t);
+            return false;
+        }
+    }
+
+    static boolean mediaSkip(Item item, boolean next) {
+        Context ctx = context;
+        if (ctx == null || item == null || item.mediaToken == null) return false;
+        try {
+            MediaController.TransportControls tc = new MediaController(
+                    mediaControllerContext(ctx), item.mediaToken).getTransportControls();
+            if (tc == null) return false;
+            if (next) tc.skipToNext();
+            else tc.skipToPrevious();
+            return true;
+        } catch (Throwable t) {
+            Log.w(TAG, "media skip failed", t);
+            return false;
+        }
+    }
+
+    static boolean mediaSeekTo(Item item, long positionMs) {
+        Context ctx = context;
+        if (ctx == null || item == null || item.mediaToken == null) return false;
+        try {
+            MediaController.TransportControls tc = new MediaController(
+                    mediaControllerContext(ctx), item.mediaToken).getTransportControls();
+            if (tc == null) return false;
+            tc.seekTo(Math.max(0L, positionMs));
+            return true;
+        } catch (Throwable t) {
+            Log.w(TAG, "media seek failed", t);
+            return false;
         }
     }
 

@@ -82,6 +82,12 @@ final class ConfigStore {
     static final String KEY_RICH_PROGRESS = "rich_progress";
     static final String KEY_RICH_INBOX = "rich_inbox";
     static final String KEY_RICH_MESSAGING = "rich_messaging";
+    /** 媒体控件风格：0=小米原生、1=安卓原生、2=最简、3=不显示媒体控件。 */
+    static final String KEY_MEDIA_CONTROL_STYLE = "media_control_style";
+    static final int MEDIA_STYLE_MIUI = 0;
+    static final int MEDIA_STYLE_ANDROID = 1;
+    static final int MEDIA_STYLE_MINIMAL = 2;
+    static final int MEDIA_STYLE_NONE = 3;
     static final int VERSION = 4;
 
     private ConfigStore() {
@@ -115,6 +121,7 @@ final class ConfigStore {
             o.put(KEY_RICH_PROGRESS, true);
         o.put(KEY_RICH_INBOX, false);
         o.put(KEY_RICH_MESSAGING, false);
+            o.put(KEY_MEDIA_CONTROL_STYLE, MEDIA_STYLE_MIUI);
             o.put(KEY_LANDSCAPE, -1);
             o.put(KEY_PORTRAIT, -1);
             o.put(KEY_TOP_LANDSCAPE, -1);
@@ -195,6 +202,11 @@ final class ConfigStore {
             if (!o.has(KEY_RICH_PROGRESS)) o.put(KEY_RICH_PROGRESS, true);
             if (!o.has(KEY_RICH_INBOX)) o.put(KEY_RICH_INBOX, false);
             if (!o.has(KEY_RICH_MESSAGING)) o.put(KEY_RICH_MESSAGING, false);
+            int mediaStyle = o.optInt(KEY_MEDIA_CONTROL_STYLE, MEDIA_STYLE_MIUI);
+            if (mediaStyle < MEDIA_STYLE_MIUI || mediaStyle > MEDIA_STYLE_NONE) {
+                mediaStyle = MEDIA_STYLE_MIUI;
+            }
+            o.put(KEY_MEDIA_CONTROL_STYLE, mediaStyle);
             // 图片 / 播放控件 / Inbox / Messaging 尚未实现：强制关闭，旧配置里的 true 也不再生效。
             o.put(KEY_RICH_PICTURE, false);
             o.put(KEY_RICH_MEDIA, false);
@@ -213,6 +225,10 @@ final class ConfigStore {
             return KEY_LIST_INSET_CALIBRATED_PORTRAIT;
         }
         return null;
+    }
+
+    static int normalizeMediaStyle(int style) {
+        return style >= MEDIA_STYLE_MIUI && style <= MEDIA_STYLE_NONE ? style : MEDIA_STYLE_MIUI;
     }
 
     static synchronized boolean save(Context ctx, JSONObject o) {

@@ -70,9 +70,22 @@ App「使用前准备」页会读取 `ro.mi.os.version.*` / `ro.miui.ui.version.
   - 六项边距为可编辑数字框，标题直接显示允许范围（按设备短边自适应）：左边距 `1–短边/5`、上边距 `1–短边/2`、列表顶部缩进 `0–短边×3/4`（本机短边 2136px 时为 1–427 / 1–1068 / 0–1602）
   - 失去输入焦点或点击其他位置时自动保存；超出范围自动钳制到最小/最大值；空值或非数字恢复旧值
   - 交互与外观：折叠标题栏常显、长按显示 APP 名、底部上滑退出策略、越界拖动阻尼（12dp 加粗轨道 + 26dp 滑块，56dp 触控高度）、IM 头像显示方式分段选择
-  - 通知样式：3 个可用开关 + 4 个未实现灰显开关
+  - 通知样式：3 个可用开关 + 3 个未实现灰显开关；媒体控件样式四档：小米原生 / 安卓原生 / 最简 / 不显示
   - 配置文件：导入 JSON / 导出 JSON 到系统 Download 文件夹（MediaStore，无需存储权限）
   - 所有可修改项保存在应用私有 `files/mergeshade_config.json`
+
+### 媒体控件通知样式（`media_control_style`）
+
+对带 `MediaStyle` 的通知读取 `MediaSession` 的歌曲/歌手/时长/播放态/专辑图及 `PlaybackState.CustomAction` 图标，播放/暂停、上一首/下一首、拖动跳转通过以 SystemUI 包名构造的 `MediaController.TransportControls` 直接控制会话；媒体通知始终排在通知列表最顶部，并独立于同 APP 的其他通知分组。
+
+| 取值 | 风格 | 表现 |
+| --- | --- | --- |
+| `0` | 小米原生 | 玻璃卡片：左上专辑封面 + 封面右下 APP 角标，大号粗体歌曲名与歌手；一行五个等宽功能键（两侧 APP 自定义键 + 上一首/播放暂停/下一首），优先加载插件内 MIUI 圆角图标；进度条为「已播放时间—圆角胶囊—总时长」，已播放/未播放用两档浅灰。 |
+| `1` | 安卓原生 | 与小米卡片相同的标题区、五按钮布局与小米传输图标；卡片背景为 MediaSession 原图铺满（优先 500×500 级原图，不显示大专辑图），左上角 12dp APP 图标独占一行；进度条为 AOSP `SquigglyProgress` 蛇形波浪 + 进度小圆点，播放时波形流动、暂停/拖动收为直线；文字、进度与自定义图标使用专辑取色派生的浅色强调色。 |
+| `2` | 最简 | 与普通通知同高的两行卡片，保留标题和正文；不显示时间、进度、封面、播放/上一首/下一首，仅右侧保留 APP 自定义功能键（无底色、40dp 图标、整体左移）。 |
+| `3` | 不显示 | 仍显示为普通通知，保留 APP 图标、标题与正文，可点击；不显示任何媒体控件、进度或传输按钮。 |
+
+媒体按钮带按压缩放反馈：播放/暂停切换时旧图标缩小淡出、新图标淡入放大；自定义歌词键会按 APP 资源的成对图标（如 `_open` / 无后缀）即时切换。卡片重建时沿用平滑媒体时钟，避免媒体 APP 延迟快照造成播放位置回跳；用户拖动 seek 会立即重置到所选位置。配置仅在 SystemUI 重启后生效。
 
 ### 触摸测试记录（调试 / 反馈）
 - 主设置页底部「触摸测试记录」开关控制通知标题旁是否显示录制按钮；**显示状态用 SharedPreferences（`mergeshade_ui`）保存，不写入配置 JSON**。切换时 App 直接广播 `ACTION_TOUCH_LOG_VISIBILITY`，SystemUI 实时显示/隐藏按钮，无需重启
@@ -122,7 +135,7 @@ MergeShade/
     ├── README.md             app 模块目录与产物说明
     └── src/main/
         ├── AndroidManifest.xml               声明 MainActivity（含 configChanges）与 ConfigProvider
-        ├── java/com/yxtomasz/mergeshade/     全部 Java 源码（20 个类，见下表）与源码包 README
+├── java/com/yxtomasz/mergeshade/     全部 Java 源码（26 个类，见下表）与源码包 README
         ├── res/values/strings.xml            应用名与模块描述文案
         └── resources/META-INF/xposed/        Xposed 元数据（入口/属性/作用域/说明）
 ```
@@ -133,17 +146,21 @@ MergeShade/
 | --- | --- |
 | `MergeShadeModule.java` | Xposed 入口。Hook `MiuiNotificationListener`、监视插件 ClassLoader；在 `ControlCenterWindowViewImpl` 挂载时启动控制层；监听器连接时提前注册 `ACTION_PING`/重启广播接收器，使 SystemUI 重启后无需先展开控制中心即可完成权限探测 |
 | `OverlayController.java` | 控制中心通知层的挂载、布局跟随、启动配置固定、边距检测与 Toast 时间戳回写、磁贴稳定对齐、管理态外部触摸拦截、重启/探测广播处理 |
-| `NotificationOverlayView.java` | 通知层核心 UI（最大文件）：卡片渲染、分组折叠、滚动/拖拽/滑删、长按管理菜单、富样式正文与动作区、回复键盘跟随；标题旁触摸记录按钮、RowTouch 手势日志 |
-| `DataStore.java` | 通知数据源：经通知监听器读取活跃通知，点击/清除/忽略，`fireAction` 触发按钮与 RemoteInput 回复 |
+| `NotificationOverlayView.java` | 通知层核心 UI（最大文件）：卡片渲染、分组折叠、滚动/拖拽/滑删、长按管理菜单、富样式正文与动作区、回复键盘跟随；四种媒体控件卡片、媒体按钮按压/图标切换动效、平滑媒体时钟、新通知入场与旧行让位动画；标题旁触摸记录按钮、RowTouch 手势日志 |
+| `DataStore.java` | 通知数据源：经通知监听器读取活跃通知，点击/清除/忽略，`fireAction` 触发按钮与 RemoteInput 回复；读取 `MediaSession` 元数据/播放态/自定义动作图标，媒体通知置顶，发出播放、切歌与 seek 控制 |
 | `BounceScrollView.java` | 滚动 & 越界回弹容器。普通模式：可调线性拖动阻尼 + 自写弹簧（原生 damping/response 参数，可调拖动系数）；Miuix 页面模式：`overScrollVertical` 阻尼曲线、临界阻尼弹簧（0.4s/高初速 0.55s）、初速处理，供 App 各页面使用。手动 RowTouch 转交期间禁止本层 intercept；`traceState()` 供触摸日志快照 |
-| `MainActivity.java` | App 三页流程与全部设置：权限检测、非 root 边距引导（逐方向 Toast、自动重启）、可编辑边距框与范围钳制、导入/导出、Miuix 折叠标题与渐变模糊、重启菜单展开/收起动画、深色/浅色切换；触摸测试开关（SharedPreferences + 实时广播，不写 JSON） |
+| `MainActivity.java` | App 三页流程与全部设置：权限检测、非 root 边距引导（逐方向 Toast、自动重启）、可编辑边距框与范围钳制、导入/导出、媒体控件样式四段选择、Miuix 折叠标题与渐变模糊、重启菜单展开/收起动画、深色/浅色切换；触摸测试开关（SharedPreferences + 实时广播，不写 JSON） |
 | `UiKit.java` | 原生 Miuix/HyperOS 风格基础：按系统深/浅色配置主题色、dp、圆角/描边 drawable、标题/副标题/卡片/按钮/徽章/配置行/分割线辅助 |
 | `HyperSwitch.java` | 自绘胶囊开关（160ms 滑块动画，支持禁用灰显） |
 | `GradientBlurView.java` | 顶部渐变模糊层：内容快照缩小、三次横纵盒式模糊、DST_IN 垂直 alpha 遮罩 + 主题 scrim；随滚动/回弹刷新，兼容 minSdk 29 |
-| `ConfigStore.java` | App 进程内读写 `files/mergeshade_config.json`（默认值、合并加载、原子写入、未实现富样式强制关闭） |
+| `ConfigStore.java` | App 进程内读写 `files/mergeshade_config.json`（默认值、合并加载、原子写入、未实现富样式强制关闭、`media_control_style` 规范化） |
 | `ConfigProvider.java` | ContentProvider（authority `com.yxtomasz.mergeshade.config`）：get_config、set_margins（含方向完成时间戳）、mark_module_pong、append_touch_log（触摸日志写入 App data/files/touch_logs）等 |
 | `ConfigBridge.java` | SystemUI 侧配置桥：启动 fetch、保存边距、markPong、appendTouchLog；广播 action：请求检测、重启 SystemUI、重启系统、PING、触摸记录按钮显示状态实时广播 |
 | `AvatarView.java` | IM 通知头像自绘/裁剪视图（圆形与圆角方形两种，largeIcon 居中裁剪） |
+| `MediaGlyphView.java` | 媒体按钮自绘回退图标（播放三角、暂停双竖条、上一首/下一首）；暂停为两根末端全圆角的胶囊竖条 |
+| `MediaProgressDrawable.java` | 小米原生媒体进度条：底轨与已播放段均为圆角胶囊，已播放段末端随 level 保持半圆 |
+| `SquigglyProgressDrawable.java` | 安卓原生媒体蛇形进度条，基于 AOSP SystemUI `SquigglyProgress`（Apache-2.0）的 Java 移植：贝塞尔正弦波、播放相位滚动、振幅生长/收束、进度点圆点 |
+| `MediaAlbumBackgroundDrawable.java` | 安卓原生媒体卡片背景：专辑封面 center-crop、圆角裁切、可读性渐变 scrim、无图时主色渐变回退 |
 | `ChevronView.java` | 分组折叠箭头（展开旋转 180°） |
 | `ExpandArrowView.java` | 按钮通知卡片右下角展开 V 箭头 |
 | `ReplyIconView.java` | 回复通知卡片右下角回复图标 |
@@ -197,7 +214,8 @@ adb install -r app/build/outputs/apk/debug/app-debug.apk
 | `module_pong_at` | 权限页 PING 时 SystemUI 模块回写的时间戳；用于判断 LSPosed 激活 + 作用域勾选 |
 | `margin_landscape_at` / `margin_portrait_at` | 最近一次横屏/竖屏边距识别成功的时间戳；App 用于逐方向 Toast 和完成判断 |
 | `rich_buttons` / `rich_reply` / `rich_progress` | 已实现的富样式开关：按钮 / 回复 / 进度条（默认 true） |
-| `rich_picture` / `rich_media` / `rich_inbox` / `rich_messaging` | 未实现样式：图片 / 播放控件 / Inbox / Messaging；`ConfigStore.load` 强制 false，App 开关灰显不可改并标注（未实现） |
+| `rich_picture` / `rich_inbox` / `rich_messaging` | 未实现样式：图片 / Inbox / Messaging；`ConfigStore.load` 强制 false，App 开关灰显不可改并标注（未实现） |
+| `media_control_style` | 媒体控件通知样式：0=小米原生（默认）、1=安卓原生、2=最简、3=不显示；缺失或非法值归 0，修改后重启 SystemUI 生效。旧的 `rich_media` 不再作为开关使用并被强制关闭 |
 | **不写入 JSON：触摸记录按钮显示状态** | App `SharedPreferences("mergeshade_ui").getBoolean("touch_log_button_visible", false)`；切换后发 `ACTION_TOUCH_LOG_VISIBILITY` 实时生效；读取旧配置时会清理遗留的 `touch_log_enabled` 键 |
 | `version` / `app_started` / `app_started_at` / `updated_at` | 配置版本、首次启动标记与时间戳（内部字段） |
 
