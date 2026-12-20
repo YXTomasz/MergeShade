@@ -7,6 +7,7 @@ import android.animation.AnimatorListenerAdapter;
 import android.content.ContentValues;
 import android.content.Intent;
 import android.content.SharedPreferences;
+import android.content.pm.PackageInfo;
 import android.content.res.ColorStateList;
 import android.graphics.Typeface;
 import android.graphics.drawable.ColorDrawable;
@@ -18,6 +19,7 @@ import android.os.Bundle;
 import android.os.Environment;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.SystemClock;
 import android.provider.MediaStore;
 import android.text.InputFilter;
 import android.text.InputType;
@@ -67,6 +69,9 @@ public class MainActivity extends Activity {
     private static final int PAGE_GUIDE = 1;
     private static final int PAGE_MAIN = 2;
     private static final int REQ_IMPORT_JSON = 4201;
+    private static final long VERSION_CHECK_TTL_MS = 60_000L;
+    private static final int VERSION_UPDATE_YELLOW_DARK = 0xFFFFD54F;
+    private static final int VERSION_UPDATE_YELLOW_LIGHT = 0xFFC58A00;
 
     private static final String[] RICH_KEYS = {
             ConfigStore.KEY_RICH_BUTTON, ConfigStore.KEY_RICH_REPLY, ConfigStore.KEY_RICH_PICTURE,
@@ -89,6 +94,15 @@ public class MainActivity extends Activity {
     private String versionStatus = "未测试";
     private String versionDetail = "";
     private int versionLevel = 1;
+    /** App 自身的版本与 GitHub Release 检测结果（与上面 HyperOS 版本检测是两套状态）。 */
+    private VersionCheck.Info currentAppVersion;
+    private VersionCheck.Info checkedLatestAppVersion;
+    private String appVersionCheckError = "";
+    private boolean appVersionCheckRunning;
+    private long appVersionCheckFinishedAt;
+    private int appVersionCheckGeneration;
+    private TextView currentAppVersionView;
+    private TextView latestAppVersionView;
     private FrameLayout pageShell;
     private ScrollView pageScroll;
     private View pageLargeTitleBlock;
@@ -138,6 +152,7 @@ public class MainActivity extends Activity {
         } catch (Throwable ignored) {
         }
         detectOsVersion();
+        loadCurrentAppVersion();
         page = cfg.optBoolean(ConfigStore.KEY_GUIDE_COMPLETED, false) ? PAGE_MAIN : PAGE_PERMISSION;
         renderPage();
     }
@@ -207,6 +222,12 @@ public class MainActivity extends Activity {
             hideKeyboard();
         }
         super.onPause();
+    }
+
+    @Override
+    protected void onDestroy() {
+        appVersionCheckGeneration++;
+        super.onDestroy();
     }
 
     @Override
@@ -306,6 +327,8 @@ public class MainActivity extends Activity {
     }
 
     private void renderPage() {
+        currentAppVersionView = null;
+        latestAppVersionView = null;
         if (page == PAGE_PERMISSION) buildPermissionPage();
         else if (page == PAGE_GUIDE) buildGuidePage();
         else buildMainPage();
@@ -734,6 +757,19 @@ public class MainActivity extends Activity {
         TextView t = UiKit.tv(this, "MergeShade 设置", 30f, UiKit.TEXT, true);
         block.addView(t, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        currentAppVersionView = UiKit.tv(this, "当前版本：…", 13f, UiKit.TEXT, false);
+        LinearLayout.LayoutParams cvlp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        cvlp.topMargin = UiKit.dp(this, 10);
+        block.addView(currentAppVersionView, cvlp);
+        latestAppVersionView = UiKit.tv(this, "最新版本：检测中…", 13f, UiKit.SUB, false);
+        LinearLayout.LayoutParams lvlp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        lvlp.topMargin = UiKit.dp(this, 3);
+        block.addView(latestAppVersionView, lvlp);
+        View.OnClickListener openRelease = v -> openReleasePage();
+        currentAppVersionView.setOnClickListener(openRelease);
+        latestAppVersionView.setOnClickListener(openRelease);
         TextView s = UiKit.tv(this,
                 "控制中心通知层 · 所有修改都会写入用户配置文件，重启 SystemUI 后生效\n"
                         + "多次重启 System UI 后，可能会进入 LSPosed 安全模式，这是正常现象，重启系统即可",
@@ -748,7 +784,108 @@ public class MainActivity extends Activity {
         pageLargeTitleBlock = block;
         pageLargeTitleViews.clear();
         pageLargeTitleViews.add(t);
+        pageLargeTitleViews.add(currentAppVersionView);
+        pageLargeTitleViews.add(latestAppVersionView);
         pageLargeTitleViews.add(s);
+        refreshAppVersionViews();
+    }
+
+    private void loadCurrentAppVersion() {
+        try {
+            PackageInfo pi = getPackageManager().getPackageInfo(getPackageName(), 0);
+            currentAppVersion = VersionCheck.currentFromPackage(pi.versionName, (int) pi.getLongVersionCode());
+        } catch (Throwable t) {
+            currentAppVersion = null;
+        }
+    }
+
+    private void refreshAppVersionViews() {
+        if (currentAppVersionView == null || latestAppVersionView == null) return;
+        if (currentAppVersion == null) loadCurrentAppVersion();
+        if (currentAppVersion == null) {
+            currentAppVersionView.setText("当前版本：未知");
+        } else {
+            currentAppVersionView.setText("当前版本：" + currentAppVersion.versionName
+                    + "(" + currentAppVersion.num + ")");
+        }
+        currentAppVersionView.setTextColor(UiKit.TEXT);
+        VersionCheck.Info latest = checkedLatestAppVersion;
+        if (latest != null) {
+            String text = "最新版本：" + latest.versionName + "(" + latest.num + ")";
+            boolean newer = VersionCheck.isNewer(currentAppVersion, latest);
+            if (newer) {
+                text += "[新版本]";
+                if (VersionCheck.isImportantUpdate(currentAppVersion, latest)) text += "[重要更新]";
+                latestAppVersionView.setTextColor(UiKit.DARK ? VERSION_UPDATE_YELLOW_DARK
+                        : VERSION_UPDATE_YELLOW_LIGHT);
+            } else {
+                latestAppVersionView.setTextColor(UiKit.TEXT);
+            }
+            latestAppVersionView.setText(text);
+        } else if (appVersionCheckRunning) {
+            latestAppVersionView.setText("最新版本：检测中…");
+            latestAppVersionView.setTextColor(UiKit.SUB);
+        } else if (!appVersionCheckError.isEmpty()) {
+            latestAppVersionView.setText("最新版本：检测失败（点击打开 Release）");
+            latestAppVersionView.setTextColor(UiKit.SUB);
+        } else {
+            latestAppVersionView.setText("最新版本：等待检测");
+            latestAppVersionView.setTextColor(UiKit.SUB);
+        }
+    }
+
+    /** 从 GitHub Release 读取最新版本；同一分钟内复用结果，避免每次 render/resume 都请求 API。 */
+    private void ensureLatestAppVersionChecked(boolean force) {
+        if (appVersionCheckRunning) return;
+        long now = SystemClock.elapsedRealtime();
+        if (!force && appVersionCheckFinishedAt > 0
+                && now - appVersionCheckFinishedAt < VERSION_CHECK_TTL_MS) {
+            refreshAppVersionViews();
+            return;
+        }
+        appVersionCheckRunning = true;
+        appVersionCheckError = "";
+        final int generation = ++appVersionCheckGeneration;
+        refreshAppVersionViews();
+        Thread t = new Thread(() -> {
+            VersionCheck.Info result = null;
+            String error = "";
+            try {
+                result = VersionCheck.fetchLatest();
+            } catch (Throwable e) {
+                error = String.valueOf(e.getMessage());
+            }
+            final VersionCheck.Info fetched = result;
+            final String failure = error;
+            handler.post(() -> {
+                if (isDestroyed() || generation != appVersionCheckGeneration) return;
+                appVersionCheckRunning = false;
+                appVersionCheckFinishedAt = SystemClock.elapsedRealtime();
+                if (fetched != null) {
+                    checkedLatestAppVersion = fetched;
+                    appVersionCheckError = "";
+                } else {
+                    appVersionCheckError = failure;
+                    android.util.Log.w(MergeShadeModule.TAG, "GitHub release version check failed: " + failure);
+                }
+                refreshAppVersionViews();
+            });
+        }, "mergeshade-version-check");
+        t.setDaemon(true);
+        t.start();
+    }
+
+    /** 两行版本文字都可点击：优先打开最新 Release 页；尚未取到或失败时打开 Releases 列表。 */
+    private void openReleasePage() {
+        String url = checkedLatestAppVersion != null && checkedLatestAppVersion.releaseUrl != null
+                ? checkedLatestAppVersion.releaseUrl : VersionCheck.RELEASES_PAGE;
+        try {
+            Intent i = new Intent(Intent.ACTION_VIEW, Uri.parse(url));
+            i.addCategory(Intent.CATEGORY_BROWSABLE);
+            startActivity(i);
+        } catch (Throwable t) {
+            Toast.makeText(this, "无法打开浏览器", Toast.LENGTH_SHORT).show();
+        }
     }
 
     // ================================================================ 1. 权限检测页
@@ -1368,6 +1505,7 @@ public class MainActivity extends Activity {
         content.addView(foot, flp);
 
         installPage(content, "MergeShade 设置", false, true, null);
+        ensureLatestAppVersionChecked(false);
     }
 
     private void addSwitchRow(LinearLayout card, String title, String subtitle, String key,

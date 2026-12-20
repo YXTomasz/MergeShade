@@ -2,6 +2,16 @@
 
 ## 2026-12-20
 
+### 新功能：主设置页 GitHub Release 版本检测（1.0.0 / Num 26122001）
+
+- 在「MergeShade 设置」大标题下增加两行可点击文字：`当前版本：X.Y.Z(Num)`、`最新版本：X.Y.Z(Num)`；点击任一行用系统默认浏览器打开最新 Release 页面（失败时回退 Releases 列表）。
+- 打开主设置页时请求 `https://api.github.com/repos/YXTomasz/MergeShade/releases/latest`，以 release 正文的 `versionCode`（Num）与当前 App 的 `PackageInfo.getLongVersionCode()` 比较，不依赖版本名称比较。
+- 当前 Num 大于等于最新 Num：两行都用主题普通文字色（浅色主题即黑色）。
+- 最新 Num 大于当前 Num：第二行变黄并在版本后追加 `[新版本]`；再按用户指定伪代码追加 `[重要更新]`：最新主版本 X 大于当前 X 时为重要更新，否则最新次版本 Y 大于当前 Y 时为重要更新；仅 Z 增大不算重要更新。
+- `VersionCheck.java` 解析 tag 的 `vX.Y.Z`、release 正文的 `versionCode`（兼容 `Num` 字段）和 `html_url`；新增 `INTERNET` 权限，后台线程请求、主线程刷新，结果缓存约 60 秒并在 Activity 销毁时丢弃回调。
+- 新版本号：`versionName = 1.0.0`，`versionCode = 26122001`。
+- 以后发布 Release 时正文必须保留 `versionName`: `X.Y.Z` 与 `versionCode`: `Num` 字段，供 App 检测最新 Num；Num 使用 `yymmddnn`，版本名称使用 `X.Y.Z`，小修 Z+=1、大更新/重要修复 Y+=1、除非用户声明 X 不变，三个数字不进位，前一位 +1 后后一位清零。
+
 ### 修复：SystemUI Java 堆泄漏导致 OOM（rowTouchMap 反向引用 + 幽灵删除回调刷新风暴）
 
 - **崩溃表象**：正常使用且未展开控制中心时 SystemUI 被杀，crash buffer 为 `OutOfMemoryError`（目标堆 256MB，仅约 1% 空闲），最后一个失败分配点在 MIUI 动态岛 `MiPaletteUtils.getMainColorHCTSafely`；该处只是压垮堆的最后一次分配。
