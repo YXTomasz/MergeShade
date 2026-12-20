@@ -7,6 +7,7 @@
 - `AndroidManifest.xml` 设置 `android:icon` / `android:roundIcon`，改用新增的自适应启动图标与旧版栅格 fallback。
 - 使用用户提供的双卡片手绘图片生成 `ic_launcher_foreground.png`（432×432），原图等比缩至自适应安全区内，边缘按原图边界颜色延展到全出血，不添加文字或额外底框。
 - 新增 `mipmap-anydpi-v26/ic_launcher.xml`、`ic_launcher_round.xml` 与对应 `mipmap-xxxhdpi` PNG；自适应背景使用原图主蓝色 `#3B94F4`。
+- 按反馈继续拓宽图标留白：手绘图案由 330px 缩至 280px，外围按原图边缘颜色向外延展并柔化过渡，使图案与 HyperOS 自适应图标蒙版边缘保持更充足的距离。
 
 ### 界面：优化折叠通知数量角标与 IM 应用角标
 
