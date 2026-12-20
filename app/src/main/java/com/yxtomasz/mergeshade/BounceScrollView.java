@@ -460,6 +460,14 @@ final class BounceScrollView extends ScrollView {
     @Override
     public boolean onInterceptTouchEvent(MotionEvent ev) {
         int action = ev.getActionMasked();
+        // 新手势一定不是上一手势的“卡片纵向转交”续接。若上一次拖动所在的行/分组在动画或
+        // 列表重建中被移除，系统可能没送到 UP/CANCEL；残留的 rowDragActive 会让本层永久
+        // 不拦截触摸，表现为从分组标题栏等非 RowTouch 区域起手无法拖动列表。
+        if (action == MotionEvent.ACTION_DOWN && rowDragActive) {
+            Log.w(MergeShadeModule.TAG, "clear stale rowDragActive on new gesture");
+            rowDragActive = false;
+            rowDragLastRawY = Integer.MIN_VALUE;
+        }
         if (rowDragActive) {
             // 卡片上的纵向拖动已经由 RowTouch 手动转交给本 ScrollView 的 onTouchEvent。
             // 这里若再让 super 判断拦截并返回 true，父 ViewGroup 会给 RowTouch 发 ACTION_CANCEL，

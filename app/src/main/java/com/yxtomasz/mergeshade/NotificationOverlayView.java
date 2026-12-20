@@ -106,18 +106,32 @@ public final class NotificationOverlayView extends FrameLayout {
         void onRefreshRequested();
     }
 
+    /** 通知列表的“顶部裁剪需要开启”状态：只由滚动位置和顶部越界/回弹决定。 */
+    interface TopClipRequestListener {
+        void onTopClipRequestChanged(boolean requested);
+    }
+
+    private TopClipRequestListener topClipRequestListener;
+    private boolean topClipRequested;
+
     private static final float DISMISS_FRACTION = 0.33f;
     private static final float DISMISS_VELOCITY = 2000f;
 
     private final Listener listener;
     private final Handler main = new Handler(Looper.getMainLooper());
-    private final LinearLayout root;
+    private final FrameLayout root;
     private final LinearLayout header;
     private final TextView titleView;
     private final FrameLayout touchRecordBtn;
     private final TouchRecordIconView touchRecordIcon;
     private final LinearLayout listContainer;
     private final BounceScrollView scrollView;
+    /** 顶部标题栏相对窗口顶部的配置偏移；叠加层本身铺满整个窗口高度。 */
+    private int headerTopOffsetPx;
+    /** 通知列表顶部额外缩进（px）。 */
+    private int listTopInsetPx;
+    /** 顶部标题栏实测高度；列表内容从“标题栏底部 + 标题栏高度 + 缩进”开始。 */
+    private int headerMeasuredHeight;
     private final TextView countView;
     private final TextView clearAllBtn;
     private final Map<String, Boolean> expandedGroups = new HashMap<>();
@@ -271,10 +285,10 @@ public final class NotificationOverlayView extends FrameLayout {
         setFocusable(false);
         setClipChildren(false);
 
-        root = new LinearLayout(context);
-        root.setOrientation(LinearLayout.VERTICAL);
-        // 不再绘制外层深色圆角底板，只保留内容本身
-        root.setPadding(dp(2), dp(2), dp(2), dp(2));
+        root = new FrameLayout(context);
+        // 不再绘制外层深色圆角底板，只保留内容本身。左右仍留 2dp；上下不加 padding，
+        // 让列表视口覆盖整个窗口高度，标题栏只是叠在上面的前景。
+        root.setPadding(dp(2), 0, dp(2), 0);
         addView(root, new LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
 
         // 顶部：通知标题 + 数量 + 全部清除
@@ -358,19 +372,40 @@ public final class NotificationOverlayView extends FrameLayout {
         });
         header.addView(clearAllBtn, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
-        root.addView(header, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
-
         // 列表
         scrollView = new BounceScrollView(context);
         TouchTrace.bindScroll(scrollView);
-        scrollView.setOnOverscrollChangedListener(this::syncHeaderWithTopOverscroll);
+        scrollView.setOnOverscrollChangedListener(() -> {
+            syncHeaderWithTopOverscroll();
+            refreshTopClipRequest();
+        });
+        scrollView.setOnScrollChangeListener((v, scrollX, scrollY, oldScrollX, oldScrollY) ->
+                refreshTopClipRequest());
+        // 列表视口覆盖整个窗口：内容可滚到标题栏上方并一直延伸到屏幕底部。
+        // 保留 padding 作为首条/末条的留白，但不裁剪到 padding。
+        scrollView.setClipToPadding(false);
         scrollView.setPadding(0, dp(2), 0, dp(18));
 
         listContainer = new LinearLayout(context);
         listContainer.setOrientation(LinearLayout.VERTICAL);
         scrollView.addView(listContainer, new LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
-        root.addView(scrollView, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+        root.addView(scrollView, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+
+        FrameLayout.LayoutParams headerLp = new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        headerLp.topMargin = dp(2);
+        root.addView(header, headerLp);
+        // 标题栏先测量、列表 padding 后算：高度变化时重算，保证首条通知仍落在原先对齐的位置。
+        header.addOnLayoutChangeListener((v, l, t, r, b, oldL, oldT, oldR, oldB) -> {
+            int h = Math.max(0, b - t);
+            if (h != headerMeasuredHeight) {
+                headerMeasuredHeight = h;
+                applyScrollTopPadding();
+            }
+        });
+        applyScrollTopPadding();
     }
 
     /** 顶部越界下拉时，让通知标题栏（通知/数量/历史/全部清除）与列表内容一起位移并一起回弹。 */
@@ -380,6 +415,39 @@ public final class NotificationOverlayView extends FrameLayout {
         if (header.getTranslationY() != headerTy) {
             header.setTranslationY(headerTy);
         }
+    }
+
+    void setTopClipRequestListener(TopClipRequestListener listener) {
+        topClipRequestListener = listener;
+        refreshTopClipRequest();
+    }
+
+    /** 当前通知列表是否已经处于“向上离开初始位置”的状态。 */
+    boolean isTopClipRequested() {
+        return topClipRequested;
+    }
+
+    /**
+     * 列表内容已经向上移动就请求顶部裁剪：
+     * - 长列表可滚动时，离开顶部（scrollY > 0）代表内容已经进入标题区域；
+     * - 短列表在底部继续上拉、或长列表在底部越界回弹时（内容负向位移），
+     *   内容同样已经向上穿过原有位置，需要顶部裁剪。
+     * 顶部向下拉/回弹（正位移）不算；实测原生右侧磁贴在顶部回弹时不会因此开启顶部模糊。
+     * 不用连续位移控制模糊强度，只把这个结果当作布尔门控。
+     */
+    private void refreshTopClipRequest() {
+        if (scrollView == null) return;
+        boolean now;
+        try {
+            now = scrollView.getScrollY() > 0 || scrollView.getOverScroll() < 0f;
+        } catch (Throwable t) {
+            Log.w(MergeShadeModule.TAG, "read top clip state failed", t);
+            now = false;
+        }
+        if (now == topClipRequested) return;
+        topClipRequested = now;
+        TopClipRequestListener listener = topClipRequestListener;
+        if (listener != null) listener.onTopClipRequestChanged(now);
     }
 
     boolean isBusy() {
@@ -443,20 +511,60 @@ public final class NotificationOverlayView extends FrameLayout {
     }
 
     void setListTopPadding(int px) {
-        int top = Math.max(0, px);
-        if (scrollView.getPaddingTop() == top) return;
-        scrollView.setPadding(scrollView.getPaddingLeft(), top,
-                scrollView.getPaddingRight(), scrollView.getPaddingBottom());
+        setListTopInset(Math.max(0, px - dp(2)));
     }
 
     /** 通知列表顶部相对基础 2dp padding 的额外缩进（px），不移动标题栏、更不移动右侧原生控制中心。 */
     int getListTopInset() {
-        return Math.max(0, getListTopPadding() - dp(2));
+        return listTopInsetPx;
+    }
+
+    /** 供 OverlayController 把顶部标题栏移到原生 header_clip/headerForeground 之上的前景层。 */
+    View getTopHeaderView() {
+        return header;
+    }
+
+    /** 标题栏前景层的有效透明度 = 叠加层入场/退场透明度 × 内部 root 的管理态淡入淡出。 */
+    float getHeaderLayerAlpha() {
+        return getAlpha() * root.getAlpha();
+    }
+
+    boolean isHeaderLayerVisible() {
+        return getVisibility() == View.VISIBLE && root.getVisibility() == View.VISIBLE;
     }
 
     /** 只调整列表内部的上方留白，使左侧第一个顶层通知块对齐右侧原生第一块磁贴。 */
     void setListTopInset(int inset) {
-        setListTopPadding(dp(2) + Math.max(0, inset));
+        int wanted = Math.max(0, inset);
+        if (listTopInsetPx == wanted) return;
+        listTopInsetPx = wanted;
+        applyScrollTopPadding();
+    }
+
+    /**
+     * 叠加层本身从窗口顶部开始铺满全高；标题栏仍放在配置的 topMargin 处。
+     * 列表内容顶部 = 标题栏顶部 + 标题栏高度 + 原有列表 padding，因此视觉对齐不变，
+     * 但滚动后内容可以出现在标题栏上方直到窗口顶边。
+     */
+    void setHeaderTopOffset(int topPx) {
+        int wanted = Math.max(0, topPx);
+        if (headerTopOffsetPx == wanted) return;
+        headerTopOffsetPx = wanted;
+        FrameLayout.LayoutParams lp = (FrameLayout.LayoutParams) header.getLayoutParams();
+        int newTop = headerTopOffsetPx + dp(2);
+        if (lp.topMargin != newTop) {
+            lp.topMargin = newTop;
+            header.setLayoutParams(lp);
+        }
+        applyScrollTopPadding();
+    }
+
+    private void applyScrollTopPadding() {
+        int top = headerTopOffsetPx + dp(2) + headerMeasuredHeight + dp(2) + listTopInsetPx;
+        top = Math.max(0, top);
+        if (scrollView.getPaddingTop() == top) return;
+        scrollView.setPadding(scrollView.getPaddingLeft(), top,
+                scrollView.getPaddingRight(), scrollView.getPaddingBottom());
     }
 
     // ---------------------------------------------------------------- 面板展开/收起动画
@@ -1155,12 +1263,73 @@ public final class NotificationOverlayView extends FrameLayout {
         }
 
         header.setOnClickListener(v -> toggleGroup(pkg, block, chevron));
+        // 标题栏自身只有点击处理、没有 RowTouch。正常情况下 ScrollView 会拦截纵向拖动；
+        // 但折叠动画后曾出现拦截不生效，起手在标题栏就无法滚动。这里像卡片一样补一条
+        // 纯纵向的手势转交：没超过阈值时不消费，点击展开/折叠保持原样。
+        header.setOnTouchListener(new GroupHeaderDragTouch());
 
         LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         blp.bottomMargin = dp(8);
         listContainer.addView(block, blp);
         groupNodes.put(pkg, node);
+    }
+
+    /** 分组标题栏上的纵向手势转交；只接管明显纵向的拖动，普通点按仍交给 OnClickListener。 */
+    private final class GroupHeaderDragTouch implements View.OnTouchListener {
+        private final float slop = ViewConfiguration.get(getContext()).getScaledTouchSlop() * 1.35f;
+        private float downX;
+        private float downY;
+        private boolean handedOff;
+
+        @Override
+        public boolean onTouch(View v, MotionEvent ev) {
+            switch (ev.getActionMasked()) {
+                case MotionEvent.ACTION_DOWN:
+                    downX = ev.getRawX();
+                    downY = ev.getRawY();
+                    handedOff = false;
+                    return false;
+                case MotionEvent.ACTION_MOVE: {
+                    if (handedOff) {
+                        scrollView.handleRowDragEvent(ev);
+                        return true;
+                    }
+                    float dx = ev.getRawX() - downX;
+                    float dy = ev.getRawY() - downY;
+                    if (Math.abs(dy) > slop && Math.abs(dy) >= Math.abs(dx)) {
+                        handedOff = true;
+                        v.cancelLongPress();
+                        v.setPressed(false);
+                        Log.i(MergeShadeModule.TAG, "group header vertical handoff dy=" + Math.round(dy));
+                        scrollView.handleRowDragDown();
+                        scrollView.handleRowDragEvent(ev);
+                        return true;
+                    }
+                    return false;
+                }
+                case MotionEvent.ACTION_UP:
+                    if (handedOff) {
+                        scrollView.handleRowDragEvent(ev);
+                        handedOff = false;
+                        return true;
+                    }
+                    return false;
+                case MotionEvent.ACTION_CANCEL:
+                    if (handedOff) {
+                        scrollView.handleRowDragEvent(ev);
+                        handedOff = false;
+                        return true;
+                    }
+                    return false;
+                default:
+                    if (handedOff) {
+                        scrollView.handleRowDragEvent(ev);
+                        return true;
+                    }
+                    return false;
+            }
+        }
     }
 
     /** 折叠分组摘要卡片：应用图标(+数量角标) + 最多两行「标题 正文」。 */

@@ -10,6 +10,8 @@ import android.view.Gravity;
 import android.view.MotionEvent;
 import android.view.View;
 import android.view.ViewGroup;
+import android.view.ViewParent;
+import android.view.ViewTreeObserver;
 import android.widget.FrameLayout;
 
 import java.lang.reflect.Field;
@@ -34,6 +36,10 @@ final class OverlayController {
     private final Handler main = new Handler(Looper.getMainLooper());
 
     private NotificationOverlayView overlay;
+    /** 顶部标题栏的独立前景宿主：挂在窗口根视图最后，层级高于原生 header_clip/headerForeground。 */
+    private FrameLayout headerLayer;
+    private ViewGroup headerLayerRoot;
+    private ViewTreeObserver headerLayerObserver;
     private View windowView;
     private View panelContainer;
     private boolean pluginReady;
@@ -108,6 +114,16 @@ final class OverlayController {
     private boolean tileAlignDone;
     private int lastLayoutW = -1;
     private int lastLayoutH = -1;
+
+    /** 每帧绘制前把叠加层自身的入场动画与管理态 fade 同步到标题栏前景层。 */
+    private final ViewTreeObserver.OnPreDrawListener headerLayerSync =
+            new ViewTreeObserver.OnPreDrawListener() {
+                @Override
+                public boolean onPreDraw() {
+                    syncHeaderLayerState();
+                    return true;
+                }
+            };
 
     /** 展开/旋转结束后再测量对齐（此时面板坐标已稳定）。 */
     private final Runnable realignTask = new Runnable() {
@@ -276,6 +292,7 @@ final class OverlayController {
             overlay.setTouchLogEnabled(touchLogEnabled);
             overlay.setAvatarDisplayMode(avatarDisplayMode);
             overlay.setRichOptions(richButtons, richReply, richPicture, richMedia, richProgress, richInbox, richMessaging);
+            overlay.setTopClipRequestListener(requested -> refreshHeaderClipTrigger());
             overlay.resetHiddenState();
             panelExpanded = false;
 
@@ -284,8 +301,10 @@ final class OverlayController {
                     : ((ViewGroup) wv).getChildCount();
             FrameLayout.LayoutParams lp = buildLayoutParams(wv);
             ((ViewGroup) wv).addView(overlay, index, lp);
+            attachForegroundHeaderLayer(wv, overlay, lp);
             wv.addOnLayoutChangeListener(layoutListener);
             overlay.post(this::updateLayout);
+            refreshHeaderClipTrigger();
             if (panelAppearance) {
                 panelExpanded = true;
                 overlay.post(overlay::animatePanelIn);
@@ -301,6 +320,9 @@ final class OverlayController {
     void onWindowDetached(View wv) {
         if (windowView != wv) return;
         try {
+            HeaderClipTrigger.setNotificationRequest(false);
+            removeForegroundHeaderLayer();
+            if (overlay != null) overlay.setTopClipRequestListener(null);
             if (overlay != null && overlay.getParent() == wv) {
                 ((ViewGroup) wv).removeView(overlay);
             }
@@ -318,6 +340,164 @@ final class OverlayController {
         windowView = null;
         panelExpanded = false;
         Log.i(TAG, "overlay detached");
+    }
+
+    /**
+     * 把通知标题栏从 NotificationOverlayView 里取出，挂到窗口根视图的最后一个子层。
+     * 原生 ShadeHeaderContainer（包含 header_clip 与顶部压暗的 headerForeground）是
+     * ControlCenterWindowViewImpl 的后续兄弟；只有挂到共同根视图并放到最后，标题栏才能真正
+     * 位于它们上面。这里添加的是透明普通 FrameLayout，不调用任何私有模糊接口。
+     */
+    private void attachForegroundHeaderLayer(View wv, NotificationOverlayView ov,
+                                             FrameLayout.LayoutParams overlayLp) {
+        if (headerLayer != null) return;
+        View root = wv.getRootView();
+        if (!(root instanceof FrameLayout)) {
+            Log.w(TAG, "header foreground layer unavailable: root="
+                    + (root == null ? "null" : root.getClass().getName()));
+            return;
+        }
+        try {
+            FrameLayout rootFrame = (FrameLayout) root;
+            View header = ov.getTopHeaderView();
+            FrameLayout layer = new FrameLayout(rootFrame.getContext());
+            layer.setClickable(false);
+            layer.setFocusable(false);
+            layer.setClipChildren(false);
+            layer.setClipToPadding(false);
+            int sidePad = dp(rootFrame.getContext(), 2);
+            layer.setPadding(sidePad, 0, sidePad, 0);
+            // 与原生顶部文字/图标处在同一顶层层级；Z 仅用于根视图内部的绘制/命中顺序，无背景无阴影。
+            layer.setTranslationZ(1000f);
+
+            ViewParent oldParent = header.getParent();
+            if (oldParent instanceof ViewGroup) ((ViewGroup) oldParent).removeView(header);
+            ViewGroup.LayoutParams raw = header.getLayoutParams();
+            FrameLayout.LayoutParams hlp = raw instanceof FrameLayout.LayoutParams
+                    ? (FrameLayout.LayoutParams) raw
+                    : new FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            hlp.width = ViewGroup.LayoutParams.MATCH_PARENT;
+            hlp.height = ViewGroup.LayoutParams.WRAP_CONTENT;
+            layer.addView(header, hlp);
+
+            FrameLayout.LayoutParams llp = headerLayerParams(overlayLp);
+            layer.setVisibility(View.INVISIBLE);
+            layer.setAlpha(0f);
+            layer.setPivotX(0f);
+            layer.setPivotY(0f);
+            rootFrame.addView(layer, llp);
+            rootFrame.bringChildToFront(layer);
+
+            headerLayer = layer;
+            headerLayerRoot = rootFrame;
+            headerLayerObserver = rootFrame.getViewTreeObserver();
+            headerLayerObserver.addOnPreDrawListener(headerLayerSync);
+            syncHeaderLayerState();
+            Log.i(TAG, "header foreground layer attached: parent=" + rootFrame.getClass().getName()
+                    + " index=" + rootFrame.indexOfChild(layer) + " z=" + layer.getZ());
+        } catch (Throwable t) {
+            Log.e(TAG, "attach header foreground layer failed", t);
+        }
+    }
+
+    private FrameLayout.LayoutParams headerLayerParams(FrameLayout.LayoutParams overlayLp) {
+        int width = overlayLp != null && overlayLp.width > 0
+                ? overlayLp.width : ViewGroup.LayoutParams.MATCH_PARENT;
+        FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(
+                width, ViewGroup.LayoutParams.MATCH_PARENT);
+        lp.gravity = Gravity.TOP | Gravity.START;
+        lp.leftMargin = overlayLp != null ? Math.max(0, overlayLp.leftMargin) : 0;
+        lp.topMargin = 0;
+        lp.bottomMargin = 0;
+        return lp;
+    }
+
+    /** 叠加层尺寸/横竖屏位置变化时，让标题栏宿主保持与叠加层同宽同左缘。 */
+    private void updateHeaderLayerLayout(FrameLayout.LayoutParams overlayLp) {
+        FrameLayout layer = headerLayer;
+        if (layer == null || overlayLp == null) return;
+        ViewGroup.LayoutParams raw = layer.getLayoutParams();
+        if (!(raw instanceof FrameLayout.LayoutParams)) return;
+        FrameLayout.LayoutParams lp = (FrameLayout.LayoutParams) raw;
+        int width = overlayLp.width > 0 ? overlayLp.width : ViewGroup.LayoutParams.MATCH_PARENT;
+        int left = Math.max(0, overlayLp.leftMargin);
+        if (lp.width == width && lp.height == ViewGroup.LayoutParams.MATCH_PARENT
+                && lp.leftMargin == left && lp.topMargin == 0 && lp.bottomMargin == 0
+                && lp.gravity == (Gravity.TOP | Gravity.START)) return;
+        lp.width = width;
+        lp.height = ViewGroup.LayoutParams.MATCH_PARENT;
+        lp.gravity = Gravity.TOP | Gravity.START;
+        lp.leftMargin = left;
+        lp.topMargin = 0;
+        lp.bottomMargin = 0;
+        layer.setLayoutParams(lp);
+    }
+
+    /**
+     * 标题栏离开叠加层父级后不会再自动继承 overlay 入场缩放、位移、淡入淡出以及 root 的
+     * 管理态淡出。每帧绘制前复制最终有效状态；不改变 listContainer 的顶部越界 translationY，
+     * 因此“顶部下拉时标题随列表一起回弹”的逻辑仍由 NotificationOverlayView 原样控制。
+     */
+    private void syncHeaderLayerState() {
+        FrameLayout layer = headerLayer;
+        NotificationOverlayView ov = overlay;
+        if (layer == null || ov == null) return;
+
+        // 控制中心 ⇄ 原生通知中心切换时，原生 ShadeSwitchController 会平移/淡出
+        // controlCenter.getContainer()（content_container，是 ControlCenterWindowViewImpl
+        // 的祖先，不是通知列表的父 View）。列表和右侧磁贴继承了这个祖先变换，标题栏宿主
+        // 挂在窗口根上不会自动继承；这里把 overlay 到根之间的祖先 translation/alpha 合并进来。
+        boolean ancestorsVisible = true;
+        float ancestorAlpha = 1f;
+        float ancestorTx = 0f;
+        float ancestorTy = 0f;
+        ViewParent parent = ov.getParent();
+        while (parent instanceof View && parent != headerLayerRoot) {
+            View ancestor = (View) parent;
+            if (ancestor.getVisibility() != View.VISIBLE) {
+                ancestorsVisible = false;
+                break;
+            }
+            ancestorAlpha *= ancestor.getAlpha();
+            ancestorTx += ancestor.getTranslationX();
+            ancestorTy += ancestor.getTranslationY();
+            parent = ancestor.getParent();
+        }
+
+        int visibility = ov.isHeaderLayerVisible() && ancestorsVisible
+                ? View.VISIBLE : View.INVISIBLE;
+        if (layer.getVisibility() != visibility) layer.setVisibility(visibility);
+        float alpha = ov.getHeaderLayerAlpha() * ancestorAlpha;
+        if (layer.getAlpha() != alpha) layer.setAlpha(alpha);
+        float sx = ov.getScaleX();
+        float sy = ov.getScaleY();
+        float tx = ov.getTranslationX() + ancestorTx;
+        float ty = ov.getTranslationY() + ancestorTy;
+        if (layer.getPivotX() != 0f) layer.setPivotX(0f);
+        if (layer.getPivotY() != 0f) layer.setPivotY(0f);
+        if (layer.getScaleX() != sx) layer.setScaleX(sx);
+        if (layer.getScaleY() != sy) layer.setScaleY(sy);
+        if (layer.getTranslationX() != tx) layer.setTranslationX(tx);
+        if (layer.getTranslationY() != ty) layer.setTranslationY(ty);
+    }
+
+    private void removeForegroundHeaderLayer() {
+        if (headerLayerObserver != null) {
+            try {
+                if (headerLayerObserver.isAlive()) {
+                    headerLayerObserver.removeOnPreDrawListener(headerLayerSync);
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+        headerLayerObserver = null;
+        FrameLayout layer = headerLayer;
+        headerLayer = null;
+        if (layer != null && layer.getParent() instanceof ViewGroup) {
+            ((ViewGroup) layer.getParent()).removeView(layer);
+        }
+        headerLayerRoot = null;
     }
 
     void scheduleRefresh() {
@@ -348,7 +528,7 @@ final class OverlayController {
         if (prev >= 0.98f && expansion < 0.95f) {
             Log.i(TAG, "native expansion dropped " + prev + " -> " + expansion);
         }
-
+        refreshHeaderClipTrigger();
     }
 
     /** 原生面板「出现态」切换（hook 回调，主线程）：true=真正展开显示，false=预拉/收起。 */
@@ -377,6 +557,7 @@ final class OverlayController {
                 panelExpanded = false;
                 ov.animatePanelOut();
             }
+            refreshHeaderClipTrigger();
         });
     }
 
@@ -438,6 +619,7 @@ final class OverlayController {
                 }
                 ov.animatePanelOut();
             }
+            refreshHeaderClipTrigger();
         });
     }
 
@@ -459,9 +641,23 @@ final class OverlayController {
             ov.setItems(items);
             Log.i(TAG, "refresh: " + items.size() + " items, listener=" + DataStore.hasListener());
             updateLayout();
+            refreshHeaderClipTrigger();
         } catch (Throwable t) {
             Log.e(TAG, "refresh failed", t);
         }
+    }
+
+    /**
+     * 只有面板完整展开、叠加层可见且仍在主面板时，才把通知列表的顶部滚动门控交给
+     * 原生 ShadeHeaderClipController 的同一个 clipAnimator。原生自己的滚动门控始终保留。
+     */
+    private void refreshHeaderClipTrigger() {
+        NotificationOverlayView ov = overlay;
+        boolean active = ov != null && panelAppearance && panelExpanded && panelVisibleFlag
+                && lastExpansion >= 0.999f
+                && ov.getVisibility() == View.VISIBLE
+                && ov.isTopClipRequested();
+        HeaderClipTrigger.setNotificationRequest(active);
     }
 
     private void updateLayout() {
@@ -471,6 +667,7 @@ final class OverlayController {
         try {
             if (wv.getWidth() <= 0 || wv.getHeight() <= 0) return;
             FrameLayout.LayoutParams nlp = buildLayoutParams(wv);
+            updateHeaderLayerLayout(nlp);
             ViewGroup.LayoutParams curRaw = ov.getLayoutParams();
             if (curRaw instanceof FrameLayout.LayoutParams) {
                 FrameLayout.LayoutParams cur = (FrameLayout.LayoutParams) curRaw;
@@ -1043,10 +1240,14 @@ final class OverlayController {
         // 位置完全由配置决定（SystemUI 启动读一次，之后进程内固定）；配置缺值才用默认值，绝不临时去测
         boolean landscape = wv.getWidth() >= wv.getHeight();
         int fixedTop = landscape ? topMarginLandscape : topMarginPortrait;
-        lp.topMargin = fixedTop > 0 ? fixedTop : dp(ctx, 18);
-        lp.bottomMargin = dp(ctx, 24);
+        int top = fixedTop > 0 ? fixedTop : dp(ctx, 18);
+        // 叠加层自身铺满整个窗口高度，标题栏通过内部 topMargin 放在配置位置；列表视口
+        // 因此可以从窗口顶边一直到窗口底边（顶部/底部被原生模糊覆盖也照常作为背景）。
+        lp.topMargin = 0;
+        lp.bottomMargin = 0;
         // 只改左侧通知列表内部的上方留白；右侧原生磁贴完全不动。旧配置缺值按 0，运行时会按右侧实测校准。
         if (overlay != null) {
+            overlay.setHeaderTopOffset(top);
             overlay.setListTopInset(Math.max(0, landscape ? listInsetLandscape : listInsetPortrait));
         }
         return lp;
@@ -1072,7 +1273,8 @@ final class OverlayController {
      */
     boolean shouldBypassNativeIntercept(View wv, MotionEvent ev) {
         NotificationOverlayView ov = overlay;
-        if (ov == null || ov.getParent() != wv || ev == null) return false;
+        if (ov == null || ov.getParent() != wv || ev == null
+                || ov.getVisibility() != View.VISIBLE) return false;
         return ov.containsRawPoint(ev.getRawX(), ev.getRawY());
     }
 

@@ -75,6 +75,9 @@ public class MergeShadeModule extends XposedModule {
         } catch (Throwable t) {
             Log.e(TAG, "installSystemHooks failed", t);
         }
+        // 顶部渐变裁剪触发器：捕获原生 ShadeHeaderClipController 的 clipAnimator，
+        // 让通知列表也能复用它的门控，而不是新建第二个渐变节点。
+        HeaderClipTrigger.installSystemHooks(this, cl);
     }
 
     private void hookListener(Class<?> cls, String name, Class<?>... params) {
@@ -267,7 +270,7 @@ public class MergeShadeModule extends XposedModule {
             // 通知管理态：在复刻区域以外的点击先只退出管理界面（保留控制中心），
             // 需要拦截窗口级 dispatchTouchEvent 才能吞掉外部触摸。
             try {
-                Method dispatch = viewCls.getDeclaredMethod("dispatchTouchEvent", MotionEvent.class);
+            Method dispatch = viewCls.getDeclaredMethod("dispatchTouchEvent", MotionEvent.class);
                 hook(dispatch).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE).intercept(chain -> {
                     try {
                         MotionEvent ev = (MotionEvent) chain.getArgs().get(0);
@@ -282,6 +285,9 @@ public class MergeShadeModule extends XposedModule {
             } catch (Throwable t) {
                 Log.w(TAG, "dispatchTouchEvent hook not available", t);
             }
+
+            // 只读记录当前是否在主面板，供我们与系统侧顶部裁剪门控组合。
+            HeaderClipTrigger.installPluginHooks(this, loader);
 
             OverlayController.get().markPluginReady();
             Log.i(TAG, "plugin hooks installed: " + PLUGIN_VIEW_CLASS);
