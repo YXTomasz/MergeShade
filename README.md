@@ -1,29 +1,27 @@
 # MergeShade（合并通知栏）
 
-小米平板 **HyperOS 4** 的 LSPosed 模块：在控制中心页面左侧的空白区域自绘一套通知列表，把「控制中心」和「通知中心」合并到同一页；同时提供一个原生 View 实现的 Miuix 风格设置 App，用于权限检测、边距测量和全部功能配置。
+小米平板 **HyperOS 4** 的 LSPosed 模块：在控制中心页面左侧的空白区域自绘一套通知列表，把「控制中心」和「通知中心」合并到同一页；
 
-- 包名：`com.yxtomasz.mergeshade`
-- 作用域：仅 `com.android.systemui`
+
+- 作用域：`com.android.systemui`
 - Xposed API：libxposed 102（`io.github.libxposed:api:102.0.0`）
 - minSdk 29 / compileSdk 36 / targetSdk 36 / Java 17
 
 ## 兼容性
 
-模块依赖小米 SystemUI 的 `MiuiNotificationListener`、HyperOS 控制中心插件 `miui.systemui.plugin` 中的 `ControlCenterWindowViewImpl`，以及 MIUI/HyperOS 的 `MiuiMultiWindowUtils.packageSupportFreeform` 等专有接口，因此仅适用于小米系统。
+模块依赖小米 SystemUI 的 `MiuiNotificationListener`、HyperOS 控制中心插件 `miui.systemui.plugin` 中的 `ControlCenterWindowViewImpl`，以及 MIUI/HyperOS 的 `MiuiMultiWindowUtils.packageSupportFreeform` 等专有接口，因此仅适用于小米HyperOS系统。
 
 | 系统 | 状态 |
 | --- | --- |
 | HyperOS 4（本机小米平板实机验证） | 可用 |
 | HyperOS 1–3 | 未测试 |
-| MIUI | 慎用（控制中心插件结构不同，可能无法工作） |
-| 非小米 / 非 HyperOS 系统 | 不可用 |
+| MIUI / 非 HyperOS 系统 | 不可用 |
 
-App「使用前准备」页会读取 `ro.mi.os.version.*` / `ro.miui.ui.version.*` 和品牌属性显示上述兼容性检测结果。
 
 ## 功能
 
 ### 控制中心通知层
-- 控制中心左侧常驻通知列表：卡片、分组折叠、组合角标、入场动画、标题栏当前时间（HH:mm，按分钟刷新）、可选通知总数、「全部清除」、历史通知入口
+- 控制中心左侧常驻通知列表：卡片、分组折叠、组合角标、入场动画、标题栏当前时间、可选通知总数、「全部清除」、历史通知入口
 - 触摸交互：滚动、越界拖动阻尼与带初速度的弹簧回弹、滑删补位、卡片拖动、长按管理菜单
 - 顶部越界下拉/回弹时，列表上方的时间标题栏（时间、可选通知总数、历史通知图标、全部清除）与列表内容一起下移、一起回弹；底部越界不动标题栏
 - 长按管理圆片（等宽等距）：
@@ -48,44 +46,29 @@ App「使用前准备」页会读取 `ro.mi.os.version.*` / `ro.miui.ui.version.
   - 初速来自手指速度或惯性滚动撞边时的瞬时速度；帧步长限制 1–16ms
 - 主设置页提供「回弹预览」：与通知列表同一套 `BounceScrollView` 和可调阻尼系数，拖动滑条立即生效，不必先重启
 
-### HyperOS / Miuix 风格 App
-- 原生 View 实现，无 Compose/Miuix 运行时依赖；按 Miuix 源码对齐交互和视觉
-- 深色：黑底 + 深灰卡片；浅色：浅灰背景 + 白色卡片；仅控件使用蓝色，状态徽章用绿/黄/红，不出现彩色正文
-- 顶部标题栏：
-  - 半透明渐变 + 毛玻璃快照模糊：内容滚到标题栏下方时，顶部完整模糊并向下渐变恢复清晰；主题色 scrim 保证标题可读
-  - 滚动联动折叠标题：大标题按 `1 − clamp(collapsedFraction × 3, 0, 1)` 淡出，完全消失后顶部居中小标题才以临界阻尼弹簧淡入/上移出现；收起沿同一路径反向返回
-- 右上角重启入口：仅显示 Android 自带圆形刷新图标（`ic_popup_sync`），无圆形底色
-  - 展开卡片为 Miuix 参考风格：大圆角、加亮描边、阴影、图标 + 标题 + 副标题，无右侧小箭头
-  - 整张卡片缩小到 70% 显示；从右上角图标位置缩放、平移、渐显展开，320ms 三次贝塞尔非线性动画；点击外部 / 返回键 / 选项时沿原路径原速反向收起
-  - 选项：重启 SystemUI / 重启系统（模块在 SystemUI 进程内处理，无需 App 端 root）
-- 权限检测页（开始使用）：
-  - 检测 LSPosed 激活、作用域勾选（通过 `ACTION_PING` 让 SystemUI 内模块回写 `module_pong_at` 验证）、HyperOS/MIUI 版本
-  - **不再申请或检测 root**；全部检测通过后底部出现「继续」
-- 边距引导页：
-  - 01 自动检测边距：无需 root，点击后按提示横/竖屏各展开一次控制中心；每识别到一个方向分别弹出「横屏边距识别成功」/「竖屏边距识别成功」Toast；两个方向完成后延迟提示并 3 秒后自动重启 SystemUI
-  - 旋转屏幕不会重置当前页面或中断检测（Activity 声明 `configChanges`）
-  - 02 导入配置文件：系统文件选择器导入 JSON
-  - 03 当前配置并开始使用：六项边距齐全后可点「开始使用」，**只进入主设置页，不再自动重启 SystemUI**
-- 主设置页：
-  - 六项边距为可编辑数字框，标题直接显示允许范围（按设备短边自适应）：左边距 `1–短边/5`、上边距 `1–短边/2`、列表顶部缩进 `0–短边×3/4`（本机短边 2136px 时为 1–427 / 1–1068 / 0–1602）
-  - 失去输入焦点或点击其他位置时自动保存；超出范围自动钳制到最小/最大值；空值或非数字恢复旧值
-  - 交互与外观：整个状态栏下滑打开控制中心（默认关闭，开启后接管整条状态栏；关闭时恢复系统原生热区）、折叠标题栏常显（默认关闭）、长按显示 APP 名（默认关闭）、底部上滑退出策略（默认开启）、越界拖动阻尼（12dp 加粗轨道 + 26dp 滑块，56dp 触控高度）、IM 头像显示方式分段选择（默认 APP 图标位置）
-  - 通知样式：显示通知总数量（默认关闭；开启后显示时间右侧的数量）、3 个可用开关 + 3 个未实现灰显开关；媒体控件样式四档：小米原生 / 安卓原生 / 基本功能（默认）/ 无元素（标题与四段选项同一排）
-  - 配置文件：导入 JSON / 导出 JSON 到系统 Download 文件夹（MediaStore，无需存储权限）
-  - 所有可修改项保存在应用私有 `files/mergeshade_config.json`
+### 自动检测边距
+- 无需 root，点击后按提示横/竖屏各展开一次控制中心；每识别到一个方向分别弹出「横屏边距识别成功」/「竖屏边距识别成功」Toast；两个方向完成后延迟提示并 3 秒后自动重启 SystemUI
+
+### 边距检测与左侧列表缩进对齐
+App 发起检测后，SystemUI 模块在面板完全展开时测量：
+
+| 项目 | 含义 |
+| --- | --- |
+| `right_margin_*` | 原生右侧控制中心卡片右边距，同时决定通知层左缘/宽度 |
+| `top_margin_*` | 通知列表顶部 Y，使通知标题中心与原生日期文本中心对齐 |
+| `list_top_inset_*` | 左侧通知列表顶部额外缩进（px，0 合法）；让第一个顶层通知块顶部对齐右侧原生第一块磁贴顶部 |
 
 ### 媒体控件通知样式（`media_control_style`）
 
 对带 `MediaStyle` 的通知读取 `MediaSession` 的歌曲/歌手/时长/播放态/专辑图及 `PlaybackState.CustomAction` 图标，播放/暂停、上一首/下一首、拖动跳转通过以 SystemUI 包名构造的 `MediaController.TransportControls` 直接控制会话；媒体通知始终排在通知列表最顶部，并独立于同 APP 的其他通知分组。
 
-| 取值 | 风格 | 表现 |
-| --- | --- | --- |
-| `0` | 小米原生 | 玻璃卡片：左上专辑封面 + 封面右下 APP 角标，大号粗体歌曲名与歌手；一行五个等宽功能键（两侧 APP 自定义键 + 上一首/播放暂停/下一首），优先加载插件内 MIUI 圆角图标；进度条为「已播放时间—圆角胶囊—总时长」，已播放/未播放用两档浅灰。 |
-| `1` | 安卓原生 | 与小米卡片相同的标题区、五按钮布局与小米传输图标；卡片背景为 MediaSession 原图铺满（优先 500×500 级原图，不显示大专辑图），左上角 12dp APP 图标独占一行；进度条为 AOSP `SquigglyProgress` 蛇形波浪 + 进度小圆点，播放时波形流动、暂停/拖动收为直线；文字、进度与自定义图标使用专辑取色派生的浅色强调色。 |
-| `2` | 基本功能 | 与普通通知同高的两行卡片，保留标题和正文；不显示时间、进度、封面、播放/上一首/下一首，仅右侧保留 APP 自定义功能键（无底色、40dp 图标、整体左移）。 |
-| `3` | 无元素 | 仍显示为普通通知，保留 APP 图标、标题与正文，可点击；不显示任何媒体控件、进度或传输按钮。 |
+| 风格 | 表现 |
+| --- | --- |
+| 小米原生 | 玻璃卡片：左上专辑封面 + 封面右下 APP 角标，大号粗体歌曲名与歌手；一行五个等宽功能键（两侧 APP 自定义键 + 上一首/播放暂停/下一首），优先加载插件内 MIUI 圆角图标；进度条为「已播放时间—圆角胶囊—总时长」，已播放/未播放用两档浅灰。 |
+| 安卓原生 | 与小米卡片相同的标题区、五按钮布局与小米传输图标；卡片背景为 MediaSession 原图铺满（优先 500×500 级原图，不显示大专辑图），左上角 12dp APP 图标独占一行；进度条为 AOSP `SquigglyProgress` 蛇形波浪 + 进度小圆点，播放时波形流动、暂停/拖动收为直线；文字、进度与自定义图标使用专辑取色派生的浅色强调色。 |
+| 基本功能 | 与普通通知同高的两行卡片，保留标题和正文；不显示时间、进度、封面、播放/上一首/下一首，仅右侧保留 APP 自定义功能键（无底色、40dp 图标、整体左移）。 |
+| 无元素 | 仍显示为普通通知，保留 APP 图标、标题与正文，可点击；不显示任何媒体控件、进度或传输按钮。 |
 
-媒体按钮带按压缩放反馈：播放/暂停切换时旧图标缩小淡出、新图标淡入放大；自定义歌词键会按 APP 资源的成对图标（如 `_open` / 无后缀）即时切换。卡片重建时沿用平滑媒体时钟，避免媒体 APP 延迟快照造成播放位置回跳；用户拖动 seek 会立即重置到所选位置。配置仅在 SystemUI 重启后生效。
 
 ### 整个状态栏下滑进入控制中心（`control_center_full_statusbar`）
 
@@ -110,22 +93,13 @@ adb shell run-as com.yxtomasz.mergeshade ls -lt files/touch_logs
 adb exec-out run-as com.yxtomasz.mergeshade cat files/touch_logs/touch_xxxx.log > touch.log
 ```
 
-### 边距检测与左侧列表缩进对齐（无需 Root）
-App 发起检测后，SystemUI 模块在面板完全展开时测量：
 
-| 项目 | 含义 |
-| --- | --- |
-| `right_margin_*` | 原生右侧控制中心卡片右边距，同时决定通知层左缘/宽度 |
-| `top_margin_*` | 通知列表顶部 Y，使通知标题中心与原生日期文本中心对齐 |
-| `list_top_inset_*` | 左侧通知列表顶部额外缩进（px，0 合法）；让第一个顶层通知块顶部对齐右侧原生第一块磁贴顶部 |
+### 配置文件
+- 所有可修改项保存在应用私有 `files/mergeshade_config.json`，可导入/导出
 
-列表缩进对齐的规则：
-- **右侧原生 `main_panel` 始终不动，代码不再调用 `main_panel.setTranslationY`。** 只写左侧通知列表的 `scrollView.topPadding`；标题栏不受影响。
-- 以完全展开态右侧原生第一块磁贴的顶部为基准，仅在右侧 `RecyclerView` 位于顶部且处于 `SCROLL_STATE_IDLE`（不在拖动/顶部回弹）时读数；同一原生顶部连续两次（间隔 260ms）一致才应用。
-- 右侧正在滚动或顶部回弹时跳过本次、稍后重试；绝不在瞬时状态计算或写入。
-- 每次展开锁定后不再反复调整；应用后若数值变化，自动把新的 `list_top_inset_*` 写回配置。
-- 旧配置的 `tile_top_margin_*` 在升级到 v4 时删除并迁移为 `list_top_inset_*=0`，由下次完全展开时自动按右侧原生实测校准；不再用旧值移动右侧。
-- 校准成功后把 `list_top_inset_calibrated_*` 置 true；之后只按配置应用（尊重 App 手动编辑），不再在滚动/顶部回弹时读取原生位置。重新运行手动/自动检测会重新校准。
+### 大饼
+- 复刻高级材质，柔光玻璃
+- 还有一些没咋用到的特殊通知样式
 
 ## 项目结构
 
@@ -223,12 +197,10 @@ adb install -r app/build/outputs/apk/debug/app-debug.apk
 | `margin_landscape_at` / `margin_portrait_at` | 最近一次横屏/竖屏边距识别成功的时间戳；App 用于逐方向 Toast 和完成判断 |
 | `rich_buttons` / `rich_reply` / `rich_progress` | 已实现的富样式开关：按钮 / 回复 / 进度条（默认 true） |
 | `rich_picture` / `rich_inbox` / `rich_messaging` | 未实现样式：图片 / Inbox / Messaging；`ConfigStore.load` 强制 false，App 开关灰显不可改并标注（未实现） |
-| `media_control_style` | 媒体控件通知样式：0=小米原生、1=安卓原生、2=基本功能（默认）、3=无元素；缺失或非法值归 2，修改后重启 SystemUI 生效。旧的 `rich_media` 不再作为开关使用并被强制关闭 |
+| `media_control_style` | 媒体控件通知样式：0=小米原生、1=安卓原生、2=基本功能（默认）、3=无元素；缺失或非法值归 2，修改后重启 SystemUI 生效。 |
 | **不写入 JSON：触摸记录按钮显示状态** | App `SharedPreferences("mergeshade_ui").getBoolean("touch_log_button_visible", false)`；切换后发 `ACTION_TOUCH_LOG_VISIBILITY` 实时生效；读取旧配置时会清理遗留的 `touch_log_enabled` 键 |
 | `version` / `app_started` / `app_started_at` / `updated_at` | 配置版本、首次启动标记与时间戳（内部字段） |
 
-**配置约定**：任何用户可改的选项/边距都必须写入上述用户配置文件（`ConfigStore`），App UI 只改 JSON；SystemUI 启动时经 `ConfigProvider`/`ConfigBridge` 读取一次并固定使用，修改后重启 SystemUI 生效（页面回弹预览/滑条为即时体验，其余重启生效）。新增选项要同步 `ConfigStore.defaults()/load()`、App 界面、`OverlayController` 启动读取及本 README 字段表。
 
 ## 参考与致谢
-- 页面越界回弹与折叠标题行为参考 [compose-miuix-ui/miuix](https://github.com/compose-miuix-ui/miuix) 的 `Overscroll.kt`、`SpringUtils.kt`、`TopAppBar.kt`（Apache-2.0），本项目用 Java 原生 View 重写，不引入 Compose/Miuix 运行时依赖。
-- 顶部重启入口和展开卡片使用 Android 框架自带 `android.R.drawable.ic_popup_sync`、`android.R.drawable.ic_lock_power_off` 图标与原生视图绘制。
+- [compose-miuix-ui/miuix](https://github.com/compose-miuix-ui/miuix) 
