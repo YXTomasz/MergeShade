@@ -67,7 +67,7 @@ App「使用前准备」页会读取 `ro.mi.os.version.*` / `ro.miui.ui.version.
   - 02 导入配置文件：系统文件选择器导入 JSON
   - 03 当前配置并开始使用：六项边距齐全后可点「开始使用」，**只进入主设置页，不再自动重启 SystemUI**
 - 主设置页：
-  - 六项边距为可编辑数字框，标题直接显示允许范围（按设备短边自适应）：左边距 `1–短边/5`、上边距 `1–短边/2`、磁贴上边距 `1–短边×3/4`（本机短边 2136px 时为 1–427 / 1–1068 / 1–1602）
+  - 六项边距为可编辑数字框，标题直接显示允许范围（按设备短边自适应）：左边距 `1–短边/5`、上边距 `1–短边/2`、列表顶部缩进 `0–短边×3/4`（本机短边 2136px 时为 1–427 / 1–1068 / 0–1602）
   - 失去输入焦点或点击其他位置时自动保存；超出范围自动钳制到最小/最大值；空值或非数字恢复旧值
   - 交互与外观：折叠标题栏常显、长按显示 APP 名、底部上滑退出策略、越界拖动阻尼（12dp 加粗轨道 + 26dp 滑块，56dp 触控高度）、IM 头像显示方式分段选择
   - 通知样式：3 个可用开关 + 4 个未实现灰显开关
@@ -82,7 +82,7 @@ App「使用前准备」页会读取 `ro.mi.os.version.*` / `ro.miui.ui.version.
 - 记录内容：
   - 每个 `MotionEvent` 的 action、pointerId、raw/x/y 坐标、压力、size、toolType、edge/flags、downTime/eventTime
   - 逐层触摸传导：`OverlayController.interceptManageTouch` → `NotificationOverlayView.dispatchTouchEvent` → 子 View / `RowTouch.onTouch` → `BounceScrollView.onInterceptTouchEvent` → `onTouchEvent` / `handleMove`
-  - 关键帧：每次拖动位移 `d`、scrollY、translationY、overTop/overBottom、overAccum、速度、弹簧位置/速度；展开/折叠动画、面板 expansion/appearance、磁贴对齐事件。连续关键帧 `BSV_MOVE` / `BSV_DRAG` / `BSV_SPRING_FRAME` / `BSV_FLING_FRAME` 统一限流到 **约 15fps（66ms 间隔）**，离散的传导层/函数激活事件仍逐条保留
+  - 关键帧：每次拖动位移 `d`、scrollY、translationY、overTop/overBottom、overAccum、速度、弹簧位置/速度；展开/折叠动画、面板 expansion/appearance、列表缩进对齐事件。连续关键帧 `BSV_MOVE` / `BSV_DRAG` / `BSV_SPRING_FRAME` / `BSV_FLING_FRAME` 统一限流到 **约 15fps（66ms 间隔）**，离散的传导层/函数激活事件仍逐条保留
   - 函数激活点：`ROW_VERTICAL_START`、`BSV_ROW_DOWN`、`BSV_OVER_START`、`BSV_SPRING_BACK`、`GROUP_TOGGLE`、`GROUP_ANIM_END` 等，并附带触摸后的 `BounceScrollView.traceState()` 状态快照
 - 日志读取：
 
@@ -91,20 +91,22 @@ adb shell run-as com.yxtomasz.mergeshade ls -lt files/touch_logs
 adb exec-out run-as com.yxtomasz.mergeshade cat files/touch_logs/touch_xxxx.log > touch.log
 ```
 
-### 边距检测与磁贴对齐（无需 Root）
+### 边距检测与左侧列表缩进对齐（无需 Root）
 App 发起检测后，SystemUI 模块在面板完全展开时测量：
 
 | 项目 | 含义 |
 | --- | --- |
 | `right_margin_*` | 原生右侧控制中心卡片右边距，同时决定通知层左缘/宽度 |
 | `top_margin_*` | 通知列表顶部 Y，使通知标题中心与原生日期文本中心对齐 |
-| `tile_top_margin_*` | 原生 `main_panel` 第一块磁贴上边距目标，对齐第一个顶层通知块顶部 |
+| `list_top_inset_*` | 左侧通知列表顶部额外缩进（px，0 合法）；让第一个顶层通知块顶部对齐右侧原生第一块磁贴顶部 |
 
-磁贴对齐稳定性处理：
-- 只在 `panelAppearance && lastExpansion >= 0.999` 的完全展开态、且同一 `baseTop` 连续两次测量一致时才应用一次 `main_panel.setTranslationY`
-- 展开动画/慢速拖拽途中不写入，避免把动画中的 `baseTop`（例如 577/601）当作静止值产生 -250px 级错误位移
-- 每次展开锁定后不再反复调整，避免回弹/展开结束后的小跳动
-- 分组通知标题存在时，使用顶层通知块顶部（稳定为 331）作为参照，而不是被标题行下推的摘要卡顶部（433）
+列表缩进对齐的规则：
+- **右侧原生 `main_panel` 始终不动，代码不再调用 `main_panel.setTranslationY`。** 只写左侧通知列表的 `scrollView.topPadding`；标题栏不受影响。
+- 以完全展开态右侧原生第一块磁贴的顶部为基准，仅在右侧 `RecyclerView` 位于顶部且处于 `SCROLL_STATE_IDLE`（不在拖动/顶部回弹）时读数；同一原生顶部连续两次（间隔 260ms）一致才应用。
+- 右侧正在滚动或顶部回弹时跳过本次、稍后重试；绝不在瞬时状态计算或写入。
+- 每次展开锁定后不再反复调整；应用后若数值变化，自动把新的 `list_top_inset_*` 写回配置。
+- 旧配置的 `tile_top_margin_*` 在升级到 v4 时删除并迁移为 `list_top_inset_*=0`，由下次完全展开时自动按右侧原生实测校准；不再用旧值移动右侧。
+- 校准成功后把 `list_top_inset_calibrated_*` 置 true；之后只按配置应用（尊重 App 手动编辑），不再在滚动/顶部回弹时读取原生位置。重新运行手动/自动检测会重新校准。
 
 ## 项目结构
 
@@ -183,7 +185,8 @@ adb install -r app/build/outputs/apk/debug/app-debug.apk
 | --- | --- |
 | `right_margin_landscape` / `right_margin_portrait` | 横/竖屏原生右侧控制中心卡片的右边距（px），同时决定通知层左缘与宽度 |
 | `top_margin_landscape` / `top_margin_portrait` | 横/竖屏通知列表顶边距（px），标题中心对齐原生日期中心 |
-| `tile_top_margin_landscape` / `tile_top_margin_portrait` | 横/竖屏原生磁贴上边距目标（px）；对齐第一个顶层通知块顶部，由 `main_panel.translationY` 实现 |
+| `list_top_inset_landscape` / `list_top_inset_portrait` | 横/竖屏左侧通知列表顶部额外缩进（px，0 合法）；只增加左侧 `scrollView.topPadding`，右侧原生磁贴保持原位。旧版 `tile_top_margin_*` 在 v4 迁移时删除并先置 0 |
+| `list_top_inset_calibrated_landscape` / `list_top_inset_calibrated_portrait` | 是否已按右侧原生磁贴实测定准；旧配置迁移为 false，下次完全展开自动校准一次并写回；App 手动编辑缩进后也置 true，不再自动覆盖 |
 | `overscroll_drag_factor` | 通知列表越界拖动阻尼系数：位移 = 手指越界距离 × 系数；默认 0.40，可调 0.20–0.80，越大越跟手。App 页面回弹使用固定 Miuix 物理，不受此值影响 |
 | `avatar_display_mode` | IM 头像显示方式：0 不显示 / 1 APP图标位置 / 2 右侧（时间下方圆角方形头像） |
 | `detect_requested` | 请求 SystemUI 检测横竖屏边距；App 发起检测时置 true，两个方向完成后模块清除 |

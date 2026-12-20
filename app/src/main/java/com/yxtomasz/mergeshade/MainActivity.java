@@ -961,11 +961,19 @@ public class MainActivity extends Activity {
     private static final String[] MARGIN_KEYS = {
             ConfigStore.KEY_LANDSCAPE, ConfigStore.KEY_PORTRAIT,
             ConfigStore.KEY_TOP_LANDSCAPE, ConfigStore.KEY_TOP_PORTRAIT,
-            ConfigStore.KEY_TILE_TOP_LANDSCAPE, ConfigStore.KEY_TILE_TOP_PORTRAIT };
+            ConfigStore.KEY_LIST_INSET_LANDSCAPE, ConfigStore.KEY_LIST_INSET_PORTRAIT };
 
     private boolean marginsComplete(JSONObject cfg) {
-        for (String k : MARGIN_KEYS) if (cfg.optInt(k, -1) <= 0) return false;
+        for (String k : MARGIN_KEYS) {
+            int min = isListInsetKey(k) ? 0 : 1;
+            if (cfg.optInt(k, -1) < min) return false;
+        }
         return true;
+    }
+
+    private boolean isListInsetKey(String key) {
+        return ConfigStore.KEY_LIST_INSET_LANDSCAPE.equals(key)
+                || ConfigStore.KEY_LIST_INSET_PORTRAIT.equals(key);
     }
 
     private String valueOrMissing(int v) {
@@ -975,15 +983,20 @@ public class MainActivity extends Activity {
     private String marginSummary(JSONObject cfg, boolean landscape) {
         int left = cfg.optInt(landscape ? ConfigStore.KEY_LANDSCAPE : ConfigStore.KEY_PORTRAIT, -1);
         int top = cfg.optInt(landscape ? ConfigStore.KEY_TOP_LANDSCAPE : ConfigStore.KEY_TOP_PORTRAIT, -1);
-        int tile = cfg.optInt(landscape ? ConfigStore.KEY_TILE_TOP_LANDSCAPE : ConfigStore.KEY_TILE_TOP_PORTRAIT, -1);
+        String insetKey = landscape ? ConfigStore.KEY_LIST_INSET_LANDSCAPE
+                : ConfigStore.KEY_LIST_INSET_PORTRAIT;
+        int inset = cfg.optInt(insetKey, -1);
+        boolean insetCalibrated = cfg.optBoolean(ConfigStore.listInsetCalibratedKey(insetKey), false);
         return (landscape ? "横屏" : "竖屏") + "　左边距 " + valueOrMissing(left)
-                + " px　上边距 " + valueOrMissing(top) + " px　磁贴上边距 " + valueOrMissing(tile) + " px";
+                + " px　上边距 " + valueOrMissing(top) + " px　列表顶部缩进 "
+                + (inset >= 0 ? String.valueOf(inset) : "--") + " px"
+                + (insetCalibrated ? "" : "（待校准）");
     }
 
     /**
      * 六项边距的合理范围（按设备短边像素自适应）：
-     * 左边距 1..短边/5；上边距 1..短边/2；磁贴上边距 1..短边*3/4。
-     * 例如本机 3200×2136 时分别为 1–427、1–1068、1–1602 px。
+     * 左边距 1..短边/5；上边距 1..短边/2；列表顶部缩进 0..短边*3/4。
+     * 例如本机 3200×2136 时分别为 1–427、1–1068、0–1602 px。
      */
     private int marginMaxFor(String key) {
         DisplayMetrics dm = getResources().getDisplayMetrics();
@@ -998,21 +1011,22 @@ public class MainActivity extends Activity {
     }
 
     private void addMarginEditors(LinearLayout card, JSONObject cfg, String direction,
-                                  String keyLeft, String keyTop, String keyTile) {
+                                  String keyLeft, String keyTop, String keyListInset) {
         TextView dir = UiKit.tv(this, direction, 13f, UiKit.SUB, true);
         dir.setPadding(0, UiKit.dp(this, 12), 0, UiKit.dp(this, 2));
         card.addView(dir);
         addMarginField(card, "左边距", keyLeft, cfg);
         addMarginField(card, "上边距", keyTop, cfg);
-        addMarginField(card, "磁贴上边距", keyTile, cfg);
+        addMarginField(card, "列表顶部缩进", keyListInset, cfg);
     }
 
     private void addMarginField(LinearLayout card, String label, String key, JSONObject cfg) {
         int value = cfg.optInt(key, -1);
         int max = marginMaxFor(key);
-        TextView t = UiKit.tv(this, label + " (1–" + max + " px)", 15f, UiKit.TEXT, true);
+        int min = isListInsetKey(key) ? 0 : 1;
+        TextView t = UiKit.tv(this, label + " (" + min + "–" + max + " px)", 15f, UiKit.TEXT, true);
         EditText input = new EditText(this);
-        input.setText(value > 0 ? String.valueOf(value) : "");
+        input.setText(value >= min ? String.valueOf(value) : "");
         input.setHint("--");
         input.setInputType(InputType.TYPE_CLASS_NUMBER);
         input.setFilters(new InputFilter[]{ new InputFilter.LengthFilter(5) });
@@ -1052,6 +1066,8 @@ public class MainActivity extends Activity {
         String raw = input.getText().toString().trim();
         JSONObject cfg = ConfigStore.load(this);
         int old = cfg.optInt(key, -1);
+        int min = isListInsetKey(key) ? 0 : 1;
+        int max = marginMaxFor(key);
         int rawValue = -1;
         boolean valid = false;
         try {
@@ -1061,28 +1077,30 @@ public class MainActivity extends Activity {
         }
         if (!valid) {
             if (raw.length() > 0) {
-                Toast.makeText(this, "请输入 1–99999 之间的整数像素值", Toast.LENGTH_SHORT).show();
+                Toast.makeText(this, "请输入 " + min + "–" + max + " 之间的整数像素值",
+                        Toast.LENGTH_SHORT).show();
             }
-            input.setText(old > 0 ? String.valueOf(old) : "");
+            input.setText(old >= min ? String.valueOf(old) : "");
             return;
         }
-        int max = marginMaxFor(key);
-        int value = Math.max(1, Math.min(max, rawValue));
+        int value = Math.max(min, Math.min(max, rawValue));
         if (value != rawValue) {
-            Toast.makeText(this, "超出允许范围，已调整为 " + value + "（1–" + max + " px）",
+            Toast.makeText(this, "超出允许范围，已调整为 " + value + "（" + min + "–" + max + " px）",
                     Toast.LENGTH_SHORT).show();
         }
         if (value != old) {
             try {
                 cfg.put(key, value);
+                String calibratedKey = ConfigStore.listInsetCalibratedKey(key);
+                if (calibratedKey != null) cfg.put(calibratedKey, true);
                 if (!ConfigStore.save(this, cfg)) {
                     Toast.makeText(this, "保存失败，请重试", Toast.LENGTH_SHORT).show();
-                    input.setText(old > 0 ? String.valueOf(old) : "");
+                    input.setText(old >= min ? String.valueOf(old) : "");
                     return;
                 }
             } catch (Throwable t) {
                 Toast.makeText(this, "保存失败：" + t.getMessage(), Toast.LENGTH_SHORT).show();
-                input.setText(old > 0 ? String.valueOf(old) : "");
+                input.setText(old >= min ? String.valueOf(old) : "");
                 return;
             }
         }
@@ -1099,7 +1117,7 @@ public class MainActivity extends Activity {
         try {
             JSONObject c = ConfigStore.load(this);
             // 不把已有边距清成 -1：SystemUI 控制中心首次 attach 时若读到 -1，会按 fallback 布局
-            // 测量并保存错误的磁贴上边距。已有值保留，模块内部会重新记录两个方向。
+            // 测量并保存错误的列表顶部缩进。已有值保留，模块内部会重新记录两个方向。
             c.put(ConfigStore.KEY_DETECT_REQUESTED, true);
             ConfigStore.save(this, c);
             Intent d = new Intent(ConfigBridge.ACTION_DETECT);
@@ -1186,7 +1204,9 @@ public class MainActivity extends Activity {
                 String k = it.next();
                 if ("version".equals(k) || "app_started".equals(k) || "app_started_at".equals(k)
                         || "detect_requested".equals(k) || "guide_completed".equals(k)
-                        || "module_pong_at".equals(k) || "updated_at".equals(k)) continue;
+                        || "module_pong_at".equals(k) || "updated_at".equals(k)
+                        || ConfigStore.LEGACY_KEY_TILE_TOP_LANDSCAPE.equals(k)
+                        || ConfigStore.LEGACY_KEY_TILE_TOP_PORTRAIT.equals(k)) continue;
                 cfg.put(k, imported.opt(k));
             }
             cfg.put(ConfigStore.KEY_DETECT_REQUESTED, false);
@@ -1226,9 +1246,9 @@ public class MainActivity extends Activity {
         content.addView(UiKit.sectionLabel(this, "控制中心与边距"));
         LinearLayout marginCard = UiKit.card(this);
         addMarginEditors(marginCard, cfg, "横屏", ConfigStore.KEY_LANDSCAPE,
-                ConfigStore.KEY_TOP_LANDSCAPE, ConfigStore.KEY_TILE_TOP_LANDSCAPE);
+                ConfigStore.KEY_TOP_LANDSCAPE, ConfigStore.KEY_LIST_INSET_LANDSCAPE);
         addMarginEditors(marginCard, cfg, "竖屏", ConfigStore.KEY_PORTRAIT,
-                ConfigStore.KEY_TOP_PORTRAIT, ConfigStore.KEY_TILE_TOP_PORTRAIT);
+                ConfigStore.KEY_TOP_PORTRAIT, ConfigStore.KEY_LIST_INSET_PORTRAIT);
 
         TextView manualTrail = UiKit.tv(this, "开始", 14f, UiKit.SUB, true);
         LinearLayout manualRow = UiKit.row(this, null, "手动检测边距",

@@ -55,8 +55,8 @@ final class ConfigBridge {
         }
     }
 
-    /** 一次写入某个方向（横/竖）的 left/right margin + top margin + 磁贴上边距。 */
-    static boolean saveMargins(Context ctx, boolean landscape, int left, int top, int tileTop,
+    /** 一次写入某个方向（横/竖）的 left/right margin + top margin + 左侧列表顶部 inset。 */
+    static boolean saveMargins(Context ctx, boolean landscape, int left, int top, int listInset,
                                boolean clearDetect) {
         if (ctx == null) return false;
         try {
@@ -64,13 +64,29 @@ final class ConfigBridge {
             in.putBoolean("landscape", landscape);
             in.putInt("left", left);
             in.putInt("top", top);
-            in.putInt("tile_top", tileTop);
+            in.putInt("list_inset", listInset);
             in.putBoolean("clear_detect", clearDetect);
             Bundle out = appCtx(ctx).getContentResolver()
                     .call(URI, "set_margins", null, in);
             return out != null && out.getBoolean("ok", false);
         } catch (Throwable t) {
             Log.w(TAG, "save margins failed: " + t);
+            return false;
+        }
+    }
+
+    /** 只保存右侧实测后得到的左侧通知列表顶部额外缩进（不会触碰右侧原生磁贴）。 */
+    static boolean saveListInset(Context ctx, boolean landscape, int inset) {
+        if (ctx == null || inset < 0) return false;
+        try {
+            Bundle in = new Bundle();
+            in.putBoolean("landscape", landscape);
+            in.putInt("inset", inset);
+            Bundle out = appCtx(ctx).getContentResolver()
+                    .call(URI, "set_list_inset", null, in);
+            return out != null && out.getBoolean("ok", false);
+        } catch (Throwable t) {
+            Log.w(TAG, "save list inset failed: " + t);
             return false;
         }
     }

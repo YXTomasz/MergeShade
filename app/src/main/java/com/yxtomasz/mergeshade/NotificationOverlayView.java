@@ -402,7 +402,8 @@ public final class NotificationOverlayView extends FrameLayout {
 
     /**
      * 通知列表里第一张可见通知卡片（分组摘要卡或展开后的第一条通知卡）的上边缘窗口 Y。
-     * 用于横/竖屏「磁贴上边距」检测：右侧控制中心第一块磁贴的上边距对齐到这里。
+     * 保留用于调试记录真正第一张通知卡片的顶部；对齐基准改为左侧第一个顶层通知块
+     * （getFirstCardTopContentWindowY）；右侧原生磁贴不再移动。
      */
     int getFirstNotificationTopWindowY() {
         if (listContainer == null) return -1;
@@ -442,8 +443,20 @@ public final class NotificationOverlayView extends FrameLayout {
     }
 
     void setListTopPadding(int px) {
-        scrollView.setPadding(scrollView.getPaddingLeft(), Math.max(0, px),
+        int top = Math.max(0, px);
+        if (scrollView.getPaddingTop() == top) return;
+        scrollView.setPadding(scrollView.getPaddingLeft(), top,
                 scrollView.getPaddingRight(), scrollView.getPaddingBottom());
+    }
+
+    /** 通知列表顶部相对基础 2dp padding 的额外缩进（px），不移动标题栏、更不移动右侧原生控制中心。 */
+    int getListTopInset() {
+        return Math.max(0, getListTopPadding() - dp(2));
+    }
+
+    /** 只调整列表内部的上方留白，使左侧第一个顶层通知块对齐右侧原生第一块磁贴。 */
+    void setListTopInset(int inset) {
+        setListTopPadding(dp(2) + Math.max(0, inset));
     }
 
     // ---------------------------------------------------------------- 面板展开/收起动画

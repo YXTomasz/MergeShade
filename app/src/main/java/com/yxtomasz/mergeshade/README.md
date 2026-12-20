@@ -5,7 +5,7 @@
 ## 挂载、控制与配置桥
 - `MergeShadeModule.java` — Xposed 入口（libxposed 102）；Hook `MiuiNotificationListener` 数据源与 `ControlCenterWindowViewImpl` 生命周期，监视插件 ClassLoader；监听器连接时提前注册 PING/重启广播接收器，使 SystemUI 重启后无需先展开控制中心即可进行权限检测。
 - `OverlayController.java` — 把通知层挂进控制中心窗口左侧；窗口尺寸/方向变化时更新布局；启动时经 ConfigBridge 读取并固定配置；执行独立横/竖屏边距检测（无 Root）；每个方向完成后写入时间戳；以稳定锚点（第一个顶层通知块）和连续两次一致的 `baseTop` 计算一次 `main_panel.translationY`，并处理广播：请求检测、重启 SystemUI、PING 回写、重启系统。
-- `ConfigBridge.java` — SystemUI 侧配置访问与广播 action 定义（请求检测 / 重启 SystemUI / PING / 重启系统）；`saveMargins` 经 Provider 写入左右、顶边距和磁贴上边距。
+- `ConfigBridge.java` — SystemUI 侧配置访问与广播 action 定义（请求检测 / 重启 SystemUI / PING / 重启系统）；`saveMargins` 经 Provider 写入左右、顶边距和左侧列表顶部缩进；`saveListInset` 单独保存自动校准后的缩进。
 - `ConfigProvider.java` — authority `com.yxtomasz.mergeshade.config` 的 ContentProvider：get_config、set_margins（同时写 `margin_landscape_at` / `margin_portrait_at` 成功时间戳）、mark_module_pong 等。
 - `ConfigStore.java` — App 进程内配置读写（`files/mergeshade_config.json`）：默认值、合并加载、临时文件 + 原子替换（失败回退直接写）；强制关闭未实现的富样式键（`rich_picture` / `rich_media` / `rich_inbox` / `rich_messaging`）。
 
