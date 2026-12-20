@@ -7,6 +7,7 @@ import android.content.Context;
 import android.content.res.Configuration;
 import android.graphics.Bitmap;
 import android.graphics.Color;
+import android.graphics.Outline;
 import android.graphics.Rect;
 import android.graphics.Typeface;
 import android.graphics.drawable.BitmapDrawable;
@@ -37,6 +38,7 @@ import android.view.View;
 import android.view.ViewConfiguration;
 import android.view.ViewGroup;
 import android.view.ViewParent;
+import android.view.ViewOutlineProvider;
 import android.view.ViewTreeObserver;
 import android.view.WindowManager;
 import android.view.animation.AccelerateInterpolator;
@@ -1545,7 +1547,7 @@ public final class NotificationOverlayView extends FrameLayout {
 
         TextView badge = new TextView(ctx);
         badge.setText(String.valueOf(group.size()));
-        badge.setTextColor(0xFF1B1E29);
+        badge.setTextColor(0xFF4A4D52);
         badge.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10);
         badge.setTypeface(Typeface.DEFAULT_BOLD);
         badge.setGravity(Gravity.CENTER);
@@ -1553,12 +1555,17 @@ public final class NotificationOverlayView extends FrameLayout {
         badgeBg.setShape(GradientDrawable.OVAL);
         badgeBg.setColor(0xF2FFFFFF);
         badge.setBackground(badgeBg);
-        // 角标：18dp 圆圈，整体向右上偏移（负 margin），使小圆圈有部分在圆角矩形之外
-        FrameLayout.LayoutParams blp = new FrameLayout.LayoutParams(dp(18), dp(18));
+        // 角标：18dp 圆圈，整体向右上偏移（负 margin），使小圆圈有部分在圆角矩形之外。
+        // 再从原位置向图标内侧（左下方向）各移半径的一半，让角标更贴近图标。
+        int badgeSize = dp(18);
+        int badgeRadius = badgeSize / 2;
+        int inward = badgeRadius / 2;
+        FrameLayout.LayoutParams blp = new FrameLayout.LayoutParams(badgeSize, badgeSize);
         blp.gravity = Gravity.TOP | Gravity.END;
-        blp.topMargin = -dp(9);
-        blp.rightMargin = -dp(9);
+        blp.topMargin = -badgeRadius + inward;
+        blp.rightMargin = -badgeRadius + inward;
         iconWrap.addView(badge, blp);
+        applyOvalBadgeShadow(badge, dpF(2.5f));
         // 图标容器允许角标溢出右上方（容器本身 40x40 与图标区域一致）
         LinearLayout.LayoutParams iwlp = new LinearLayout.LayoutParams(dp(40), dp(40));
         card.addView(iconWrap, iwlp);
@@ -1582,6 +1589,45 @@ public final class NotificationOverlayView extends FrameLayout {
         }
         card.addView(texts, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         return card;
+    }
+
+    /** 折叠通知数量角标：保留白色圆形轮廓，并用 View elevation 产生系统投影。 */
+    private void applyOvalBadgeShadow(View badge, float elevation) {
+        badge.setOutlineProvider(new ViewOutlineProvider() {
+            @Override
+            public void getOutline(View view, Outline outline) {
+                outline.setOval(0, 0, view.getWidth(), view.getHeight());
+            }
+        });
+        badge.setElevation(elevation);
+    }
+
+    /**
+     * IM 右下角 APP 角标：不再画固定白圆底，阴影轮廓直接跟随 APP 图标 Drawable 自身的形状；
+     * 若图标无法提供 Outline（如普通位图），用接近原生自适应图标的圆角方形兜底。
+     */
+    private void applyAppIconBadgeShadow(ImageView badge, float elevation) {
+        badge.setOutlineProvider(new ViewOutlineProvider() {
+            @Override
+            public void getOutline(View view, Outline outline) {
+                Drawable d = badge.getDrawable();
+                if (d != null) {
+                    try {
+                        d.getOutline(outline);
+                        if (!outline.isEmpty()) return;
+                    } catch (Throwable ignored) {
+                    }
+                }
+                int w = view.getWidth();
+                int h = view.getHeight();
+                if (w > 0 && h > 0) {
+                    outline.setRoundRect(0, 0, w, h, Math.min(w, h) * 0.24f);
+                } else {
+                    outline.setEmpty();
+                }
+            }
+        });
+        badge.setElevation(elevation);
     }
 
     private CharSequence buildSummaryLine(DataStore.Item it) {
@@ -2471,16 +2517,15 @@ public final class NotificationOverlayView extends FrameLayout {
 
         ImageView badge = new ImageView(ctx);
         if (item.icon != null) badge.setImageDrawable(item.icon);
-        badge.setScaleType(ImageView.ScaleType.CENTER_INSIDE);
-        GradientDrawable bbg = new GradientDrawable();
-        bbg.setShape(GradientDrawable.OVAL);
-        bbg.setColor(0xF2FFFFFF);
-        bbg.setStroke(Math.max(1, dp(1)), 0x40FFFFFF);
-        badge.setBackground(bbg);
-        badge.setPadding(dp(2), dp(2), dp(2), dp(2));
+        // 直接显示 APP 图标原本的形状（圆形/圆角方形等由图标自身遮罩决定），
+        // 不再额外套白色圆底和描边。
+        badge.setScaleType(ImageView.ScaleType.FIT_CENTER);
+        badge.setBackground(null);
+        badge.setPadding(0, 0, 0, 0);
         FrameLayout.LayoutParams blp = new FrameLayout.LayoutParams(dp(20), dp(20));
         blp.gravity = Gravity.END | Gravity.BOTTOM;
         box.addView(badge, blp);
+        applyAppIconBadgeShadow(badge, dpF(2.5f));
         return box;
     }
 
