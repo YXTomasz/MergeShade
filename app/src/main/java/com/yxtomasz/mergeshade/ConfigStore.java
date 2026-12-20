@@ -23,8 +23,11 @@ import java.nio.charset.StandardCharsets;
  *                             清除该标记并自动重启 SystemUI，启动时读取固定值）
  *   right_margin_landscape    横屏时右侧控制中心卡片的右边距（px），-1 未记录
  *   right_margin_portrait     竖屏时同上，-1 未记录
- *   tile_top_margin_portrait  竖屏磁贴上边距（px）= 通知列表第一个通知上边缘窗口 Y，-1 未记录
- *   tile_top_margin_landscape 横屏同上
+ *   list_top_inset_portrait   竖屏通知列表顶部额外缩进（px，0 合法）；只增加左侧列表内部
+ *                             scrollView.topPadding，右侧原生磁贴保持原位
+ *   list_top_inset_landscape  横屏同上
+ *   旧版 tile_top_margin_* 是“把右侧原生 main_panel 平移到左侧测量值”的绝对值；
+ *   v4 起迁移为 0 并删除，绝不再用它移动右侧。
  *   updated_at                最近一次由控制中心写入的时间
  *
  * 后续若做自定义 UI，直接读写这个 JSON 即可。
@@ -37,9 +40,15 @@ final class ConfigStore {
     static final String KEY_PORTRAIT = "right_margin_portrait";
     static final String KEY_TOP_LANDSCAPE = "top_margin_landscape";
     static final String KEY_TOP_PORTRAIT = "top_margin_portrait";
-    /** 磁贴（右侧控制中心 main_panel 第一块磁贴）上边距：对齐通知列表第一个通知上边缘，横竖屏分开。 */
-    static final String KEY_TILE_TOP_LANDSCAPE = "tile_top_margin_landscape";
-    static final String KEY_TILE_TOP_PORTRAIT = "tile_top_margin_portrait";
+    /** 通知列表内部顶部额外缩进（px）：让左侧第一个通知块对齐右侧原生第一块磁贴，横竖屏分开。 */
+    static final String KEY_LIST_INSET_LANDSCAPE = "list_top_inset_landscape";
+    static final String KEY_LIST_INSET_PORTRAIT = "list_top_inset_portrait";
+    /** 是否已按右侧原生磁贴实测定准；false 时只在下次完全展开校准一次，之后尊重用户手动编辑。 */
+    static final String KEY_LIST_INSET_CALIBRATED_LANDSCAPE = "list_top_inset_calibrated_landscape";
+    static final String KEY_LIST_INSET_CALIBRATED_PORTRAIT = "list_top_inset_calibrated_portrait";
+    /** v3 及更早的旧字段：仅用于迁移清理，绝不再读取/应用。 */
+    static final String LEGACY_KEY_TILE_TOP_LANDSCAPE = "tile_top_margin_landscape";
+    static final String LEGACY_KEY_TILE_TOP_PORTRAIT = "tile_top_margin_portrait";
     static final String KEY_DETECT_REQUESTED = "detect_requested";
     /** 折叠通知：是否始终显示折叠标题栏（true=现在效果；false=仅展开时显示，同原生）。 */
     static final String KEY_SHOW_GROUP_HEADER_ALWAYS = "show_group_header_always";
@@ -73,7 +82,7 @@ final class ConfigStore {
     static final String KEY_RICH_PROGRESS = "rich_progress";
     static final String KEY_RICH_INBOX = "rich_inbox";
     static final String KEY_RICH_MESSAGING = "rich_messaging";
-    static final int VERSION = 3;
+    static final int VERSION = 4;
 
     private ConfigStore() {
     }
@@ -110,8 +119,10 @@ final class ConfigStore {
             o.put(KEY_PORTRAIT, -1);
             o.put(KEY_TOP_LANDSCAPE, -1);
             o.put(KEY_TOP_PORTRAIT, -1);
-            o.put(KEY_TILE_TOP_LANDSCAPE, -1);
-            o.put(KEY_TILE_TOP_PORTRAIT, -1);
+            o.put(KEY_LIST_INSET_LANDSCAPE, -1);
+            o.put(KEY_LIST_INSET_PORTRAIT, -1);
+            o.put(KEY_LIST_INSET_CALIBRATED_LANDSCAPE, false);
+            o.put(KEY_LIST_INSET_CALIBRATED_PORTRAIT, false);
         } catch (Throwable ignored) {
         }
         return o;
@@ -136,12 +147,32 @@ final class ConfigStore {
             if (!o.has("version")) o.put("version", 1);
             if (!o.has("app_started")) o.put("app_started", false);
             if (!o.has(KEY_DETECT_REQUESTED)) o.put(KEY_DETECT_REQUESTED, false);
+            int loadedVersion = o.optInt("version", 1);
+            boolean legacyTileAlignment = loadedVersion < VERSION
+                    || o.has(LEGACY_KEY_TILE_TOP_LANDSCAPE)
+                    || o.has(LEGACY_KEY_TILE_TOP_PORTRAIT);
             if (!o.has(KEY_LANDSCAPE)) o.put(KEY_LANDSCAPE, -1);
             if (!o.has(KEY_PORTRAIT)) o.put(KEY_PORTRAIT, -1);
             if (!o.has(KEY_TOP_LANDSCAPE)) o.put(KEY_TOP_LANDSCAPE, -1);
             if (!o.has(KEY_TOP_PORTRAIT)) o.put(KEY_TOP_PORTRAIT, -1);
-            if (!o.has(KEY_TILE_TOP_LANDSCAPE)) o.put(KEY_TILE_TOP_LANDSCAPE, -1);
-            if (!o.has(KEY_TILE_TOP_PORTRAIT)) o.put(KEY_TILE_TOP_PORTRAIT, -1);
+            boolean hadListInset = o.has(KEY_LIST_INSET_LANDSCAPE) || o.has(KEY_LIST_INSET_PORTRAIT);
+            if (!o.has(KEY_LIST_INSET_LANDSCAPE)) {
+                // 旧用户不必重跑引导：先给 0，模块下次完全展开时按原生右侧实测并自动写入正确 inset。
+                o.put(KEY_LIST_INSET_LANDSCAPE, legacyTileAlignment ? 0 : -1);
+            }
+            if (!o.has(KEY_LIST_INSET_PORTRAIT)) {
+                o.put(KEY_LIST_INSET_PORTRAIT, legacyTileAlignment ? 0 : -1);
+            }
+            if (!o.has(KEY_LIST_INSET_CALIBRATED_LANDSCAPE)) {
+                o.put(KEY_LIST_INSET_CALIBRATED_LANDSCAPE, !legacyTileAlignment && hadListInset);
+            }
+            if (!o.has(KEY_LIST_INSET_CALIBRATED_PORTRAIT)) {
+                o.put(KEY_LIST_INSET_CALIBRATED_PORTRAIT, !legacyTileAlignment && hadListInset);
+            }
+            // 清掉旧语义的字段，防止导出/导入或旧逻辑再次把右侧原生磁贴当作可平移对象。
+            o.remove(LEGACY_KEY_TILE_TOP_LANDSCAPE);
+            o.remove(LEGACY_KEY_TILE_TOP_PORTRAIT);
+            o.put("version", VERSION);
             if (!o.has(KEY_SHOW_GROUP_HEADER_ALWAYS)) o.put(KEY_SHOW_GROUP_HEADER_ALWAYS, true);
             if (!o.has(KEY_SHOW_APP_NAME_ON_LONG_PRESS)) o.put(KEY_SHOW_APP_NAME_ON_LONG_PRESS, true);
             if (!o.has(KEY_BOTTOM_EXIT_ONLY_AT_BOTTOM)) o.put(KEY_BOTTOM_EXIT_ONLY_AT_BOTTOM, true);
@@ -172,6 +203,16 @@ final class ConfigStore {
         } catch (Throwable ignored) {
         }
         return o;
+    }
+
+    static String listInsetCalibratedKey(String insetKey) {
+        if (KEY_LIST_INSET_LANDSCAPE.equals(insetKey)) {
+            return KEY_LIST_INSET_CALIBRATED_LANDSCAPE;
+        }
+        if (KEY_LIST_INSET_PORTRAIT.equals(insetKey)) {
+            return KEY_LIST_INSET_CALIBRATED_PORTRAIT;
+        }
+        return null;
     }
 
     static synchronized boolean save(Context ctx, JSONObject o) {

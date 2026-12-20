@@ -16,6 +16,7 @@ import java.nio.charset.StandardCharsets;
  * 给 SystemUI 进程（控制中心通知层）提供配置读写通道：
  *   call("get_config")                      -> Bundle{ json, ok }
  *   call("set_right_margin", null, extras)  extras: boolean landscape, int margin -> Bundle{ ok }
+ *   call("set_list_inset", null, extras)    extras: boolean landscape, int inset -> Bundle{ ok }
  *   call("clear_detect_request")            清除 detect_requested 标记 -> Bundle{ ok }
  *
  * 配置最终落在 App 自己的 data 文件（ConfigStore），所以即使 SystemUI 进程
@@ -52,17 +53,35 @@ public class ConfigProvider extends ContentProvider {
                 boolean landscape = extras != null && extras.getBoolean("landscape", false);
                 int left = extras != null ? extras.getInt("left", -1) : -1;
                 int top = extras != null ? extras.getInt("top", -1) : -1;
-                int tileTop = extras != null ? extras.getInt("tile_top", -1) : -1;
+                int listInset = extras != null ? extras.getInt("list_inset", -1) : -1;
                 boolean clearDetect = extras != null && extras.getBoolean("clear_detect", false);
                 JSONObject o = ConfigStore.load(ctx);
                 if (left > 0) o.put(landscape ? ConfigStore.KEY_LANDSCAPE : ConfigStore.KEY_PORTRAIT, left);
                 if (top > 0) o.put(landscape ? ConfigStore.KEY_TOP_LANDSCAPE : ConfigStore.KEY_TOP_PORTRAIT, top);
-                if (tileTop > 0) {
-                    o.put(landscape ? ConfigStore.KEY_TILE_TOP_LANDSCAPE : ConfigStore.KEY_TILE_TOP_PORTRAIT, tileTop);
+                if (listInset >= 0) {
+                    o.put(landscape ? ConfigStore.KEY_LIST_INSET_LANDSCAPE
+                            : ConfigStore.KEY_LIST_INSET_PORTRAIT, listInset);
+                    o.put(landscape ? ConfigStore.KEY_LIST_INSET_CALIBRATED_LANDSCAPE
+                            : ConfigStore.KEY_LIST_INSET_CALIBRATED_PORTRAIT, true);
                 }
                 if (clearDetect) o.put(ConfigStore.KEY_DETECT_REQUESTED, false);
                 o.put(landscape ? ConfigStore.KEY_MARGIN_LANDSCAPE_AT
                         : ConfigStore.KEY_MARGIN_PORTRAIT_AT, System.currentTimeMillis());
+                o.put("version", ConfigStore.VERSION);
+                o.put("updated_at", System.currentTimeMillis());
+                out.putBoolean("ok", ConfigStore.save(ctx, o));
+            } else if ("set_list_inset".equals(method)) {
+                boolean landscape = extras != null && extras.getBoolean("landscape", false);
+                int inset = extras != null ? extras.getInt("inset", -1) : -1;
+                if (inset < 0) {
+                    out.putBoolean("ok", false);
+                    return out;
+                }
+                JSONObject o = ConfigStore.load(ctx);
+                o.put(landscape ? ConfigStore.KEY_LIST_INSET_LANDSCAPE
+                        : ConfigStore.KEY_LIST_INSET_PORTRAIT, inset);
+                o.put(landscape ? ConfigStore.KEY_LIST_INSET_CALIBRATED_LANDSCAPE
+                        : ConfigStore.KEY_LIST_INSET_CALIBRATED_PORTRAIT, true);
                 o.put("version", ConfigStore.VERSION);
                 o.put("updated_at", System.currentTimeMillis());
                 out.putBoolean("ok", ConfigStore.save(ctx, o));
