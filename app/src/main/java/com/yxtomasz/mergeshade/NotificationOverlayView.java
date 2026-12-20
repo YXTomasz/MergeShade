@@ -102,6 +102,9 @@ public final class NotificationOverlayView extends FrameLayout {
         /** 点击/上滑列表下方空白区域：请求收起控制中心。 */
         void onCollapseRequested();
 
+        /** 在短列表下方空白区域起手向右滑：进入原生通知中心。 */
+        void onSwitchToNotificationCenterRequested();
+
         /** 管理菜单关闭后需要重建列表。 */
         void onRefreshRequested();
     }
@@ -2784,13 +2787,17 @@ public final class NotificationOverlayView extends FrameLayout {
      *  - 卡片的点按/长按/滑删、摘要展开、管理态等都在子视图里正常处理；
      *  - 纵向拖动（不管起始在卡片、标题栏还是间隙；不管列表能否滚动、是否在边界）由 scrollView
      *    自己处理（滚动/越界/回弹），完全不传给原生控制中心；
-     *  - 在底部越界拉过阈值或快速上甩松手 → 收起控制中心。
+     *  - 在底部越界拉过阈值或快速上甩松手 → 收起控制中心；
+     *  - 短列表下方真实空白区域：单击 → 收起控制中心；向右滑 → 调用原生 ShadeSwitchController
+     *    进入通知中心。只观察从空白区域起手的手势，命中通知卡片的横向滑删不走这里。
      * 这里不再做任何“方向/阶段判断”，全部交给子视图和 scrollView（和原生一样，别人只做自己的事）。
      */
     @Override
     public boolean dispatchTouchEvent(MotionEvent ev) {
         if (ev == null) return false;
         int action = ev.getActionMasked();
+        float rawX = ev.getRawX();
+        float rawY = ev.getRawY();
         TouchTrace.ev("OVERLAY_DISPATCH", TouchTrace.motion(ev) + " managing=" + isManaging()
                 + " suppressBottomExit=" + suppressBottomExitForGesture);
         if (isManaging()) {
@@ -2802,8 +2809,42 @@ public final class NotificationOverlayView extends FrameLayout {
             }
             return r;
         }
+
         if (action == MotionEvent.ACTION_DOWN) {
-            if (!containsRawPoint(ev.getRawX(), ev.getRawY())) return false;
+            blankRightSwipeCaptured = false;
+            blankGestureCandidate = false;
+            blankMaxDx = 0f;
+        }
+
+        // 已经从短列表下方空白区识别到「向右滑」：整段手势由这里消费，松手时调用原生切换。
+        if (blankRightSwipeCaptured) {
+            if (action == MotionEvent.ACTION_MOVE) {
+                blankMaxDx = Math.max(blankMaxDx, rawX - blankDownX);
+                return true;
+            }
+            if (action == MotionEvent.ACTION_UP) {
+                float dx = rawX - blankDownX;
+                boolean commit = blankMaxDx > blankTouchSlop && dx > 0f;
+                blankRightSwipeCaptured = false;
+                suppressBottomExitForGesture = false;
+                if (commit) {
+                    TouchTrace.ev("BLANK_SWIPE_RIGHT", "dx=" + TouchTrace.fmt(dx)
+                            + " maxDx=" + TouchTrace.fmt(blankMaxDx));
+                    listener.onSwitchToNotificationCenterRequested();
+                }
+                return true;
+            }
+            if (action == MotionEvent.ACTION_CANCEL) {
+                blankRightSwipeCaptured = false;
+                suppressBottomExitForGesture = false;
+                return true;
+            }
+            return true;
+        }
+
+        boolean blankTapCandidate = false;
+        if (action == MotionEvent.ACTION_DOWN) {
+            if (!containsRawPoint(rawX, rawY)) return false;
             releaseGVt();
             gVt = VelocityTracker.obtain();
             gVt.addMovement(ev);
@@ -2811,9 +2852,42 @@ public final class NotificationOverlayView extends FrameLayout {
             // 则这一次手势即使滑到最底部并继续越界，也不触发退出；下一次新手势再重新判定。
             suppressBottomExitForGesture = bottomExitOnlyAtBottom
                     && scrollView.canScrollVertically(1);
+            blankTouchSlop = ViewConfiguration.get(getContext()).getScaledTouchSlop();
+            blankDownX = rawX;
+            blankDownY = rawY;
+            blankGestureCandidate = isShortListBlankArea(rawY);
         } else if (gVt != null) {
             gVt.addMovement(ev);
         }
+
+        if (action == MotionEvent.ACTION_MOVE && blankGestureCandidate) {
+            float dx = rawX - blankDownX;
+            float dy = rawY - blankDownY;
+            if (dx > blankTouchSlop && dx > Math.abs(dy) * 1.2f
+                    && Math.abs(dy) <= blankTouchSlop) {
+                blankGestureCandidate = false;
+                blankRightSwipeCaptured = true;
+                blankMaxDx = dx;
+                suppressBottomExitForGesture = false;
+                TouchTrace.ev("BLANK_SWIPE_RIGHT_START", "dx=" + TouchTrace.fmt(dx)
+                        + " dy=" + TouchTrace.fmt(dy));
+                cancelSuperTouch(ev);
+                releaseGVt();
+                return true;
+            }
+            if (Math.abs(dx) > blankTouchSlop || Math.abs(dy) > blankTouchSlop) {
+                blankGestureCandidate = false;
+            }
+        } else if (action == MotionEvent.ACTION_UP && blankGestureCandidate) {
+            float dx = rawX - blankDownX;
+            float dy = rawY - blankDownY;
+            blankTapCandidate = Math.abs(dx) <= blankTouchSlop
+                    && Math.abs(dy) <= blankTouchSlop;
+            blankGestureCandidate = false;
+        } else if (action == MotionEvent.ACTION_CANCEL) {
+            blankGestureCandidate = false;
+        }
+
         boolean handled = super.dispatchTouchEvent(ev);
         TouchTrace.ev("OVERLAY_DISPATCH_RETURN", TouchTrace.motion(ev) + " handled=" + handled
                 + " managing=false gVt=" + (gVt != null) + " over=" + TouchTrace.fmt(scrollView.getOverScroll()));
@@ -2836,13 +2910,54 @@ public final class NotificationOverlayView extends FrameLayout {
                             + " allowed=" + allowed + " onlyAtBottom=" + bottomExitOnlyAtBottom);
                     if (dismiss && allowed) listener.onCollapseRequested();
                 }
+                if (blankTapCandidate) {
+                    TouchTrace.ev("BLANK_TAP", "collapse requested");
+                    listener.onCollapseRequested();
+                }
             }
             suppressBottomExitForGesture = false;
         }
         return handled;
     }
 
+    /**
+     * 短列表下方、无任何通知内容的空白区域：
+     * - 列表必须没有可滚动余量（比较短、整份内容能显示完）；
+     * - 触点必须在 listContainer 实际内容底边之下。
+     * 长列表在下方没有可见内容时，屏幕里只有滚动内容本身；滚到底后的列表归属滚动/底部退出逻辑。
+     */
+    private boolean isShortListBlankArea(float rawY) {
+        try {
+            if (scrollView == null || listContainer == null) return false;
+            if (scrollView.canScrollVertically(-1) || scrollView.canScrollVertically(1)) return false;
+            int[] loc = new int[2];
+            listContainer.getLocationInWindow(loc);
+            int contentBottom = loc[1] + listContainer.getHeight();
+            return rawY > contentBottom + dp(1);
+        } catch (Throwable t) {
+            return false;
+        }
+    }
+
+    /** 取消已交给 scrollView 的当前手势，避免捕获右滑后它仍停在按下状态。 */
+    private void cancelSuperTouch(MotionEvent ev) {
+        MotionEvent cancel = MotionEvent.obtain(ev);
+        try {
+            cancel.setAction(MotionEvent.ACTION_CANCEL);
+            super.dispatchTouchEvent(cancel);
+        } finally {
+            cancel.recycle();
+        }
+    }
+
     private VelocityTracker gVt;
+    /** 短列表下方空白区的点按/右滑识别状态。 */
+    private boolean blankGestureCandidate;
+    private boolean blankRightSwipeCaptured;
+    private float blankDownX;
+    private float blankDownY;
+    private float blankTouchSlop;
+    private float blankMaxDx;
     /** 本次手势开始时列表还能继续下滑（未到底）：整个手势都不触发底部退出。 */
     private boolean suppressBottomExitForGesture;
     private void releaseGVt() {

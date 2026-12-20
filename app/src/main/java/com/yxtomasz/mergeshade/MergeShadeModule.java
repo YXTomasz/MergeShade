@@ -78,6 +78,8 @@ public class MergeShadeModule extends XposedModule {
         // 顶部渐变裁剪触发器：捕获原生 ShadeHeaderClipController 的 clipAnimator，
         // 让通知列表也能复用它的门控，而不是新建第二个渐变节点。
         HeaderClipTrigger.installSystemHooks(this, cl);
+        // 捕获原生控制中心/通知中心切换控制器，供通知列表空白区域右滑调用。
+        ShadeSwitchTrigger.install(this, cl);
     }
 
     private void hookListener(Class<?> cls, String name, Class<?>... params) {

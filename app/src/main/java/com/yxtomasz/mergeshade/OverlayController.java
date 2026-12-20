@@ -281,6 +281,11 @@ final class OverlayController {
                 }
 
                 @Override
+                public void onSwitchToNotificationCenterRequested() {
+                    ShadeSwitchTrigger.switchToNativeNotificationCenter();
+                }
+
+                @Override
                 public void onRefreshRequested() {
                     scheduleRefresh();
                 }
