@@ -22,8 +22,10 @@ import android.util.Log;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 /**
  * 通知数据源：通过 SystemUI 进程里已经注册的系统通知监听器（MiuiNotificationListener）
@@ -49,6 +51,18 @@ final class DataStore {
 
     private static volatile NotificationListenerService listener;
     private static volatile Context context;
+    /** 应用图标/名称在一次 SystemUI 进程内不会变，缓存后避免每次通知快照重新向 PackageManager 取 Drawable。 */
+    private static final Map<String, String> APP_LABEL_CACHE = new HashMap<>();
+    private static final Map<String, Drawable> APP_ICON_CACHE = new HashMap<>();
+    /** MediaSession 原图只在曲目变化时重新取；避免频繁快照通过 binder 重复搬运大 Bitmap。 */
+    private static android.graphics.Bitmap cachedMediaArtwork;
+    private static String cachedMediaArtworkSig;
+    /** 上一次成功快照中的通知 key；用于过滤系统重复回调的“已不存在通知被移除”幽灵事件。 */
+    private static volatile Set<String> lastSnapshotKeys = Collections.emptySet();
+
+    static boolean isTrackedNotificationKey(String key) {
+        return key != null && lastSnapshotKeys.contains(key);
+    }
 
     /**
      * 插件窗口的 Context 包名是 miui.systemui.plugin，而实际调用 UID 是 com.android.systemui。
@@ -238,6 +252,11 @@ final class DataStore {
             if (a.ongoing != b.ongoing) return a.ongoing ? -1 : 1;
             return Long.compare(b.time, a.time);
         });
+        Set<String> keys = new HashSet<>();
+        for (Item it : out) {
+            if (it != null && it.key != null) keys.add(it.key);
+        }
+        lastSnapshotKeys = keys;
         return out;
     }
 
@@ -448,8 +467,20 @@ final class DataStore {
                 if (duration > 0) item.mediaDurationMs = duration;
                 // 通知的 largeIcon 经常被通知系统压成小图；安卓全卡片背景必须优先使用
                 // MediaSession 提供的原始专辑图，只有拿不到或更小时才保留通知图标。
-                android.graphics.Bitmap art = md.getBitmap(MediaMetadata.METADATA_KEY_ALBUM_ART);
-                if (art == null) art = md.getBitmap(MediaMetadata.METADATA_KEY_ART);
+                String artSig = item.pkg + '\u0000' + item.mediaTitle + '\u0000'
+                        + item.mediaText + '\u0000' + item.mediaDurationMs;
+                android.graphics.Bitmap art = null;
+                if (cachedMediaArtwork != null && !cachedMediaArtwork.isRecycled()
+                        && artSig.equals(cachedMediaArtworkSig)) {
+                    art = cachedMediaArtwork;
+                } else {
+                    art = md.getBitmap(MediaMetadata.METADATA_KEY_ALBUM_ART);
+                    if (art == null) art = md.getBitmap(MediaMetadata.METADATA_KEY_ART);
+                    if (art != null) {
+                        cachedMediaArtwork = art;
+                        cachedMediaArtworkSig = artSig;
+                    }
+                }
                 if (art != null) {
                     int oldW = item.largeIcon == null ? 0 : item.largeIcon.getWidth();
                     int oldH = item.largeIcon == null ? 0 : item.largeIcon.getHeight();
@@ -562,16 +593,24 @@ final class DataStore {
     }
 
     private static String resolveAppLabel(PackageManager pm, String pkg) {
+        String cached = APP_LABEL_CACHE.get(pkg);
+        if (cached != null) return cached;
         try {
-            return String.valueOf(pm.getApplicationLabel(pm.getApplicationInfo(pkg, 0)));
+            String label = String.valueOf(pm.getApplicationLabel(pm.getApplicationInfo(pkg, 0)));
+            APP_LABEL_CACHE.put(pkg, label);
+            return label;
         } catch (Throwable t) {
             return pkg;
         }
     }
 
     private static Drawable resolveAppIcon(PackageManager pm, String pkg) {
+        Drawable cached = APP_ICON_CACHE.get(pkg);
+        if (cached != null) return cached;
         try {
-            return pm.getApplicationIcon(pkg);
+            Drawable icon = pm.getApplicationIcon(pkg);
+            if (icon != null) APP_ICON_CACHE.put(pkg, icon);
+            return icon;
         } catch (Throwable t) {
             return null;
         }

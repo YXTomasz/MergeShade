@@ -2,6 +2,26 @@
 
 ## 2026-12-20
 
+### 修复：SystemUI Java 堆泄漏导致 OOM（rowTouchMap 反向引用 + 幽灵删除回调刷新风暴）
+
+- **崩溃表象**：正常使用且未展开控制中心时 SystemUI 被杀，crash buffer 为 `OutOfMemoryError`（目标堆 256MB，仅约 1% 空闲），最后一个失败分配点在 MIUI 动态岛 `MiPaletteUtils.getMainColorHCTSafely`；该处只是压垮堆的最后一次分配。
+- **根因一：rowTouchMap 反向引用**
+  - 旧实现用 `WeakHashMap<View, OnTouchListener>` 保存每一代通知行的触摸监听；value `RowTouch` 强引用作为 key 的整行 View，形成 value→key 的反向强引用，弱 key 永远无法回收。
+  - `rebuild()` 清空了多个映射却漏了 `rowTouchMap`；每次重建都把整棵旧卡片 View 树留在堆中。
+  - 修复：改用 `IdentityHashMap` 表示“当前这一代行”的强映射，并在 rebuild 清理阶段 `rowTouchMap.clear()`；同样清理其他以 View 为 key 的映射。HPROF 中泄漏的 `ExpandArrowView` 从 393 降至当前代水平，`ChevronView` 从 320 降至当前代水平。
+- **根因二：取消动画时为所有 View 懒创建 Animator**
+  - `cancelViewAnimations()` 递归对每个旧 View 调用 `animate().cancel()`，即使该 View 从未做动画也会创建 `ViewPropertyAnimator`；HPROF 中数量高达 15621。
+  - 改为先检查 alpha / scale / translation / rotation 是否偏离静止值，只取消真正动过的 View。实测该数量降至约 47。
+- **根因三：MIUI 重复幽灵 onNotificationRemoved 放大刷新**
+  - 系统会针对已不存在的 `com.xiaomi.mi_connect_service` 通知持续回调 `onNotificationRemoved`（伴随 “Got bad rankingMap … reason 0”），约每 220ms 一次；旧逻辑每次都安排快照/重建。
+  - 为 `DataStore` 记录上一份成功快照的 active key；`MergeShadeModule` 仅在被移除的 key 确实属于上一份快照时安排刷新，并首次记录被忽略的幽灵 key。另将 `scheduleRefresh()` 的尾部防抖从 120ms 调到 220ms，合并真正的通知更新风暴。
+- **减少重复分配**
+  - `DataStore` 缓存应用 label / 图标 Drawable（SystemUI 进程生命周期内有效）及当前曲目对应的 MediaSession 原图 Bitmap，避免每次快照重复向 PackageManager / MediaSession 取大对象。
+- **验证**
+  - 修复后控制中心保持展开：约 220ms 一次的连续刷新风暴消失；观察期间 MergeShade 仅执行 1 次初始快照，`ignore phantom onNotificationRemoved` 记录了被过滤的 key。
+  - 多次刷新压力下 Dalvik Heap Alloc 稳定在约 31–35MB（修复前 OOM 时已达 253MB / 256MB）。
+  - 堆转储中旧通知 View / RowTouch / ViewPropertyAnimator 不再随重建次数线性增长。
+
 ### 界面：App 更换为用户提供的图标
 
 - `AndroidManifest.xml` 设置 `android:icon` / `android:roundIcon`，改用新增的自适应启动图标与旧版栅格 fallback。

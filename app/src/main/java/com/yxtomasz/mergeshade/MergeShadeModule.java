@@ -43,6 +43,7 @@ public class MergeShadeModule extends XposedModule {
     private volatile boolean systemHooksInstalled;
     private volatile boolean pluginHooksInstalled;
     private volatile boolean fullStatusBarHotZoneLogged;
+    private volatile boolean phantomRemovedLogged;
 
     @Override
     public void onPackageReady(PackageReadyParam param) {
@@ -125,7 +126,28 @@ public class MergeShadeModule extends XposedModule {
                             Log.i(TAG, "captured listener: " + self.getClass().getName());
                         }
                     }
-                    OverlayController.get().scheduleRefresh();
+                    boolean shouldRefresh = true;
+                    if ("onNotificationRemoved".equals(name)) {
+                        // MIUI/系统偶发对同一个已不在活跃列表里的 key 每隔 ~220ms 重复回调
+                        // onNotificationRemoved（日志常伴 “Got bad rankingMap … reason 0”）。
+                        // 只为上一份真实快照里出现过的通知调度刷新，避免幽灵删除把快照/重建风暴放大。
+                        Object removed = null;
+                        try {
+                            if (!chain.getArgs().isEmpty()) removed = chain.getArgs().get(0);
+                        } catch (Throwable ignored) {
+                        }
+                        if (removed instanceof StatusBarNotification) {
+                            String key = ((StatusBarNotification) removed).getKey();
+                            if (!DataStore.isTrackedNotificationKey(key)) {
+                                shouldRefresh = false;
+                                if (!phantomRemovedLogged) {
+                                    phantomRemovedLogged = true;
+                                    Log.i(TAG, "ignore phantom onNotificationRemoved key=" + key);
+                                }
+                            }
+                        }
+                    }
+                    if (shouldRefresh) OverlayController.get().scheduleRefresh();
                 } catch (Throwable t) {
                     Log.w(TAG, "listener hook post failed: " + name, t);
                 }

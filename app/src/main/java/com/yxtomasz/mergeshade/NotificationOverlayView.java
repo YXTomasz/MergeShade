@@ -316,7 +316,12 @@ public final class NotificationOverlayView extends FrameLayout {
     private int managedOriginIndex;
     private ViewGroup.LayoutParams managedOriginLp;
     private View.OnTouchListener managedOriginTouch;
-    private final Map<View, View.OnTouchListener> rowTouchMap = new java.util.WeakHashMap<>();
+    /**
+     * 当前这一代行的触摸监听器。必须用强引用映射并在 rebuild 时清空：
+     * RowTouch 强引用整行 View，若作为 WeakHashMap 的 value 反向持有 key，弱 key 永远无法回收，
+     * 每次重建都会把整棵旧卡片 View 树留在堆里（曾导致 SystemUI Java 堆 OOM）。
+     */
+    private final Map<View, View.OnTouchListener> rowTouchMap = new java.util.IdentityHashMap<>();
     private boolean managedOriginClickable;
     private boolean managedOriginFocusable;
     private View managedPlaceholder;
@@ -1076,7 +1081,12 @@ public final class NotificationOverlayView extends FrameLayout {
 
     private static void cancelViewAnimations(View v) {
         if (v == null) return;
-        v.animate().cancel();
+        // v.animate() 会懒创建 ViewPropertyAnimator。旧实现对每个重建前的 View 都调用一次，
+        // 即使它从未做过动画，也会留下上万个 animator；先看属性是否偏离静止值，只取消真正动过的。
+        if (v.getAlpha() != 1f || v.getScaleX() != 1f || v.getScaleY() != 1f
+                || v.getTranslationX() != 0f || v.getTranslationY() != 0f || v.getRotation() != 0f) {
+            v.animate().cancel();
+        }
         if (v instanceof ViewGroup) {
             ViewGroup g = (ViewGroup) v;
             for (int i = 0; i < g.getChildCount(); i++) {
@@ -1118,6 +1128,8 @@ public final class NotificationOverlayView extends FrameLayout {
         richRefs.clear();
         progressRefs.clear();
         rowActions.clear();
+        // RowTouch.value 强引用已移除的旧行；不清理会让 WeakHashMap 退化成“永久强持有所有历史卡片”。
+        rowTouchMap.clear();
         stopMediaTicker();
         mediaRefs.clear();
 

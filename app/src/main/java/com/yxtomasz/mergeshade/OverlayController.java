@@ -515,7 +515,9 @@ final class OverlayController {
     void scheduleRefresh() {
         if (!pluginReady) return;
         main.removeCallbacks(refreshTask);
-        main.postDelayed(refreshTask, 120);
+        // 尾部防抖：通知监听器短时间密集回调（例如媒体状态刷新风暴）时合并成一次快照/重建，
+        // 避免每 ~130ms 重建整张列表导致 View/Animator 大量分配。代价是通知出现最多晚约 0.22s。
+        main.postDelayed(refreshTask, 220);
     }
 
     /** 原生控制中心展开比例变化（仅记录，供排查）。 */
