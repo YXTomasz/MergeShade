@@ -34,6 +34,10 @@
   <sub>多按钮的可交互通知</sub>
 </p>
 
+- 放心，竖屏也是能用的！
+  
+<img width="400"  alt="714f65df09110cfcec3a3fd0f630110b_720" src="https://github.com/user-attachments/assets/0cbb49af-e560-463e-8fe1-5170441be19d" />
+
 
 ## 功能
 
