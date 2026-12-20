@@ -22,7 +22,7 @@ MergeShade 唯一的 Gradle 子模块（`com.android.application`），同时包
 | --- | --- |
 | `src/main/AndroidManifest.xml` | 声明入口 `MainActivity`（`configChanges` 包含 orientation/screenSize/screenLayout/smallestScreenSize/keyboardHidden/navigation，旋转不重建）和 ContentProvider `ConfigProvider`（authority `com.yxtomasz.mergeshade.config`） |
 | `src/main/java/com/yxtomasz/mergeshade/` | 全部 26 个 Java 类 + 源码包 README；详见该目录 README 与根 README 的文件表 |
-| `src/main/res/values/strings.xml` | 应用名与模块描述文案 |
+| `src/main/res/` | `values/strings.xml` 应用名与模块描述文案；`values/colors.xml`、`mipmap-anydpi-v26/`、`mipmap-xxxhdpi/` 与 `drawable-xxxhdpi/ic_launcher_foreground.png` 为自适应启动图标及栅格 fallback |
 | `src/main/resources/META-INF/xposed/` | libxposed 元数据：`java_init.list`、`module.prop`、`scope.list` 与说明 README |
 
 ## 源码分层一览

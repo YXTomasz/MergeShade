@@ -2,6 +2,12 @@
 
 ## 2026-12-20
 
+### 界面：App 更换为用户提供的图标
+
+- `AndroidManifest.xml` 设置 `android:icon` / `android:roundIcon`，改用新增的自适应启动图标与旧版栅格 fallback。
+- 使用用户提供的双卡片手绘图片生成 `ic_launcher_foreground.png`（432×432），原图等比缩至自适应安全区内，边缘按原图边界颜色延展到全出血，不添加文字或额外底框。
+- 新增 `mipmap-anydpi-v26/ic_launcher.xml`、`ic_launcher_round.xml` 与对应 `mipmap-xxxhdpi` PNG；自适应背景使用原图主蓝色 `#3B94F4`。
+
 ### 界面：优化折叠通知数量角标与 IM 应用角标
 
 - 折叠分组摘要的数量角标保持 18dp 圆形，从原右上角向外位置向图标内侧的左下方向各移动半径的一半（4.5dp）；角标数字颜色改为深灰色 `#4A4D52`，白色半透明圆形底保持不变。
