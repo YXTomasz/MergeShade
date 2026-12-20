@@ -219,9 +219,55 @@ public final class NotificationOverlayView extends FrameLayout {
     private boolean richInbox = true;
     private boolean richMessaging = true;
     private int mediaControlStyle = ConfigStore.MEDIA_STYLE_MIUI;
+    private boolean showNotificationCount = true;
+    private final Runnable titleClockTick = new Runnable() {
+        @Override
+        public void run() {
+            updateHeaderClock();
+            scheduleHeaderClock();
+        }
+    };
 
     void setMediaControlStyle(int style) {
         mediaControlStyle = ConfigStore.normalizeMediaStyle(style);
+    }
+
+    void setShowNotificationCount(boolean show) {
+        showNotificationCount = show;
+        countView.setVisibility(show ? View.VISIBLE : View.GONE);
+    }
+
+    private static String formatHeaderClock() {
+        java.util.Calendar now = java.util.Calendar.getInstance();
+        return String.format(Locale.US, "%02d:%02d",
+                now.get(java.util.Calendar.HOUR_OF_DAY), now.get(java.util.Calendar.MINUTE));
+    }
+
+    private void updateHeaderClock() {
+        if (titleView == null) return;
+        String text = formatHeaderClock();
+        if (!text.contentEquals(titleView.getText())) titleView.setText(text);
+    }
+
+    private void scheduleHeaderClock() {
+        main.removeCallbacks(titleClockTick);
+        java.util.Calendar now = java.util.Calendar.getInstance();
+        long untilNextMinute = 60_000L
+                - (now.get(java.util.Calendar.SECOND) * 1000L + now.get(java.util.Calendar.MILLISECOND));
+        main.postDelayed(titleClockTick, Math.max(500L, untilNextMinute + 80L));
+    }
+
+    @Override
+    protected void onAttachedToWindow() {
+        super.onAttachedToWindow();
+        updateHeaderClock();
+        scheduleHeaderClock();
+    }
+
+    @Override
+    protected void onDetachedFromWindow() {
+        main.removeCallbacks(titleClockTick);
+        super.onDetachedFromWindow();
     }
 
     void setRichOptions(boolean buttons, boolean reply, boolean picture, boolean media,
@@ -304,21 +350,21 @@ public final class NotificationOverlayView extends FrameLayout {
         root.setPadding(dp(2), 0, dp(2), 0);
         addView(root, new LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
 
-        // 顶部：通知标题 + 数量 + 全部清除
+        // 顶部：当前时间（HH:mm）+ 可选通知总数 + 全部清除
         header = new LinearLayout(context);
         header.setOrientation(LinearLayout.HORIZONTAL);
         header.setGravity(Gravity.CENTER_VERTICAL);
         header.setPadding(dp(8), 0, 0, dp(8));
 
         titleView = new TextView(context);
-        titleView.setText("通知");
+        titleView.setText(formatHeaderClock());
         titleView.setTextColor(0xFFFFFFFF);
         titleView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 23);
         titleView.setTypeface(Typeface.DEFAULT_BOLD);
         titleView.setShadowLayer(Math.max(2f, dpF(5)), 0, dpF(1), 0x66000000);
         header.addView(titleView, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
-        // 触摸测试记录按钮：紧跟「通知」标题右侧，仅在 App 设置打开 touch_log_enabled 后显示。
+        // 触摸测试记录按钮：紧跟左上角时间右侧，仅在 App 设置打开 touch_log_enabled 后显示。
         touchRecordBtn = new FrameLayout(context);
         touchRecordBtn.setClickable(true);
         touchRecordBtn.setFocusable(true);
@@ -1074,7 +1120,8 @@ public final class NotificationOverlayView extends FrameLayout {
         mediaRefs.clear();
 
         int n = items.size();
-        countView.setText(n > 0 ? String.valueOf(n) : "");
+        countView.setVisibility(showNotificationCount ? View.VISIBLE : View.GONE);
+        countView.setText(showNotificationCount && n > 0 ? String.valueOf(n) : "");
         boolean anyItemClearable = false;
         for (DataStore.Item it : items) {
             if (it.clearable) {

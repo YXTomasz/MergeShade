@@ -67,6 +67,10 @@ final class OverlayController {
     private volatile boolean showAppNameOnLongPress = true;
     /** 底部退出策略：true=手势开始时未到底部的这次滑动不触发退出；false=原有底部越界即退出。 */
     private volatile boolean bottomExitOnlyAtBottom = true;
+    /** 状态栏下滑任意位置是否进入控制中心（启动时读一次配置，固定使用）。 */
+    private volatile boolean fullStatusBarControlCenter;
+    /** 通知页左上角时间右侧是否显示通知总数量（启动读一次，固定使用）。 */
+    private volatile boolean showNotificationCount = true;
     /** 越界拖动阻尼系数（通知移动距离 / 手指越界距离），系统默认 0.4；越大越跟手。 */
     private volatile float overscrollDragFactor = (float) ConfigStore.DEFAULT_OVERSCROLL_DRAG_FACTOR;
     /** App「触摸测试记录」开关：true 时在通知标题旁显示录制按钮（启动读一次）。 */
@@ -299,6 +303,7 @@ final class OverlayController {
             overlay.setAvatarDisplayMode(avatarDisplayMode);
             overlay.setRichOptions(richButtons, richReply, richPicture, richMedia, richProgress, richInbox, richMessaging);
             overlay.setMediaControlStyle(mediaControlStyle);
+            overlay.setShowNotificationCount(showNotificationCount);
             overlay.setTopClipRequestListener(requested -> refreshHeaderClipTrigger());
             overlay.resetHiddenState();
             panelExpanded = false;
@@ -737,6 +742,8 @@ final class OverlayController {
             showGroupHeaderAlways = cfg.optBoolean(ConfigStore.KEY_SHOW_GROUP_HEADER_ALWAYS, true);
             showAppNameOnLongPress = cfg.optBoolean(ConfigStore.KEY_SHOW_APP_NAME_ON_LONG_PRESS, true);
             bottomExitOnlyAtBottom = cfg.optBoolean(ConfigStore.KEY_BOTTOM_EXIT_ONLY_AT_BOTTOM, true);
+            fullStatusBarControlCenter = cfg.optBoolean(ConfigStore.KEY_CONTROL_CENTER_FULL_STATUSBAR, true);
+            showNotificationCount = cfg.optBoolean(ConfigStore.KEY_SHOW_NOTIFICATION_COUNT, true);
             overscrollDragFactor = (float) cfg.optDouble(ConfigStore.KEY_OVERSCROLL_DRAG_FACTOR,
                     ConfigStore.DEFAULT_OVERSCROLL_DRAG_FACTOR);
             avatarDisplayMode = cfg.optInt(ConfigStore.KEY_AVATAR_DISPLAY_MODE, ConfigStore.AVATAR_MODE_ICON);
@@ -754,11 +761,18 @@ final class OverlayController {
                     + " listInset=" + listInsetLandscape + "/" + listInsetPortrait
                     + " calibrated=" + listInsetCalibratedLandscape + "/" + listInsetCalibratedPortrait
                     + " detectPending=" + detectPending
+                    + " fullStatusBarCC=" + fullStatusBarControlCenter
+                    + " showCount=" + showNotificationCount
                     + " cost=" + (android.os.SystemClock.uptimeMillis() - t0) + "ms");
         } else {
             Log.w(TAG, "startup config unavailable: fixed fallback, no detection");
             detectPending = false;
         }
+    }
+
+    /** 状态栏下滑时由控制中心热区 Hook 读取：true 时把原生热区扩为整条状态栏。 */
+    boolean isFullStatusBarControlCenter() {
+        return fullStatusBarControlCenter;
     }
 
     /** 监听 App 首次启动的检测请求广播：只把「待检测」打开，不改当前进程已固定的边距。 */

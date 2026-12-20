@@ -735,7 +735,8 @@ public class MainActivity extends Activity {
         block.addView(t, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
         TextView s = UiKit.tv(this,
-                "控制中心通知层 · 所有修改都会写入用户配置文件，重启 SystemUI 后生效",
+                "控制中心通知层 · 所有修改都会写入用户配置文件，重启 SystemUI 后生效\n"
+                        + "多次重启 System UI 后，可能会进入 LSPosed 安全模式，这是正常现象，重启系统即可",
                 13f, UiKit.SUB, false);
         s.setLineSpacing(0, 1.2f);
         LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(
@@ -1277,6 +1278,10 @@ public class MainActivity extends Activity {
         // ---- 交互与外观
         content.addView(UiKit.sectionLabel(this, "交互与外观"));
         LinearLayout uiCard = UiKit.card(this);
+        addSwitchRow(uiCard, "整个状态栏下滑打开控制中心",
+                "开启后，从状态栏任意位置下滑都进入控制中心；关闭后恢复系统原生热区（仅右侧区域）。修改后重启 SystemUI 生效\n"
+                        + "原本的通知中心仍然可由控制中心右滑进入。",
+                ConfigStore.KEY_CONTROL_CENTER_FULL_STATUSBAR, true);
         addSwitchRow(uiCard, "始终显示折叠通知标题栏", "关闭后折叠分组不显示标题栏，与原生一致",
                 ConfigStore.KEY_SHOW_GROUP_HEADER_ALWAYS, true);
         addSwitchRow(uiCard, "长按通知时显示 APP 名称", "长按进入的管理态标题后追加 [APP名]",
@@ -1307,6 +1312,9 @@ public class MainActivity extends Activity {
         content.addView(UiKit.sectionLabel(this, "通知样式"));
         LinearLayout richCard = UiKit.card(this);
         addMediaStyleRow(richCard, cfg);
+        addSwitchRow(richCard, "显示通知总数量",
+                "开启后在左上角时间右侧显示当前通知条数；关闭后隐藏。修改后重启 SystemUI 生效",
+                ConfigStore.KEY_SHOW_NOTIFICATION_COUNT, true);
         for (int i = 0; i < RICH_KEYS.length; i++) {
             // 已实现：按钮(0) / 回复(1) / 进度条(3)。
             // 未实现：图片(2) / Inbox(4) / Messaging(5) 强制关闭、灰色不可点击并标注（未实现）。
@@ -1476,16 +1484,14 @@ public class MainActivity extends Activity {
     }
 
     private void addMediaStyleRow(LinearLayout card, JSONObject cfg) {
-        LinearLayout row = UiKit.vbox(this);
+        LinearLayout row = UiKit.hbox(this);
+        row.setGravity(Gravity.CENTER_VERTICAL);
         row.setPadding(0, UiKit.dp(this, 12), 0, UiKit.dp(this, 12));
         TextView title = UiKit.tv(this, "媒体控件样式", 15.5f, UiKit.TEXT, true);
-        row.addView(title);
-        TextView desc = UiKit.tv(this,
-                "小米原生：卡片式封面、进度与全部按钮；安卓原生：Material 风格；最简：普通通知高度、仅保留自定义操作；不显示媒体控件。修改后重启 SystemUI 生效",
-                12f, UiKit.SUB, false);
-        desc.setPadding(0, UiKit.dp(this, 4), 0, UiKit.dp(this, 10));
-        desc.setLineSpacing(0, 1.15f);
-        row.addView(desc);
+        title.setSingleLine(true);
+        row.addView(title, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        row.addView(new View(this), new LinearLayout.LayoutParams(0, 1, 1f));
 
         LinearLayout seg = UiKit.hbox(this);
         seg.setBackground(UiKit.round(UiKit.CARD_ELEV, 16f, this));
@@ -1493,7 +1499,7 @@ public class MainActivity extends Activity {
         final int[] modes = {
                 ConfigStore.MEDIA_STYLE_MIUI, ConfigStore.MEDIA_STYLE_ANDROID,
                 ConfigStore.MEDIA_STYLE_MINIMAL, ConfigStore.MEDIA_STYLE_NONE };
-        final String[] labels = { "小米原生", "安卓原生", "最简", "不显示" };
+        final String[] labels = { "小米原生", "安卓原生", "基本功能", "无元素" };
         final int current = ConfigStore.normalizeMediaStyle(
                 cfg.optInt(ConfigStore.KEY_MEDIA_CONTROL_STYLE, ConfigStore.MEDIA_STYLE_MIUI));
         final TextView[] opts = new TextView[modes.length];
@@ -1504,8 +1510,8 @@ public class MainActivity extends Activity {
             TextView o = UiKit.tv(this, labels[i], 12.5f,
                     selected ? 0xFFFFFFFF : UiKit.SUB, selected);
             o.setGravity(Gravity.CENTER);
-            o.setMaxLines(1);
-            o.setPadding(UiKit.dp(this, 4), UiKit.dp(this, 9), UiKit.dp(this, 4), UiKit.dp(this, 9));
+            o.setSingleLine(true);
+            o.setPadding(UiKit.dp(this, 8), UiKit.dp(this, 9), UiKit.dp(this, 8), UiKit.dp(this, 9));
             o.setBackground(selected ? UiKit.round(UiKit.ACCENT, 12f, this) : null);
             o.setOnClickListener(v -> {
                 try {
@@ -1523,11 +1529,11 @@ public class MainActivity extends Activity {
                 }
             });
             opts[i] = o;
-            seg.addView(o, new LinearLayout.LayoutParams(0,
-                    ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+            seg.addView(o, new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
         }
         row.addView(seg, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
         card.addView(row, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
     }

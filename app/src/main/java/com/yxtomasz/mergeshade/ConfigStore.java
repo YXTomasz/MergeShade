@@ -59,6 +59,10 @@ final class ConfigStore {
      * false = 原有逻辑（底部越界达到阈值即可退出，不区分手势开始是否已在底部）。
      */
     static final String KEY_BOTTOM_EXIT_ONLY_AT_BOTTOM = "bottom_exit_only_at_bottom";
+    /** 状态栏下滑是否在整个状态栏宽度内都进入控制中心（true=接管整条状态栏；false=系统原生热区）。 */
+    static final String KEY_CONTROL_CENTER_FULL_STATUSBAR = "control_center_full_statusbar";
+    /** 通知页左上角时间右侧是否显示当前通知总数量（false 时隐藏）。 */
+    static final String KEY_SHOW_NOTIFICATION_COUNT = "show_notification_count";
     /** 越界拖动阻尼系数：通知实际移动距离 = 手指越界距离 × 该值；系统原生 0.4（越大越跟手、抵抗越小）。 */
     static final String KEY_OVERSCROLL_DRAG_FACTOR = "overscroll_drag_factor";
     static final double DEFAULT_OVERSCROLL_DRAG_FACTOR = 0.4d;
@@ -82,7 +86,7 @@ final class ConfigStore {
     static final String KEY_RICH_PROGRESS = "rich_progress";
     static final String KEY_RICH_INBOX = "rich_inbox";
     static final String KEY_RICH_MESSAGING = "rich_messaging";
-    /** 媒体控件风格：0=小米原生、1=安卓原生、2=最简、3=不显示媒体控件。 */
+    /** 媒体控件风格：0=小米原生、1=安卓原生、2=基本功能、3=无元素。 */
     static final String KEY_MEDIA_CONTROL_STYLE = "media_control_style";
     static final int MEDIA_STYLE_MIUI = 0;
     static final int MEDIA_STYLE_ANDROID = 1;
@@ -108,6 +112,8 @@ final class ConfigStore {
             o.put(KEY_SHOW_GROUP_HEADER_ALWAYS, true);
             o.put(KEY_SHOW_APP_NAME_ON_LONG_PRESS, true);
             o.put(KEY_BOTTOM_EXIT_ONLY_AT_BOTTOM, true);
+            o.put(KEY_CONTROL_CENTER_FULL_STATUSBAR, true);
+            o.put(KEY_SHOW_NOTIFICATION_COUNT, true);
             o.put(KEY_OVERSCROLL_DRAG_FACTOR, DEFAULT_OVERSCROLL_DRAG_FACTOR);
             o.put(KEY_GUIDE_COMPLETED, false);
             o.put(KEY_MODULE_PONG_AT, 0L);
@@ -183,6 +189,8 @@ final class ConfigStore {
             if (!o.has(KEY_SHOW_GROUP_HEADER_ALWAYS)) o.put(KEY_SHOW_GROUP_HEADER_ALWAYS, true);
             if (!o.has(KEY_SHOW_APP_NAME_ON_LONG_PRESS)) o.put(KEY_SHOW_APP_NAME_ON_LONG_PRESS, true);
             if (!o.has(KEY_BOTTOM_EXIT_ONLY_AT_BOTTOM)) o.put(KEY_BOTTOM_EXIT_ONLY_AT_BOTTOM, true);
+            if (!o.has(KEY_CONTROL_CENTER_FULL_STATUSBAR)) o.put(KEY_CONTROL_CENTER_FULL_STATUSBAR, true);
+            if (!o.has(KEY_SHOW_NOTIFICATION_COUNT)) o.put(KEY_SHOW_NOTIFICATION_COUNT, true);
             if (!o.has(KEY_OVERSCROLL_DRAG_FACTOR)) {
                 o.put(KEY_OVERSCROLL_DRAG_FACTOR, DEFAULT_OVERSCROLL_DRAG_FACTOR);
             }

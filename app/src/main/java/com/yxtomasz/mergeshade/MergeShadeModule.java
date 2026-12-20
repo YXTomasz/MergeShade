@@ -42,6 +42,7 @@ public class MergeShadeModule extends XposedModule {
     private static volatile ClassLoader pluginLoaderRef;
     private volatile boolean systemHooksInstalled;
     private volatile boolean pluginHooksInstalled;
+    private volatile boolean fullStatusBarHotZoneLogged;
 
     @Override
     public void onPackageReady(PackageReadyParam param) {
@@ -80,6 +81,33 @@ public class MergeShadeModule extends XposedModule {
         HeaderClipTrigger.installSystemHooks(this, cl);
         // 捕获原生控制中心/通知中心切换控制器，供通知列表空白区域右滑调用。
         ShadeSwitchTrigger.install(this, cl);
+        // 状态栏下滑路由：ControlCenterEventHandlerImpl.handleExpandEvent 用 getCtrlHotZoneShare()
+        // 决定 ACTION_DOWN 的 x 是否落在控制中心热区（平板原生只有右侧 25%）。开启用户配置后
+        // 把热区份额临时返回 1.0，原生后续的跟手展开、通知层跟随都沿用同一事件链，不伪造触摸。
+        try {
+            Class<?> ccEventCls = Class.forName(
+                    "com.miui.systemui.controlcenter.container.ControlCenterEventHandlerImpl",
+                    false, cl);
+            Method hotZoneShare = ccEventCls.getDeclaredMethod("getCtrlHotZoneShare");
+            hook(hotZoneShare).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE).intercept(chain -> {
+                Object original = chain.proceed();
+                try {
+                    if (OverlayController.get().isFullStatusBarControlCenter()) {
+                        if (!fullStatusBarHotZoneLogged) {
+                            fullStatusBarHotZoneLogged = true;
+                            Log.i(TAG, "full status bar control-center hot zone active (share=1.0)");
+                        }
+                        return 1.0f;
+                    }
+                } catch (Throwable t) {
+                    Log.w(TAG, "full status bar hot zone check failed", t);
+                }
+                return original;
+            });
+            Log.i(TAG, "status-bar control-center hot-zone hook installed");
+        } catch (Throwable t) {
+            Log.w(TAG, "status-bar control-center hot-zone hook not available", t);
+        }
     }
 
     private void hookListener(Class<?> cls, String name, Class<?>... params) {
