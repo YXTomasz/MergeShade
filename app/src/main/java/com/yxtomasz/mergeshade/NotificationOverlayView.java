@@ -146,9 +146,9 @@ public final class NotificationOverlayView extends FrameLayout {
     private final Map<View, TextView> rowTitleViews = new java.util.WeakHashMap<>();
     private final Map<View, DataStore.Item> rowItems = new java.util.WeakHashMap<>();
     /** 折叠通知：是否始终显示折叠标题栏（默认 true=现在效果；false=仅展开时显示，同原生）。 */
-    private boolean showGroupHeaderAlways = true;
+    private boolean showGroupHeaderAlways = false;
     /** 长按进入管理态时，标题后是否显示 " [APP名]"（配置项，启动时读一次，重启 SystemUI 才变）。 */
-    private boolean showAppNameOnLongPress = true;
+    private boolean showAppNameOnLongPress = false;
     /** 底部退出策略：true=手势开始时列表未到底部则本次滑动不触发退出；false=原有底部越界即退出。 */
     private boolean bottomExitOnlyAtBottom = true;
     /** 越界拖动阻尼系数（通知移动距离 / 手指越界距离），系统默认 0.4；越大越跟手。 */
@@ -218,8 +218,8 @@ public final class NotificationOverlayView extends FrameLayout {
     private boolean richProgress = true;
     private boolean richInbox = true;
     private boolean richMessaging = true;
-    private int mediaControlStyle = ConfigStore.MEDIA_STYLE_MIUI;
-    private boolean showNotificationCount = true;
+    private int mediaControlStyle = ConfigStore.MEDIA_STYLE_MINIMAL;
+    private boolean showNotificationCount = false;
     private final Runnable titleClockTick = new Runnable() {
         @Override
         public void run() {

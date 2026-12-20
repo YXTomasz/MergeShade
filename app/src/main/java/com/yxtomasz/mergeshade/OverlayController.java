@@ -62,15 +62,15 @@ final class OverlayController {
     // 首次启动 App 触发的边距检测：横屏/竖屏各一次，仅写配置，不改当前布局
     private volatile boolean detectPending;
     /** 折叠通知是否始终显示标题栏（配置项，启动读一次，App 改时通过广播刷新）。 */
-    private volatile boolean showGroupHeaderAlways = true;
+    private volatile boolean showGroupHeaderAlways = false;
     /** 长按通知进入管理态时，标题后是否显示 " [APP名]"（配置项，启动读一次）。 */
-    private volatile boolean showAppNameOnLongPress = true;
+    private volatile boolean showAppNameOnLongPress = false;
     /** 底部退出策略：true=手势开始时未到底部的这次滑动不触发退出；false=原有底部越界即退出。 */
     private volatile boolean bottomExitOnlyAtBottom = true;
     /** 状态栏下滑任意位置是否进入控制中心（启动时读一次配置，固定使用）。 */
     private volatile boolean fullStatusBarControlCenter;
     /** 通知页左上角时间右侧是否显示通知总数量（启动读一次，固定使用）。 */
-    private volatile boolean showNotificationCount = true;
+    private volatile boolean showNotificationCount = false;
     /** 越界拖动阻尼系数（通知移动距离 / 手指越界距离），系统默认 0.4；越大越跟手。 */
     private volatile float overscrollDragFactor = (float) ConfigStore.DEFAULT_OVERSCROLL_DRAG_FACTOR;
     /** App「触摸测试记录」开关：true 时在通知标题旁显示录制按钮（启动读一次）。 */
@@ -86,7 +86,7 @@ final class OverlayController {
     private volatile boolean richProgress = true;
     private volatile boolean richInbox = true;
     private volatile boolean richMessaging = true;
-    private volatile int mediaControlStyle = ConfigStore.MEDIA_STYLE_MIUI;
+    private volatile int mediaControlStyle = ConfigStore.MEDIA_STYLE_MINIMAL;
     private int savedMarginLandscape = -1;
     private int savedMarginPortrait = -1;
     private int savedListInsetLandscape = -1;
@@ -739,11 +739,11 @@ final class OverlayController {
             savedMarginPortrait = marginPortrait;
             // 只在 App 主动发过检测请求时才会进入检测；配置缺值不自动触发
             detectPending = cfg.optBoolean(ConfigStore.KEY_DETECT_REQUESTED, false);
-            showGroupHeaderAlways = cfg.optBoolean(ConfigStore.KEY_SHOW_GROUP_HEADER_ALWAYS, true);
-            showAppNameOnLongPress = cfg.optBoolean(ConfigStore.KEY_SHOW_APP_NAME_ON_LONG_PRESS, true);
+            showGroupHeaderAlways = cfg.optBoolean(ConfigStore.KEY_SHOW_GROUP_HEADER_ALWAYS, false);
+            showAppNameOnLongPress = cfg.optBoolean(ConfigStore.KEY_SHOW_APP_NAME_ON_LONG_PRESS, false);
             bottomExitOnlyAtBottom = cfg.optBoolean(ConfigStore.KEY_BOTTOM_EXIT_ONLY_AT_BOTTOM, true);
-            fullStatusBarControlCenter = cfg.optBoolean(ConfigStore.KEY_CONTROL_CENTER_FULL_STATUSBAR, true);
-            showNotificationCount = cfg.optBoolean(ConfigStore.KEY_SHOW_NOTIFICATION_COUNT, true);
+            fullStatusBarControlCenter = cfg.optBoolean(ConfigStore.KEY_CONTROL_CENTER_FULL_STATUSBAR, false);
+            showNotificationCount = cfg.optBoolean(ConfigStore.KEY_SHOW_NOTIFICATION_COUNT, false);
             overscrollDragFactor = (float) cfg.optDouble(ConfigStore.KEY_OVERSCROLL_DRAG_FACTOR,
                     ConfigStore.DEFAULT_OVERSCROLL_DRAG_FACTOR);
             avatarDisplayMode = cfg.optInt(ConfigStore.KEY_AVATAR_DISPLAY_MODE, ConfigStore.AVATAR_MODE_ICON);
@@ -755,7 +755,7 @@ final class OverlayController {
             richInbox = cfg.optBoolean(ConfigStore.KEY_RICH_INBOX, true);
             richMessaging = cfg.optBoolean(ConfigStore.KEY_RICH_MESSAGING, true);
             mediaControlStyle = ConfigStore.normalizeMediaStyle(
-                    cfg.optInt(ConfigStore.KEY_MEDIA_CONTROL_STYLE, ConfigStore.MEDIA_STYLE_MIUI));
+                    cfg.optInt(ConfigStore.KEY_MEDIA_CONTROL_STYLE, ConfigStore.MEDIA_STYLE_MINIMAL));
             Log.i(TAG, "startup config fixed: left=" + marginLandscape
                     + " top=" + topMarginLandscape
                     + " listInset=" + listInsetLandscape + "/" + listInsetPortrait

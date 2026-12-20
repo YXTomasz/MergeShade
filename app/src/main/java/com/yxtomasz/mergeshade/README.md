@@ -7,7 +7,7 @@
 - `OverlayController.java` — 把通知层挂进控制中心窗口左侧；窗口尺寸/方向变化时更新布局；启动时经 ConfigBridge 读取并固定配置（含 `control_center_full_statusbar`、`show_notification_count`，供状态栏热区 Hook 与通知标题读取）；执行独立横/竖屏边距检测（无 Root）；每个方向完成后写入时间戳；以稳定锚点（第一个顶层通知块）和连续两次一致的 `baseTop` 计算一次 `main_panel.translationY`，并处理广播：请求检测、重启 SystemUI、PING 回写、重启系统。
 - `ConfigBridge.java` — SystemUI 侧配置访问与广播 action 定义（请求检测 / 重启 SystemUI / PING / 重启系统）；`saveMargins` 经 Provider 写入左右、顶边距和左侧列表顶部缩进；`saveListInset` 单独保存自动校准后的缩进。
 - `ConfigProvider.java` — authority `com.yxtomasz.mergeshade.config` 的 ContentProvider：get_config、set_margins（同时写 `margin_landscape_at` / `margin_portrait_at` 成功时间戳）、mark_module_pong 等。
-- `ConfigStore.java` — App 进程内配置读写（`files/mergeshade_config.json`）：默认值、合并加载、临时文件 + 原子替换（失败回退直接写）；强制关闭未实现的富样式键（`rich_picture` / `rich_inbox` / `rich_messaging`），规范化 `media_control_style`（0 小米原生 / 1 安卓原生 / 2 基本功能 / 3 无元素，缺失或非法归 0）。
+- `ConfigStore.java` — App 进程内配置读写（`files/mergeshade_config.json`）：默认值、合并加载、临时文件 + 原子替换（失败回退直接写）；强制关闭未实现的富样式键（`rich_picture` / `rich_inbox` / `rich_messaging`），规范化 `media_control_style`（0 小米原生 / 1 安卓原生 / 2 基本功能 / 3 无元素；默认 2，缺失或非法归 2）。
 
 ## 通知数据
 - `DataStore.java` — 通知数据源：从系统 `NotificationListenerService` 读取活跃通知、分组/排序信息，处理点击/清除/忽略，`fireAction` 触发按钮与 RemoteInput 回复，维护大图/头像等字段。媒体通知优先从 `MediaSession` 读取歌曲/歌手/专辑/时长/播放态/专辑原图及 `PlaybackState.CustomAction` 图标，媒体项始终置顶；播放、切歌、seek 通过 SystemUI 包名 Context 的 `MediaController.TransportControls` 调用。
@@ -37,7 +37,7 @@
 - `MainActivity.java` — 三页流程与全部设置：
   - 权限检测页：LSPosed 激活、作用域勾选（模块 PING/pong）、HyperOS/MIUI 版本兼容性；无 root 检测/申请。
   - 边距引导页：无需 Root 的逐方向检测（分别 Toast「横屏/竖屏边距识别成功」，完成后提示并 3s 自动重启 SystemUI）；导入 JSON；六项边距齐全后「开始使用」（仅进主页、不重启）。
-  - 主设置页：六项可编辑边距（显示自适应范围，失焦保存，越界钳制、空/非法恢复旧值）、交互开关（含「整个状态栏下滑打开控制中心」，说明中注明原通知中心仍可由控制中心右滑进入）、越界阻尼加粗滑条、IM 头像分段、通知样式（含「显示通知总数量」开关；3 项可用 + 3 项未实现灰显不可改）、媒体控件样式四段选择（与标题同一排右侧：小米原生 / 安卓原生 / 基本功能 / 无元素，写 `media_control_style`）、导入/导出 JSON 到 Download、重启菜单（从右上角图标展开/原路收起、二级卡片 70% 大小）。标题下描述包含多次重启 System UI 可能进入 LSPosed 安全模式的提示。
+  - 主设置页：六项可编辑边距（显示自适应范围，失焦保存，越界钳制、空/非法恢复旧值）、交互开关（含「整个状态栏下滑打开控制中心」默认关，说明中注明原通知中心仍可由控制中心右滑进入）、越界阻尼加粗滑条、IM 头像分段、通知样式（含「显示通知总数量」开关默认关；3 项可用 + 3 项未实现灰显不可改）、媒体控件样式四段选择（与标题同一排右侧：小米原生 / 安卓原生 / 基本功能 / 无元素，默认基本功能，写 `media_control_style`）、导入/导出 JSON 到 Download、重启菜单（从右上角图标展开/原路收起、二级卡片 70% 大小）。标题下描述包含多次重启 System UI 可能进入 LSPosed 安全模式的提示。
   - Miuix 顶部折叠标题与滚动监听（大标题淡出 ↔ 小标题弹簧出现）。
 - `UiKit.java` — 原生 Miuix/HyperOS 风格主题与控件：按系统深/浅色切换背景/卡片/文字/蓝色控件/状态色；dp、圆角/描边 drawable、卡片、分组标题、按钮、徽章、行控件。
 - `HyperSwitch.java` — 自绘胶囊开关（160ms 动画、禁用状态）。

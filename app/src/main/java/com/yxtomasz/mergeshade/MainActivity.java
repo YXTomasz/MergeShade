@@ -1281,11 +1281,11 @@ public class MainActivity extends Activity {
         addSwitchRow(uiCard, "整个状态栏下滑打开控制中心",
                 "开启后，从状态栏任意位置下滑都进入控制中心；关闭后恢复系统原生热区（仅右侧区域）。修改后重启 SystemUI 生效\n"
                         + "原本的通知中心仍然可由控制中心右滑进入。",
-                ConfigStore.KEY_CONTROL_CENTER_FULL_STATUSBAR, true);
+                ConfigStore.KEY_CONTROL_CENTER_FULL_STATUSBAR, false);
         addSwitchRow(uiCard, "始终显示折叠通知标题栏", "关闭后折叠分组不显示标题栏，与原生一致",
-                ConfigStore.KEY_SHOW_GROUP_HEADER_ALWAYS, true);
+                ConfigStore.KEY_SHOW_GROUP_HEADER_ALWAYS, false);
         addSwitchRow(uiCard, "长按通知时显示 APP 名称", "长按进入的管理态标题后追加 [APP名]",
-                ConfigStore.KEY_SHOW_APP_NAME_ON_LONG_PRESS, true);
+                ConfigStore.KEY_SHOW_APP_NAME_ON_LONG_PRESS, false);
         addSwitchRow(uiCard, "未滑到底时，上滑不退出控制中心", "手势开始时列表还能下滑则本次只滚动；已到底部时仍可按原逻辑越界退出",
                 ConfigStore.KEY_BOTTOM_EXIT_ONLY_AT_BOTTOM, true);
         addAvatarRow(uiCard, cfg);
@@ -1314,7 +1314,7 @@ public class MainActivity extends Activity {
         addMediaStyleRow(richCard, cfg);
         addSwitchRow(richCard, "显示通知总数量",
                 "开启后在左上角时间右侧显示当前通知条数；关闭后隐藏。修改后重启 SystemUI 生效",
-                ConfigStore.KEY_SHOW_NOTIFICATION_COUNT, true);
+                ConfigStore.KEY_SHOW_NOTIFICATION_COUNT, false);
         for (int i = 0; i < RICH_KEYS.length; i++) {
             // 已实现：按钮(0) / 回复(1) / 进度条(3)。
             // 未实现：图片(2) / Inbox(4) / Messaging(5) 强制关闭、灰色不可点击并标注（未实现）。
@@ -1501,7 +1501,7 @@ public class MainActivity extends Activity {
                 ConfigStore.MEDIA_STYLE_MINIMAL, ConfigStore.MEDIA_STYLE_NONE };
         final String[] labels = { "小米原生", "安卓原生", "基本功能", "无元素" };
         final int current = ConfigStore.normalizeMediaStyle(
-                cfg.optInt(ConfigStore.KEY_MEDIA_CONTROL_STYLE, ConfigStore.MEDIA_STYLE_MIUI));
+                cfg.optInt(ConfigStore.KEY_MEDIA_CONTROL_STYLE, ConfigStore.MEDIA_STYLE_MINIMAL));
         final TextView[] opts = new TextView[modes.length];
         for (int i = 0; i < modes.length; i++) {
             final int mode = modes[i];

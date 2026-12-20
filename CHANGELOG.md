@@ -2,6 +2,15 @@
 
 ## 2026-12-20
 
+### 调整：默认配置值
+
+- `show_group_header_always`：`true` → `false`（默认仅在展开分组时显示标题栏）。
+- `show_app_name_on_long_press`：`true` → `false`（长按管理态默认不追加 APP 名）。
+- `control_center_full_statusbar`：`true` → `false`（默认不接管状态栏热区，保持仅右侧进入控制中心；可在 App 开启整条状态栏接管）。
+- `show_notification_count`：`true` → `false`（左上角时间右侧默认隐藏通知总数）。
+- `media_control_style`：`0`（小米原生）→ `2`（基本功能）；缺失或非法值也回退到 `2`。
+- `ConfigStore.defaults()/load()`、`OverlayController` 启动回退、各 App 开关默认显示与 `NotificationOverlayView` 字段初始值同步调整；已保存的用户配置仍优先。
+
 ### 功能：配置化接管整条状态栏下滑进入控制中心
 
 - 新增用户配置 `control_center_full_statusbar`（默认 `true`）。

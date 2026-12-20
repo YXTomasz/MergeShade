@@ -109,11 +109,11 @@ final class ConfigStore {
             o.put("version", VERSION);
             o.put("app_started", false);
             o.put(KEY_DETECT_REQUESTED, false);
-            o.put(KEY_SHOW_GROUP_HEADER_ALWAYS, true);
-            o.put(KEY_SHOW_APP_NAME_ON_LONG_PRESS, true);
+            o.put(KEY_SHOW_GROUP_HEADER_ALWAYS, false);
+            o.put(KEY_SHOW_APP_NAME_ON_LONG_PRESS, false);
             o.put(KEY_BOTTOM_EXIT_ONLY_AT_BOTTOM, true);
-            o.put(KEY_CONTROL_CENTER_FULL_STATUSBAR, true);
-            o.put(KEY_SHOW_NOTIFICATION_COUNT, true);
+            o.put(KEY_CONTROL_CENTER_FULL_STATUSBAR, false);
+            o.put(KEY_SHOW_NOTIFICATION_COUNT, false);
             o.put(KEY_OVERSCROLL_DRAG_FACTOR, DEFAULT_OVERSCROLL_DRAG_FACTOR);
             o.put(KEY_GUIDE_COMPLETED, false);
             o.put(KEY_MODULE_PONG_AT, 0L);
@@ -127,7 +127,7 @@ final class ConfigStore {
             o.put(KEY_RICH_PROGRESS, true);
         o.put(KEY_RICH_INBOX, false);
         o.put(KEY_RICH_MESSAGING, false);
-            o.put(KEY_MEDIA_CONTROL_STYLE, MEDIA_STYLE_MIUI);
+            o.put(KEY_MEDIA_CONTROL_STYLE, MEDIA_STYLE_MINIMAL);
             o.put(KEY_LANDSCAPE, -1);
             o.put(KEY_PORTRAIT, -1);
             o.put(KEY_TOP_LANDSCAPE, -1);
@@ -186,11 +186,11 @@ final class ConfigStore {
             o.remove(LEGACY_KEY_TILE_TOP_LANDSCAPE);
             o.remove(LEGACY_KEY_TILE_TOP_PORTRAIT);
             o.put("version", VERSION);
-            if (!o.has(KEY_SHOW_GROUP_HEADER_ALWAYS)) o.put(KEY_SHOW_GROUP_HEADER_ALWAYS, true);
-            if (!o.has(KEY_SHOW_APP_NAME_ON_LONG_PRESS)) o.put(KEY_SHOW_APP_NAME_ON_LONG_PRESS, true);
+            if (!o.has(KEY_SHOW_GROUP_HEADER_ALWAYS)) o.put(KEY_SHOW_GROUP_HEADER_ALWAYS, false);
+            if (!o.has(KEY_SHOW_APP_NAME_ON_LONG_PRESS)) o.put(KEY_SHOW_APP_NAME_ON_LONG_PRESS, false);
             if (!o.has(KEY_BOTTOM_EXIT_ONLY_AT_BOTTOM)) o.put(KEY_BOTTOM_EXIT_ONLY_AT_BOTTOM, true);
-            if (!o.has(KEY_CONTROL_CENTER_FULL_STATUSBAR)) o.put(KEY_CONTROL_CENTER_FULL_STATUSBAR, true);
-            if (!o.has(KEY_SHOW_NOTIFICATION_COUNT)) o.put(KEY_SHOW_NOTIFICATION_COUNT, true);
+            if (!o.has(KEY_CONTROL_CENTER_FULL_STATUSBAR)) o.put(KEY_CONTROL_CENTER_FULL_STATUSBAR, false);
+            if (!o.has(KEY_SHOW_NOTIFICATION_COUNT)) o.put(KEY_SHOW_NOTIFICATION_COUNT, false);
             if (!o.has(KEY_OVERSCROLL_DRAG_FACTOR)) {
                 o.put(KEY_OVERSCROLL_DRAG_FACTOR, DEFAULT_OVERSCROLL_DRAG_FACTOR);
             }
@@ -210,9 +210,9 @@ final class ConfigStore {
             if (!o.has(KEY_RICH_PROGRESS)) o.put(KEY_RICH_PROGRESS, true);
             if (!o.has(KEY_RICH_INBOX)) o.put(KEY_RICH_INBOX, false);
             if (!o.has(KEY_RICH_MESSAGING)) o.put(KEY_RICH_MESSAGING, false);
-            int mediaStyle = o.optInt(KEY_MEDIA_CONTROL_STYLE, MEDIA_STYLE_MIUI);
+            int mediaStyle = o.optInt(KEY_MEDIA_CONTROL_STYLE, MEDIA_STYLE_MINIMAL);
             if (mediaStyle < MEDIA_STYLE_MIUI || mediaStyle > MEDIA_STYLE_NONE) {
-                mediaStyle = MEDIA_STYLE_MIUI;
+                mediaStyle = MEDIA_STYLE_MINIMAL;
             }
             o.put(KEY_MEDIA_CONTROL_STYLE, mediaStyle);
             // 图片 / 播放控件 / Inbox / Messaging 尚未实现：强制关闭，旧配置里的 true 也不再生效。
@@ -236,7 +236,7 @@ final class ConfigStore {
     }
 
     static int normalizeMediaStyle(int style) {
-        return style >= MEDIA_STYLE_MIUI && style <= MEDIA_STYLE_NONE ? style : MEDIA_STYLE_MIUI;
+        return style >= MEDIA_STYLE_MIUI && style <= MEDIA_STYLE_NONE ? style : MEDIA_STYLE_MINIMAL;
     }
 
     static synchronized boolean save(Context ctx, JSONObject o) {

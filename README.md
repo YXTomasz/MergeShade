@@ -37,7 +37,7 @@ App「使用前准备」页会读取 `ro.mi.os.version.*` / `ro.miui.ui.version.
 - IM 头像消息（带 `largeIcon`）：支持三种显示方式——不显示（普通应用图标）/ APP 图标位置（圆形头像 + 右下角应用小图标）/ 右侧（左侧普通图标、时间下方圆角方形头像）
 - 富样式开关现状：
   - 已实现并默认开启：**按钮通知、回复通知、进度条通知**
-  - 未实现（App 内标注「（未实现）」、开关强制关闭并灰显不可修改）：图片通知、播放控件通知、多行通知（Inbox）、聊天消息（Messaging）
+  - 未实现（App 内标注「（未实现）」、开关强制关闭并灰显不可修改）：图片通知、多行通知（Inbox）、聊天消息（Messaging）
 - 底部上滑退出策略（`bottom_exit_only_at_bottom`，默认 true）：手势开始时列表未滑到底时本次不退出，只滚动；已在底部或列表本来就短时才执行原底部越界退出
 
 ### 越界回弹
@@ -69,8 +69,8 @@ App「使用前准备」页会读取 `ro.mi.os.version.*` / `ro.miui.ui.version.
 - 主设置页：
   - 六项边距为可编辑数字框，标题直接显示允许范围（按设备短边自适应）：左边距 `1–短边/5`、上边距 `1–短边/2`、列表顶部缩进 `0–短边×3/4`（本机短边 2136px 时为 1–427 / 1–1068 / 0–1602）
   - 失去输入焦点或点击其他位置时自动保存；超出范围自动钳制到最小/最大值；空值或非数字恢复旧值
-  - 交互与外观：整个状态栏下滑打开控制中心（默认开启；关闭后恢复系统原生热区）、折叠标题栏常显、长按显示 APP 名、底部上滑退出策略、越界拖动阻尼（12dp 加粗轨道 + 26dp 滑块，56dp 触控高度）、IM 头像显示方式分段选择
-  - 通知样式：显示通知总数量（默认开启；关闭后重启隐藏时间右侧的数量）、3 个可用开关 + 3 个未实现灰显开关；媒体控件样式四档：小米原生 / 安卓原生 / 基本功能 / 无元素（标题与四段选项同一排）
+  - 交互与外观：整个状态栏下滑打开控制中心（默认关闭，开启后接管整条状态栏；关闭时恢复系统原生热区）、折叠标题栏常显（默认关闭）、长按显示 APP 名（默认关闭）、底部上滑退出策略（默认开启）、越界拖动阻尼（12dp 加粗轨道 + 26dp 滑块，56dp 触控高度）、IM 头像显示方式分段选择（默认 APP 图标位置）
+  - 通知样式：显示通知总数量（默认关闭；开启后显示时间右侧的数量）、3 个可用开关 + 3 个未实现灰显开关；媒体控件样式四档：小米原生 / 安卓原生 / 基本功能（默认）/ 无元素（标题与四段选项同一排）
   - 配置文件：导入 JSON / 导出 JSON 到系统 Download 文件夹（MediaStore，无需存储权限）
   - 所有可修改项保存在应用私有 `files/mergeshade_config.json`
 
@@ -90,7 +90,7 @@ App「使用前准备」页会读取 `ro.mi.os.version.*` / `ro.miui.ui.version.
 ### 整个状态栏下滑进入控制中心（`control_center_full_statusbar`）
 
 - 原生 HyperOS 在平板上的 `ControlCenterEventHandlerImpl.getCtrlHotZoneShare()` 返回右侧 25% 热区，只有该区域的状态栏下滑走控制中心事件链，其余区域进入原生通知中心。
-- 开启该配置（默认开启）后，Hook 在上述热区计算处临时返回 `1.0`，让从状态栏任意位置开始的下滑都进入原生控制中心跟手事件链；不伪造触摸、不修改右侧原生面板，通知层继续跟随原展开回调。关闭后恢复系统原生热区。
+- 开启该配置后，Hook 在上述热区计算处临时返回 `1.0`，让从状态栏任意位置开始的下滑都进入原生控制中心跟手事件链；不伪造触摸、不修改右侧原生面板，通知层继续跟随原展开回调。默认关闭，保持系统原生热区；开启后需重启 SystemUI。
 - 原生通知中心仍可由控制中心向右滑进入。修改配置后需重启 SystemUI。
 
 ### 触摸测试记录（调试 / 反馈）
@@ -213,17 +213,17 @@ adb install -r app/build/outputs/apk/debug/app-debug.apk
 | `overscroll_drag_factor` | 通知列表越界拖动阻尼系数：位移 = 手指越界距离 × 系数；默认 0.40，可调 0.20–0.80，越大越跟手。App 页面回弹使用固定 Miuix 物理，不受此值影响 |
 | `avatar_display_mode` | IM 头像显示方式：0 不显示 / 1 APP图标位置 / 2 右侧（时间下方圆角方形头像） |
 | `detect_requested` | 请求 SystemUI 检测横竖屏边距；App 发起检测时置 true，两个方向完成后模块清除 |
-| `show_group_header_always` | 分组标题栏是否常显（false = 仅展开时显示） |
-| `show_app_name_on_long_press` | 长按管理态标题后是否追加 `[APP名]` |
+| `show_group_header_always` | 分组标题栏是否常显（默认 false = 仅展开时显示） |
+| `show_app_name_on_long_press` | 长按管理态标题后是否追加 `[APP名]`（默认 false） |
 | `bottom_exit_only_at_bottom` | 底部上滑退出策略：true=手势开始时列表未到底则本次不退出（默认）；false=旧逻辑 |
-| `control_center_full_statusbar` | 整个状态栏下滑是否进入控制中心：true=接管整条状态栏宽度（默认）；false=恢复系统原生热区。修改后重启 SystemUI 生效 |
-| `show_notification_count` | 通知页左上角时间右侧是否显示当前通知总数量：true=显示（默认）；false=隐藏。修改后重启 SystemUI 生效 |
+| `control_center_full_statusbar` | 整个状态栏下滑是否进入控制中心：true=接管整条状态栏宽度；false=恢复系统原生热区（默认）。修改后重启 SystemUI 生效 |
+| `show_notification_count` | 通知页左上角时间右侧是否显示当前通知总数量：true=显示；false=隐藏（默认）。修改后重启 SystemUI 生效 |
 | `guide_completed` | 新手指引完成后为 true，App 启动直接进主设置页 |
 | `module_pong_at` | 权限页 PING 时 SystemUI 模块回写的时间戳；用于判断 LSPosed 激活 + 作用域勾选 |
 | `margin_landscape_at` / `margin_portrait_at` | 最近一次横屏/竖屏边距识别成功的时间戳；App 用于逐方向 Toast 和完成判断 |
 | `rich_buttons` / `rich_reply` / `rich_progress` | 已实现的富样式开关：按钮 / 回复 / 进度条（默认 true） |
 | `rich_picture` / `rich_inbox` / `rich_messaging` | 未实现样式：图片 / Inbox / Messaging；`ConfigStore.load` 强制 false，App 开关灰显不可改并标注（未实现） |
-| `media_control_style` | 媒体控件通知样式：0=小米原生（默认）、1=安卓原生、2=基本功能、3=无元素；缺失或非法值归 0，修改后重启 SystemUI 生效。旧的 `rich_media` 不再作为开关使用并被强制关闭 |
+| `media_control_style` | 媒体控件通知样式：0=小米原生、1=安卓原生、2=基本功能（默认）、3=无元素；缺失或非法值归 2，修改后重启 SystemUI 生效。旧的 `rich_media` 不再作为开关使用并被强制关闭 |
 | **不写入 JSON：触摸记录按钮显示状态** | App `SharedPreferences("mergeshade_ui").getBoolean("touch_log_button_visible", false)`；切换后发 `ACTION_TOUCH_LOG_VISIBILITY` 实时生效；读取旧配置时会清理遗留的 `touch_log_enabled` 键 |
 | `version` / `app_started` / `app_started_at` / `updated_at` | 配置版本、首次启动标记与时间戳（内部字段） |
 
