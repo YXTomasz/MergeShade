@@ -1,3 +1,4 @@
+
 # MergeShade（合并通知栏）
 
 小米平板 **HyperOS 4** 的 LSPosed 模块：在控制中心页面左侧的空白区域自绘一套通知列表，把「控制中心」和「通知中心」合并到同一页；
@@ -11,11 +12,27 @@
 
 模块依赖小米 SystemUI 的 `MiuiNotificationListener`、HyperOS 控制中心插件 `miui.systemui.plugin` 中的 `ControlCenterWindowViewImpl`，以及 MIUI/HyperOS 的 `MiuiMultiWindowUtils.packageSupportFreeform` 等专有接口，因此仅适用于小米HyperOS系统。
 
-| 系统 | 状态 |
-| --- | --- |
-| HyperOS 4（本机小米平板实机验证） | 可用 |
-| HyperOS 1–3 | 未测试 |
-| MIUI / 非 HyperOS 系统 | 不可用 |
+
+## 样例
+<img width="400" alt="Screenshot_2026-12-20-16-06-31-145_com miui home" src="https://github.com/user-attachments/assets/51a50858-c82d-476c-8ba2-8b986f74ff5e" />
+  <br>
+  <sub>基本界面</sub>
+</p>
+
+<img width="400" alt="Screenshot_2026-12-20-16-08-06-718_com miui home" src="https://github.com/user-attachments/assets/779a1686-e660-4080-8b06-7ddd960e88dd" />
+  <br>
+  <sub>顶部调用控制中心自带的渐变模糊</sub>
+</p>
+
+<img width="400" alt="Screenshot_2026-12-20-16-07-21-257_com android s" src="https://github.com/user-attachments/assets/eb2721b6-0143-45fa-8801-22eaf25987b6" />
+  <br>
+  <sub>特殊可交互通知：Shizuku ADB配对</sub>
+</p>
+
+<img width="400" alt="Screenshot_2026-12-20-16-07-50-418_com miui home" src="https://github.com/user-attachments/assets/314522cf-b135-4b93-b414-05c235db0664" />
+  <br>
+  <sub>多按钮的可交互通知</sub>
+</p>
 
 
 ## 功能
