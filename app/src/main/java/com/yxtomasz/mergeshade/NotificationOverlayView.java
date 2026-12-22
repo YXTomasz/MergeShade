@@ -5,6 +5,8 @@ import android.animation.AnimatorListenerAdapter;
 import android.animation.ValueAnimator;
 import android.content.Context;
 import android.content.res.Configuration;
+import android.content.res.Resources;
+import android.view.LayoutInflater;
 import android.graphics.Bitmap;
 import android.graphics.Color;
 import android.graphics.Outline;
@@ -29,9 +31,11 @@ import android.text.style.StyleSpan;
 import android.text.InputType;
 import android.util.Log;
 import android.util.TypedValue;
+import android.util.AttributeSet;
 import android.view.GestureDetector;
 import android.view.Gravity;
 import android.view.HapticFeedbackConstants;
+import android.view.KeyEvent;
 import android.view.MotionEvent;
 import android.view.VelocityTracker;
 import android.view.View;
@@ -47,6 +51,7 @@ import android.view.animation.OvershootInterpolator;
 import android.view.inputmethod.EditorInfo;
 import android.widget.FrameLayout;
 import android.widget.ImageView;
+import android.widget.ImageButton;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.SeekBar;
@@ -146,6 +151,10 @@ public final class NotificationOverlayView extends FrameLayout {
     private final Map<String, Boolean> expandedGroups = new HashMap<>();
     /** row -> 标题 TextView / Item（管理态在标题后拼 [APP名] 时需要） */
     private final Map<View, TextView> rowTitleViews = new java.util.WeakHashMap<>();
+    /** row -> 正文 TextView（长按管理态时判断是否可向上拉长显示完整用）。 */
+    private final Map<View, TextView> rowBodyViews = new java.util.WeakHashMap<>();
+    /** 模态副本 row -> 展开态正文副本文本（原生 mContractedChild / mExpandedChild 的两套 child 思路）。 */
+    private final Map<View, TextView> rowBodyExpandedViews = new java.util.WeakHashMap<>();
     private final Map<View, DataStore.Item> rowItems = new java.util.WeakHashMap<>();
     /** 折叠通知：是否始终显示折叠标题栏（默认 true=现在效果；false=仅展开时显示，同原生）。 */
     private boolean showGroupHeaderAlways = false;
@@ -269,6 +278,8 @@ public final class NotificationOverlayView extends FrameLayout {
     @Override
     protected void onDetachedFromWindow() {
         main.removeCallbacks(titleClockTick);
+        // Overlay 被重建/移除时，独立 ModalHost 窗口不会随 View 树一起消失，必须显式收掉。
+        if (modalHost != null) hideModalHost(modalHost, false);
         super.onDetachedFromWindow();
     }
 
@@ -296,6 +307,11 @@ public final class NotificationOverlayView extends FrameLayout {
     private ViewTreeObserver.OnPreDrawListener pendingEnterPreDraw;
     private int externalExiting;
     private List<DataStore.Item> pendingItems;
+    /**
+     * DISABLE 退出已经用模态收缩动画移走对应通知；下一次 setItems 不再给这个 key
+     * 播外部删除/补位动画（用户要求动画结束时列表里它已经不存在）。
+     */
+    private String suppressRemovalAnimationKey;
 
     /** 一个分组在界面上的节点（单条通知时 block 就是那张卡片本身）。 */
     private static final class GroupNode {
@@ -312,6 +328,68 @@ public final class NotificationOverlayView extends FrameLayout {
     private DataStore.Item managedItem;
     private boolean managedIsGroup;
     private LinearLayout managedPills;
+    private View managedMiniBar;
+    private MiniWindowDragController miniWindowDrag;
+    private TextView managedBodyExpandedView;
+    private TextView managedBodyCollapsedView;
+    private ModalContentView managedBodyContentView;
+    private ValueAnimator manageGrowAnim;
+    /** 第1-2步：走原生模板的 ModalNotificationRow 的 ModalWindowViewPort 壳层（其它行仍为 null → 旧逻辑）。 */
+    private ModalWindowViewPort managedModalPort;
+    /** 原生 ModalExitMode 名（FOCUS/DISABLE/FOLD/MORE）：决定 port 退出走 exit/quickExit 等 ease。 */
+    // 普通外部/空白退出应走原生 OTHER：位移+高度收缩；FOCUS 只用于焦点退出（transitionAlpha 淡出）。
+    private String managedExitMode = "OTHER";
+    /** 新模态独立宿主：与旧全屏 ManageLayer 同级 sibling；只承载 ModalWindowViewPort 路径（row/menu/miniBar）。 */
+    private FrameLayout modalHost;
+    /**
+     * 新模态的独立顶层窗口。非空表示 modalHost 已经加到 WindowManager 而不是当前 Overlay 的
+     * View 树里；此时所有坐标都是整个屏幕坐标，控制中心的 panel alpha/scale/收起不会再影响它。
+     * 若系统拒绝这个窗口，退回旧的 overlay 内 hosted 路径（本字段为 null）。
+     */
+    private WindowManager modalHostWindowManager;
+    /** 进入模态时的屏幕方向；期间方向变化时直接取消模态，不播放退场动画。 */
+    private int modalHostOrientation;
+    private boolean modalHostExiting;
+    /** 长按进入模态后，原 NotificationShade 窗口里的同一串手势还会继续到达 Overlay；
+     *  首次到达时需要补一个合成 DOWN，模态 helper 才能原地接续下拉（复刻 ModalControllerImpl.maybeDispatchMotionEvent）。 */
+    private boolean modalGestureDownInjected;
+    /** 回复发送：等模态完全收起后再真正发送 RemoteInput（避免应用提前更新导致模态状态提前结束）。 */
+    private Runnable afterModalExitAction;
+    /** 阶段 4：模态到小窗的本地形变进行中；期间冻结 ModalHost，不接受退出/刷新/触摸。 */
+    private boolean miniWindowMorphActive;
+    private int miniWindowMorphToken;
+    private ValueAnimator miniWindowMorphAnim;
+    private Runnable miniWindowMorphTimeout;
+    private Runnable miniWindowMorphFadeStarter;
+    private DataStore.MiniWindowLaunch miniWindowMorphLaunch;
+    private FrameLayout miniWindowMorphHost;
+    private ModalNotificationRow miniWindowMorphRow;
+    private DataStore.Item miniWindowMorphItem;
+    private boolean miniWindowMorphSent;
+    /** 形变末端时手还没松：不 send，等手指拖动完、抬起再启动。 */
+    private boolean miniWindowMorphTouchDown;
+    private boolean miniWindowMorphReachedEnd;
+    private boolean miniWindowMorphAwaitingRelease;
+    private float miniWindowMorphLastTouchX;
+    private float miniWindowMorphLastTouchY;
+    private float miniWindowMorphDragLastX;
+    private float miniWindowMorphDragLastY;
+    /** miniBar 启动小窗后，通知已取消但 DOWNPULL 退场还在进行：等 hideModalHost 收尾后再刷新。 */
+    private boolean miniWindowRefreshAfterExit;
+    /** ModalHost 内的窗口化遮罩（scrim）：替代原生窗口级 setBlurRatio；alpha 随进入/退出动画。 */
+    private View modalHostScrim;
+    /** ModalHost 内独立外框层（为后续 transitionAlpha/过渡预留）；row/menu/miniBar 都挂在这一层。 */
+    private FrameLayout modalHostFrameLayer;
+    private ValueAnimator modalHostScrimAnim;
+    private int modalHostCardW;
+    private int modalHostLayerH;
+    private int modalHostMiniExtraH;
+    /** 展开模态时，是否已到末段开始 contracted→expanded 的 selectLayout transform。 */
+    private boolean manageBodyTransformStarted;
+    /** 进入管理态时被隐藏的原列表行；退出动画结束时恢复可见（对齐原生 isRowInModalState + INVISIBLE）。 */
+    private View managedSourceRow;
+    /** createRow 期间：为 true 时正文会包一层 FrameLayout，放「折叠/展开」两个 TextView 子 child。 */
+    private boolean creatingModalCopy;
     private ViewGroup managedOriginParent;
     private int managedOriginIndex;
     private ViewGroup.LayoutParams managedOriginLp;
@@ -521,7 +599,160 @@ public final class NotificationOverlayView extends FrameLayout {
     }
 
     boolean isManaging() {
-        return manageLayer != null || managingPending;
+        return manageLayer != null || modalHost != null || managingPending;
+    }
+
+    /**
+     * 模态打开期间 OverlayController.refreshNow 因 isManaging() 直接 return（不重建列表），
+     * 但进度通知仍会持续 notify（~250ms 一次）。这里把新快照的进度值原位写回当前模态的
+     * 模板 ProgressBar，让模态里的进度条继续走。
+     */
+    void applyLiveProgressWhileManaging(List<DataStore.Item> items) {
+        if (!isManaging() || managedItem == null || items == null) return;
+        // 注意：ModalHost 路径没有给 managedRow 赋值（老 ManageLayer 路径才会）。模态行取 port 的 mModalRow。
+        View bodyRow = managedRow != null ? managedRow
+                : (managedModalPort != null ? managedModalPort.getModalRow() : null);
+        if (bodyRow == null) return;
+        DataStore.Item now = null;
+        for (DataStore.Item it : items) {
+            if (it != null && TextUtils.equals(it.key, managedItem.key)) { now = it; break; }
+        }
+        if (now == null) return;
+        boolean changed = now.progress != managedItem.progress
+                || now.progressMax != managedItem.progressMax
+                || now.progressIndeterminate != managedItem.progressIndeterminate;
+        boolean textChanged = !TextUtils.equals(now.title, managedItem.title)
+                || !TextUtils.equals(now.text, managedItem.text);
+        if (!changed && !textChanged) return;
+        if (changed) {
+            applyProgressToProgressBars(bodyRow, now);
+        }
+        if (textChanged) {
+            applySnapshotTextWhileManaging(bodyRow, now);
+        }
+        // 模态期间列表没有走 setItems → 列表 row 视图还是旧视觉。同步原位刷列表 row：
+        // 这样退出模态、列表重新露出的瞬间就是真实进度，不会再先闪旧值再等 220ms 刷新。
+        try {
+            View listRow = managedItem.key == null ? null : rowViews.get(managedItem.key);
+            if (listRow != null) {
+                ProgressRef ref = progressRefs.get(managedItem.key);
+                if (ref != null && ref.bar != null) applyProgressFields(ref, now);
+                else applyNativeProgressRowLive(listRow, now);
+            }
+        } catch (Throwable t) {
+            Log.w(MergeShadeModule.TAG, "live progress list-side sync failed", t);
+        }
+        managedItem.progress = now.progress;
+        managedItem.progressMax = now.progressMax;
+        managedItem.progressIndeterminate = now.progressIndeterminate;
+        managedItem.title = now.title;
+        managedItem.text = now.text;
+    }
+
+    private static android.widget.ProgressBar findProgressBarView(View v) {
+        if (v == null) return null;
+        if (v instanceof android.widget.ProgressBar) return (android.widget.ProgressBar) v;
+        if (v instanceof ViewGroup) {
+            ViewGroup g = (ViewGroup) v;
+            for (int i = 0; i < g.getChildCount(); i++) {
+                android.widget.ProgressBar pb = findProgressBarView(g.getChildAt(i));
+                if (pb != null) return pb;
+            }
+        }
+        return null;
+    }
+
+    private static void applyProgressToProgressBars(View v, DataStore.Item now) {
+        if (v == null) return;
+        if (v instanceof android.widget.ProgressBar) {
+            android.widget.ProgressBar pb = (android.widget.ProgressBar) v;
+            try {
+                if (now.progressIndeterminate) {
+                    pb.setIndeterminate(true);
+                } else {
+                    pb.setIndeterminate(false);
+                    pb.setMax(Math.max(1, now.progressMax));
+                    pb.setProgress(now.progress);
+                }
+            } catch (Throwable t) {
+                Log.w(MergeShadeModule.TAG, "live progress apply failed", t);
+            }
+        }
+        if (v instanceof ViewGroup) {
+            ViewGroup g = (ViewGroup) v;
+            for (int i = 0; i < g.getChildCount(); i++) applyProgressToProgressBars(g.getChildAt(i), now);
+        }
+    }
+
+    /** 进度通知标题/正文里携带百分比（“实时进度 42%”），模态里也要同步更新。 */
+    private void applySnapshotTextWhileManaging(View bodyRow, DataStore.Item now) {
+        try {
+            // 注意：覆盖视图 getResources() 是插件 context（没有 SystemUI 资源包）→ getIdentifier=0。
+            // 模板 view 的 context 是 RemoteViews.apply 时用的 SystemUI Context，要用它的 resources。
+            android.content.res.Resources res = findSysuiResources(bodyRow);
+            if (res == null) {
+                Log.w(MergeShadeModule.TAG, "live text: no sysui resources found");
+                return;
+            }
+            int titleId = res.getIdentifier("title", "id", "com.android.systemui");
+            int textId = res.getIdentifier("text", "id", "com.android.systemui");
+            if (titleId != 0) setTextByIdRecursive(bodyRow, titleId, now.title);
+            if (textId != 0) setTextByIdRecursive(bodyRow, textId, now.text);
+        } catch (Throwable t) {
+            Log.w(MergeShadeModule.TAG, "live text update failed", t);
+        }
+    }
+
+    private static int setTextByIdRecursive(View v, int id, CharSequence text) {
+        if (v == null) return 0;
+        int n = 0;
+        if (v.getId() == id && v instanceof TextView) {
+            ((TextView) v).setText(text == null ? "" : text);
+            n++;
+        }
+        if (v instanceof ViewGroup) {
+            ViewGroup g = (ViewGroup) v;
+            for (int i = 0; i < g.getChildCount(); i++) {
+                n += setTextByIdRecursive(g.getChildAt(i), id, text);
+            }
+        }
+        return n;
+    }
+
+    /** 找带 SystemUI 资源包 Resources 的 view context（模板块的 context 是 sysui 的，row 自己是插件 ctx）。 */
+    private static android.content.res.Resources findSysuiResources(View v) {
+        if (v == null) return null;
+        try {
+            android.content.res.Resources r = v.getContext().getResources();
+            if (r != null && r.getIdentifier("title", "id", "com.android.systemui") != 0) return r;
+        } catch (Throwable ignored) {
+        }
+        if (v instanceof ViewGroup) {
+            ViewGroup g = (ViewGroup) v;
+            for (int i = 0; i < g.getChildCount(); i++) {
+                android.content.res.Resources r = findSysuiResources(g.getChildAt(i));
+                if (r != null) return r;
+            }
+        }
+        return null;
+    }
+
+    /** 退出模态的收缩动画正在播放（列表已淡入可见，但旧 layer 尚未移除）。 */
+    boolean isManageExitingNow() {
+        return (manageExiting && manageLayer != null) || (modalHostExiting && modalHost != null);
+    }
+
+    /**
+     * 退出动画期间收到新的触摸起点：先把上一次模态退出立即收尾（移除旧 layer、恢复源行可见与触摸），
+     * 再让这次的 DOWN 走正常列表分发。否则列表虽已淡入可见，第一次点击/滑动/长按仍会被旧 layer 吃掉。
+     */
+    void completeManageExitForNewTouch() {
+        if (modalHostExiting && modalHost != null) {
+            hideModalHost(modalHost, false);
+            return;
+        }
+        if (!manageExiting || manageLayer == null) return;
+        finishManageExit(manageLayer, false);
     }
 
     // ---------------------------------------------------------------- 与右侧控制中心对齐用的测量/调节
@@ -532,6 +763,11 @@ public final class NotificationOverlayView extends FrameLayout {
         int[] l = new int[2];
         titleView.getLocationInWindow(l);
         return l[1] + titleView.getHeight() / 2;
+    }
+
+    /** 当前生效的标题栏顶部偏移（px）；全高叠加层的 LP.topMargin 恒为 0，不能再从那里读。 */
+    int getHeaderTopOffsetPx() {
+        return headerTopOffsetPx;
     }
 
     /**
@@ -697,7 +933,7 @@ public final class NotificationOverlayView extends FrameLayout {
 
     void cancelManageMode() {
         managingPending = false;
-        if (manageLayer != null || manageExiting) {
+        if (manageLayer != null || modalHost != null || manageExiting || modalHostExiting) {
             exitManageMode(true);
         }
     }
@@ -716,14 +952,26 @@ public final class NotificationOverlayView extends FrameLayout {
 
     /** 在复刻区域以外点击：只退出通知管理界面，保留控制中心。 */
     void dismissManageFromOutside() {
-        if (manageLayer == null) return;
+        if (manageLayer == null && modalHost == null) return;
         exitManageModeAnimated(true);
     }
 
     // ---------------------------------------------------------------- 数据刷新
 
     void setItems(List<DataStore.Item> items) {
+        if (miniWindowMorphActive) {
+            // 形变/启动期间应用/SystemUI 的列表刷新不能销毁 ModalHost 或重建列表。
+            return;
+        }
+        // miniBar 启动小窗后的 DOWNPULL 退场期间，系统通知更新（例如打开目标应用时
+        // 它自己清掉通知）不能让 setItems 立刻 destroy 掉正在跑的退场；最新数据先不处理，
+        // 退出完成/启动后的延迟 dismiss 会请求刷新并拿到最新快照。
+        if (modalHost != null && modalHostExiting && "DOWNPULL".equals(managedExitMode)) {
+            return;
+        }
         exitManageMode(false);
+        String suppressedRemovalKey = suppressRemovalAnimationKey;
+        suppressRemovalAnimationKey = null;
         if (items == null) items = new ArrayList<>();
         items = applyMediaPin(items);
         if (externalExiting > 0) {
@@ -732,8 +980,10 @@ public final class NotificationOverlayView extends FrameLayout {
             return;
         }
         if (lastItems != null && tryLiveUpdateProgress(items)) return;
+        if (lastItems != null && tryLiveRebindChanged(items)) return;
         if (lastItems != null && sameData(lastItems, items)) return;
         if (lastItems != null && !lastItems.isEmpty()
+                && !isOnlySuppressedRemoval(items, suppressedRemovalKey)
                 && shouldAnimateRemoval(items) && startExternalExit(items)) {
             return;
         }
@@ -872,7 +1122,9 @@ public final class NotificationOverlayView extends FrameLayout {
      */
     private boolean tryLiveUpdateProgress(List<DataStore.Item> items) {
         List<DataStore.Item> old = lastItems;
-        if (old == null || old.size() != items.size()) return false;
+        if (old == null || old.size() != items.size()) {
+            return false;
+        }
         boolean anyChange = false;
         for (int i = 0; i < old.size(); i++) {
             DataStore.Item x = old.get(i);
@@ -908,7 +1160,12 @@ public final class NotificationOverlayView extends FrameLayout {
                     || x.progressIndeterminate != y.progressIndeterminate;
             if (liveDiff || timeDiff) {
                 ProgressRef ref = y.key == null ? null : progressRefs.get(y.key);
-                if (ref == null || ref.bar == null) return false;
+                boolean hasRef = ref != null && ref.bar != null;
+                if (!hasRef) {
+                    // 迁移后进度通知走原生模板（没有 ProgressRef）：从列表 row 里找模板的 ProgressBar。
+                    View rv = y.key == null ? null : rowViews.get(y.key);
+                    if (rv == null || findProgressBarView(rv) == null) return false;
+                }
                 anyChange = true;
             }
         }
@@ -934,12 +1191,112 @@ public final class NotificationOverlayView extends FrameLayout {
             x.progress = y.progress;
             x.progressMax = y.progressMax;
             x.progressIndeterminate = y.progressIndeterminate;
-            applyProgressFields(y.key == null ? null : progressRefs.get(y.key), y);
-            Log.i(MergeShadeModule.TAG, "progress live update key=" + y.key + " " + y.progress + "/" + y.progressMax
-                    + (y.progressIndeterminate ? " indeterminate" : ""));
+            ProgressRef ref2 = y.key == null ? null : progressRefs.get(y.key);
+            if (ref2 != null && ref2.bar != null) {
+                applyProgressFields(ref2, y);
+            } else {
+                View rv = y.key == null ? null : rowViews.get(y.key);
+                if (rv != null) applyNativeProgressRowLive(rv, y);
+            }
         }
         lastItems = new ArrayList<>(items);
         return true;
+    }
+
+    /** 原生模板列表 row 的进度原位刷新：模板 ProgressBar + id=title/text 的 TextView。 */
+    private void applyNativeProgressRowLive(View row, DataStore.Item item) {
+        try {
+            applyProgressToProgressBars(row, item);
+            android.content.res.Resources res = findSysuiResources(row);
+            if (res == null) return;
+            int titleId = res.getIdentifier("title", "id", "com.android.systemui");
+            int textId = res.getIdentifier("text", "id", "com.android.systemui");
+            if (titleId != 0) setTextByIdRecursive(row, titleId, item.title);
+            if (textId != 0) setTextByIdRecursive(row, textId, item.text);
+        } catch (Throwable t) {
+            Log.w(MergeShadeModule.TAG, "native progress row live update failed", t);
+        }
+    }
+
+    private static final String NATIVE_TEMPLATE_ROW_TAG = "mergeshade:nativeTemplateRow";
+
+    /**
+     * 层2：同一 row 对象上的 content 重绑（对应原生 NotificationRowContentBinder.bindContent）。
+     * 不删 rowViews 里的 holder（= 原生的同一个 ExpandableNotificationRow 对象）：只把 holder 里的
+     * 模板 content 换成按新 Item 由 NativeCardFactory 重新构建 view 并重新 wrap。
+     * 条件：列表 key 顺序/数量不变，且所有有变化的行都是 native-template 单行。
+     */
+    private boolean tryLiveRebindChanged(List<DataStore.Item> items) {
+        List<DataStore.Item> old = lastItems;
+        if (old == null || old.size() != items.size()) return false;
+        List<Integer> changed = new ArrayList<>();
+        for (int i = 0; i < old.size(); i++) {
+            DataStore.Item x = old.get(i);
+            DataStore.Item y = items.get(i);
+            if (x == null || y == null) {
+                if (x != y) return false;
+                continue;
+            }
+            if (!TextUtils.equals(x.key, y.key)) return false;
+            if (!itemEqualForRebind(x, y)) changed.add(i);
+        }
+        if (changed.isEmpty()) return true;
+        for (int i : changed) {
+            DataStore.Item y = items.get(i);
+            View rv = y.key == null ? null : rowViews.get(y.key);
+            if (!isNativeTemplateRow(rv) || !useNativeTemplateCard(y)) return false;
+        }
+        for (int i : changed) {
+            DataStore.Item x = old.get(i);
+            DataStore.Item y = items.get(i);
+            View rv = rowViews.get(y.key);
+            if (!rebindNativeTemplateRow(rv, y)) return false;
+            y.expandedSig = x.expandedSig;
+        }
+        lastItems = new ArrayList<>(items);
+        return true;
+    }
+
+    private static boolean itemEqualForRebind(DataStore.Item x, DataStore.Item y) {
+        return TextUtils.equals(x.pkg, y.pkg)
+                && TextUtils.equals(x.title, y.title)
+                && TextUtils.equals(x.text, y.text)
+                && TextUtils.equals(x.appLabel, y.appLabel)
+                && x.time == y.time
+                && x.clearable == y.clearable
+                && x.ongoing == y.ongoing
+                && x.isMedia == y.isMedia
+                && x.progress == y.progress
+                && x.progressMax == y.progressMax
+                && x.progressIndeterminate == y.progressIndeterminate
+                && TextUtils.equals(x.styleSig, y.styleSig);
+    }
+
+    private static boolean isNativeTemplateRow(View v) {
+        return v != null && NATIVE_TEMPLATE_ROW_TAG.equals(v.getTag());
+    }
+
+    private boolean rebindNativeTemplateRow(View holder, DataStore.Item item) {
+        if (!(holder instanceof FrameLayout)) return false;
+        FrameLayout h = (FrameLayout) holder;
+        try {
+            View nv = NativeCardFactory.buildContent(getContext(), item);
+            if (nv == null) return false;
+            NativeViewWrapperLite.wrap(nv, item);
+            h.removeAllViews();
+            h.addView(nv, new FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+            final DataStore.Item it = item;
+            h.setOnClickListener(v -> listener.onClick(it));
+            View.OnTouchListener otl = rowTouchMap.get(h);
+            if (otl instanceof RowTouch) ((RowTouch) otl).updateItem(item);
+            rowItems.put(h, item);
+            h.requestLayout();
+            return true;
+        } catch (Throwable t) {
+            Log.w(MergeShadeModule.TAG, "native template row rebind failed pkg=" + item.pkg, t);
+            return false;
+        }
     }
 
     /** 列表可见且确实有通知消失时，才值得播放删除过渡动画。 */
@@ -955,6 +1312,22 @@ public final class NotificationOverlayView extends FrameLayout {
             if (it.key != null && !newKeys.contains(it.key)) return true;
         }
         return false;
+    }
+
+    /** 本次 setItems 若只少了已由模态 DISABLE 动画移走的那个 key，则跳过列表补位动画。 */
+    private boolean isOnlySuppressedRemoval(List<DataStore.Item> items, String suppressedKey) {
+        if (suppressedKey == null || lastItems == null) return false;
+        Set<String> newKeys = new HashSet<>();
+        for (DataStore.Item it : items) {
+            if (it != null && it.key != null) newKeys.add(it.key);
+        }
+        int missing = 0;
+        for (DataStore.Item it : lastItems) {
+            if (it == null || it.key == null || newKeys.contains(it.key)) continue;
+            missing++;
+            if (!suppressedKey.equals(it.key)) return false;
+        }
+        return missing > 0;
     }
 
     /**
@@ -1123,6 +1496,8 @@ public final class NotificationOverlayView extends FrameLayout {
         listContainer.removeAllViews();
         rowViews.clear();
         rowTitleViews.clear();
+        rowBodyViews.clear();
+        rowBodyExpandedViews.clear();
         rowItems.clear();
         groupNodes.clear();
         richRefs.clear();
@@ -1502,7 +1877,6 @@ public final class NotificationOverlayView extends FrameLayout {
                         handedOff = true;
                         v.cancelLongPress();
                         v.setPressed(false);
-                        Log.i(MergeShadeModule.TAG, "group header vertical handoff dy=" + Math.round(dy));
                         scrollView.handleRowDragDown();
                         scrollView.handleRowDragEvent(ev);
                         return true;
@@ -1794,6 +2168,15 @@ public final class NotificationOverlayView extends FrameLayout {
         return v < 0f ? 0f : (v > 1f ? 1f : v);
     }
 
+    private static int blendArgb(int from, int to, float f) {
+        f = f < 0f ? 0f : (f > 1f ? 1f : f);
+        int a = Math.round(((from >>> 24) & 0xff) + (((to >>> 24) & 0xff) - ((from >>> 24) & 0xff)) * f);
+        int r = Math.round(((from >>> 16) & 0xff) + (((to >>> 16) & 0xff) - ((from >>> 16) & 0xff)) * f);
+        int g = Math.round(((from >>> 8) & 0xff) + (((to >>> 8) & 0xff) - ((from >>> 8) & 0xff)) * f);
+        int b = Math.round((from & 0xff) + ((to & 0xff) - (from & 0xff)) * f);
+        return (a << 24) | (r << 16) | (g << 8) | b;
+    }
+
     // ---------------------------------------------------------------- 行视图
 
     private GradientDrawable cardBackground() {
@@ -1807,6 +2190,39 @@ public final class NotificationOverlayView extends FrameLayout {
 
     private View createRow(final DataStore.Item item, boolean showAppMeta) {
         final Context ctx = getContext();
+        // 重写第一步：最基础的「普通纯文字通知」尝试用 Android framework 的
+        // Notification.Builder 重建原生模板 View（recoverBuilder→createContentView→apply）。
+        // 失败自动回退到下面的自绘卡片；有媒体/富样式/进度/回复按钮的仍走旧路。
+        if (!creatingModalCopy && !showAppMeta && useNativeTemplateCard(item)) {
+            try {
+                View nativeView = NativeCardFactory.buildContent(ctx, item);
+                if (nativeView != null) {
+                    // 照抄 MiuiNotificationTemplateViewWrapper.onContentUpdated 的 dark-bg 文字颜色等。
+                    NativeViewWrapperLite.wrap(nativeView, item);
+                CappedFrameLayout holder = new CappedFrameLayout(ctx);
+                if (MessagingMeasure.isMessagingTemplate(nativeView)) {
+                    holder.capHeight = MessagingMeasure.smallHeight(ctx);
+                }
+                holder.setBackground(cardBackground());
+                holder.setClickable(true);
+                holder.setFocusable(true);
+                holder.setTag(NATIVE_TEMPLATE_ROW_TAG);
+                holder.addView(nativeView, new FrameLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+                holder.setOnClickListener(v -> listener.onClick(item));
+                // 2025 messaging 折叠模板自带的展开按钮（NotificationExpandButton，0x102032e）：
+                // 原生 NotificationContentView 会给它 set mExpandClickListener（点击展开通知）。
+                // 本工程把“展开”映射为进入模态 → 箭头点击 = 长按进入模态（beginManagePress）。
+                attachNativeExpandButtonClick(nativeView, holder, item);
+                RowTouch touch = new RowTouch(holder, item, true);
+                    rowTouchMap.put(holder, touch);
+                    holder.setOnTouchListener(touch);
+                    return holder;
+                }
+            } catch (Throwable t) {
+                Log.w(MergeShadeModule.TAG, "native card build failed pkg=" + item.pkg, t);
+            }
+        }
         final boolean mediaNotification = isMediaNotification(item);
         if (!showAppMeta && mediaNotification) {
             if (mediaControlStyle == ConfigStore.MEDIA_STYLE_MIUI) {
@@ -1952,8 +2368,28 @@ public final class NotificationOverlayView extends FrameLayout {
             LinearLayout.LayoutParams tlp = new LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
             tlp.topMargin = dp(2);
-            texts.addView(textV, tlp);
+            if (creatingModalCopy) {
+                // 模态副本：同一块正文用两个 child 叠放（原生 mContractedChild ↔ mExpandedChild 两套
+                // content view 的思路）：折叠态 2 行 + ellipsize END；展开态 maxLines 8。
+                // 展开/收起时两个 child alpha 交叉淡化 => 第二行行尾「省略号」渐变效果。
+                ModalContentView bodyBox = new ModalContentView(ctx);
+                bodyBox.setContractedChild(textV);
+                TextView expandedText = new TextView(ctx);
+                expandedText.setText(item.text);
+                expandedText.setTextColor(0xE6FFFFFF);
+                expandedText.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14.5f);
+                expandedText.setMaxLines(8);
+                expandedText.setEllipsize(TextUtils.TruncateAt.END);
+                expandedText.setVisibility(View.GONE);
+                bodyBox.setExpandedChild(expandedText);
+                bodyBox.selectLayout(false, true);
+                texts.addView(bodyBox, tlp);
+                rowBodyExpandedViews.put(row, expandedText);
+            } else {
+                texts.addView(textV, tlp);
+            }
             bodyV = textV;
+            rowBodyViews.put(row, textV);
         }
         if (actionUi != null) actionUi.body = bodyV;
 
@@ -1970,6 +2406,19 @@ public final class NotificationOverlayView extends FrameLayout {
         rowTouchMap.put(row, touch);
         row.setOnTouchListener(touch);
         return row;
+    }
+
+    private void attachNativeExpandButtonClick(View nativeView, View holder, final DataStore.Item item) {
+        try {
+            View btn = nativeView.findViewById(0x102032e); // android:id/expand_button
+            if (btn == null) return;
+            btn.setOnClickListener(v -> {
+                if (isManaging() || isManageExitingNow()) return;
+                beginManagePress(holder, item);
+            });
+        } catch (Throwable t) {
+            Log.w(MergeShadeModule.TAG, "attach expand button click failed", t);
+        }
     }
 
     // ================================================================ 富样式通知（实验性）
@@ -2006,7 +2455,7 @@ public final class NotificationOverlayView extends FrameLayout {
     /** 回复/按钮卡片的右下角展开控件，以及展开后要切换的视图引用。 */
     private static final class ActionUi {
         LinearLayout rightCol;
-        FrameLayout trigger;
+        View trigger;
         TextView inlineTime;
         TextView body;
     }
@@ -2033,10 +2482,12 @@ public final class NotificationOverlayView extends FrameLayout {
         void apply(boolean show) {
             expanded = show;
             wrap.setVisibility(show ? View.VISIBLE : View.GONE);
-            // 展开只隐藏右下角按钮；右侧时间列继续保持原宽度占位，正文列宽不因按钮消失而变化。
+            // 用户要求：展开后右侧按钮不显示，但时间位置不变，并保留原按钮的空白占位。
+            // 按钮用 INVISIBLE（仍参与测量）而不是 GONE，右列/时间保持与折叠态相同，正文
+            // 可用宽度不变，不会因重新换行造成卡片高度或下方菜单跳动。
             if (ui.inlineTime != null) ui.inlineTime.setVisibility(View.GONE);
             if (ui.rightCol != null) ui.rightCol.setVisibility(View.VISIBLE);
-            if (ui.trigger != null) ui.trigger.setVisibility(show ? View.GONE : View.VISIBLE);
+            if (ui.trigger != null) ui.trigger.setVisibility(show ? View.INVISIBLE : View.VISIBLE);
             // 回复展开态也保留正文（此前这里把回复正文隐藏了，导致展开后只剩标题+输入框）。
             if (ui.body != null) ui.body.setVisibility(View.VISIBLE);
             if (!show) resetWrapVisual();
@@ -2512,6 +2963,25 @@ public final class NotificationOverlayView extends FrameLayout {
                 || (item.pkg != null && IM_PACKAGES.contains(item.pkg));
     }
 
+    /**
+     * 哪些通知先走原生模板 View 链路（重新构建 contracted/expanded）。带头像的 IM 通知（QQ 等）
+     * 的模板依赖 MIUI wrapper 的额外 onContentUpdated 修正，暂时仍走原来的自绘实现。
+     */
+    private boolean useNativeTemplateCard(DataStore.Item item) {
+        // P2 迁移：除大图（BigPictureStyle）、媒体、RemoteInput 回复以外的通知类型
+        // 全部走原生模板（普通文字/BigText/普通按钮/进度/Inbox/Messaging/IM 头像）。
+        // 大图、媒体、RemoteInput 回复仍按原自绘实现保留。
+        if (item == null || item.sbn == null) return false;
+        // 媒体：只有“媒体控件样式 = 系统模板”时才走原生模板（framework 2025 media 模板）；
+        // 小米原生 / 安卓原生 / 基本功能 三个旧的自绘样式继续保留，由 createRow 的旧分支处理。
+        if (isMediaNotification(item)) {
+            return mediaControlStyle == ConfigStore.MEDIA_STYLE_TEMPLATE;
+        }
+        if (item.bigPicture != null) return false;
+        if (hasFreeFormReply(item)) return false;
+        return true;
+    }
+
     /** 普通通知：应用图标；带头像 IM：圆形图片头像占原图标位，应用图标缩小放进头像右下角。 */
     private View createLeadingIcon(final DataStore.Item item) {
         final Context ctx = getContext();
@@ -2595,14 +3065,26 @@ public final class NotificationOverlayView extends FrameLayout {
         col.addView(time, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
-        // 展开/回复按钮宽度严格跟随时间文本宽度（不为按钮额外撑宽右列）；高度取同宽做圆角方块。
-        int triggerSize = Math.max(dp(14),
-                (int) Math.ceil(time.getPaint().measureText(time.getText().toString())));
-        FrameLayout trigger = makeActionTrigger(ctx, tag, triggerSize);
-        LinearLayout.LayoutParams tlp = new LinearLayout.LayoutParams(triggerSize, triggerSize);
-        tlp.topMargin = dp(3);
-        tlp.gravity = Gravity.END;
-        col.addView(trigger, tlp);
+        // 回复按钮按 MIUI 原生 action 样式做成文字“回复”胶囊；其它展开按钮仍是图标方块。
+        View trigger;
+        if ("r".equals(tag)) {
+            trigger = makeNativeReplyActionButton(item);
+            LinearLayout.LayoutParams tlp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            tlp.topMargin = dp(3);
+            tlp.gravity = Gravity.END;
+            col.addView(trigger, tlp);
+        } else {
+            // 按钮宽度严格跟随时间文本宽度（不为按钮额外撑宽右列）；高度取同宽做圆角方块。
+            int triggerSize = Math.max(dp(14),
+                    (int) Math.ceil(time.getPaint().measureText(time.getText().toString())));
+            FrameLayout iconTrigger = makeActionTrigger(ctx, tag, triggerSize);
+            trigger = iconTrigger;
+            LinearLayout.LayoutParams tlp = new LinearLayout.LayoutParams(triggerSize, triggerSize);
+            tlp.topMargin = dp(3);
+            tlp.gravity = Gravity.END;
+            col.addView(iconTrigger, tlp);
+        }
 
         if (addRightAvatar) {
             View avatar = makeRightAvatar(item);
@@ -2619,6 +3101,61 @@ public final class NotificationOverlayView extends FrameLayout {
         top.addView(col, clp);
         ui.rightCol = col;
         ui.trigger = trigger;
+    }
+
+    /**
+     * 普通（未展开）回复卡片的右侧按钮：按 MIUI 原生 Notification.Action 文本按钮样式：
+     * notification_action_bg（20dp 圆角、14dp 横向 padding、#1affffff 填充）、
+     * 13.09sp 中等字重、notification_action_text_color、上下 7dp padding、minHeight 29.09dp。
+     * 文字来自回复 action 的 title（常规为“回复”）。
+     */
+    private View makeNativeReplyActionButton(final DataStore.Item item) {
+        final Context ctx = getContext();
+        final TextView btn = new TextView(ctx);
+        DataStore.Item.ActionInfo replyAct = findReplyAction(item);
+        CharSequence label = replyAct != null && !TextUtils.isEmpty(replyAct.title)
+                ? replyAct.title : "回复";
+        btn.setText(label);
+        btn.setGravity(Gravity.CENTER);
+        btn.setSingleLine(true);
+        btn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.09f);
+        btn.setTextColor(0xE6FFFFFF);
+        btn.setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD));
+        GradientDrawable fallback = new GradientDrawable();
+        fallback.setShape(GradientDrawable.RECTANGLE);
+        fallback.setColor(0x1AFFFFFF);
+        fallback.setCornerRadius(dpF(20f));
+        btn.setBackground(fallback);
+        btn.setPadding(dp(14), dp(7), dp(14), dp(7));
+        btn.setMinHeight(Math.round(dpF(29.09f)));
+        btn.setClickable(true);
+        btn.setFocusable(true);
+        try {
+            Context sc = ctx.createPackageContext("com.android.systemui",
+                    Context.CONTEXT_INCLUDE_CODE | Context.CONTEXT_IGNORE_SECURITY);
+            Resources sr = sc.getResources();
+            int bgId = sr.getIdentifier("notification_action_bg", "drawable", "com.android.systemui");
+            if (bgId != 0) {
+                Drawable bg = sr.getDrawable(bgId, sc.getTheme());
+                if (bg != null) {
+                    btn.setBackground(bg);
+                    Rect pad = new Rect();
+                    bg.getPadding(pad);
+                    int yPad = sr.getDimensionPixelSize(sr.getIdentifier(
+                            "notification_action_padding", "dimen", "com.android.systemui"));
+                    btn.setPadding(pad.left, yPad, pad.right, yPad);
+                }
+            }
+            int colorId = sr.getIdentifier("notification_action_text_color", "color", "com.android.systemui");
+            if (colorId != 0) btn.setTextColor(sr.getColor(colorId, sc.getTheme()));
+            int textSizeId = sr.getIdentifier("notification_action_text_size", "dimen", "com.android.systemui");
+            if (textSizeId != 0) btn.setTextSize(TypedValue.COMPLEX_UNIT_PX, sr.getDimensionPixelSize(textSizeId));
+            int minHId = sr.getIdentifier("notification_action_list_height", "dimen", "com.android.systemui");
+            if (minHId != 0) btn.setMinHeight(sr.getDimensionPixelSize(minHId));
+        } catch (Throwable t) {
+            Log.w(MergeShadeModule.TAG, "native reply action button resource load failed", t);
+        }
+        return btn;
     }
 
     /** 圆角展开/回复按钮：宽度=时间文本宽度（约 28-32dp），不再额外撑宽；圆角约为边长的 36%。 */
@@ -2653,7 +3190,7 @@ public final class NotificationOverlayView extends FrameLayout {
         card.addView(wrap, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
         ui.trigger.setOnClickListener(v -> {
-            if (manageLayer != null || managingPending || manageExiting) return;
+            if (isManaging() || isManageExitingNow()) return;
             // 点击右下角回复/展开按钮：进入管理态并展开，回复类型自动弹出软键盘。
             enterManageMode(card, item, false, true, true);
         });
@@ -2662,17 +3199,21 @@ public final class NotificationOverlayView extends FrameLayout {
 
     /** 展开回复输入框后请求焦点并主动调起软键盘；必须等输入框完成 attach/layout 再 showSoftInput。 */
     private void showReplyKeyboard(final View wrap) {
+        if (modalHostExiting || isManageExitingNow()) return;
         View found = wrap.findViewWithTag("reply_input");
         if (!(found instanceof EditText)) return;
         final EditText input = (EditText) found;
-        // 控制中心宿主窗口是 FLAG_ALT_FOCUSABLE_IM（非输入法窗口），不摘掉这个 flag 时
-        // InputMethodManager 仍把 IME 目标留在桌面 Launcher 上，showSoftInput 不会弹出。
-        setHostImeAllowed(true);
+        // 旧 ManageLayer 的控制中心宿主窗口是 FLAG_ALT_FOCUSABLE_IM，不摘掉这个 flag 时
+        // InputMethodManager 仍把 IME 目标留在桌面 Launcher 上。独立模态窗口没有这个 flag，
+        // 不能再误改底下 NotificationShade 的 flags。
+        if (modalHost == null) setHostImeAllowed(true);
         input.postDelayed(() -> {
+            if (modalHostExiting || isManageExitingNow()) return;
             input.setFocusable(true);
             input.setFocusableInTouchMode(true);
             input.requestFocus();
             input.postDelayed(() -> {
+                if (modalHostExiting || isManageExitingNow()) return;
                 if (input.getWindowToken() == null) return;
                 android.view.inputmethod.InputMethodManager imm =
                         (android.view.inputmethod.InputMethodManager) getContext()
@@ -2688,6 +3229,9 @@ public final class NotificationOverlayView extends FrameLayout {
 
     /** 回复输入框可能位于管理图层（被强调的卡片）或普通滚动列表；两种情况分别保证它在键盘上方。 */
     private void ensureReplyAboveIme(final View wrap) {
+        // 新模态是全屏独立窗口且 softInputMode=ADJUST_PAN，由 WindowManager 按 IME 做窗口平移；
+        // 不能再把坐标当 NotificationShade 里的 overlay 去滚列表。
+        if (modalHost != null) return;
         if (manageLayer != null && managedRow != null) {
             updateManagedImePosition();
         } else {
@@ -2896,8 +3440,155 @@ public final class NotificationOverlayView extends FrameLayout {
         for (DataStore.Item it : richRefs.keySet()) recomputeExpandedSig(it);
     }
 
-    /** 回复输入框一行：输入框 + 「发送」。发送走 RemoteInput 结果回填 action 的 PendingIntent。 */
-    private LinearLayout buildReplyRow(final DataStore.Item item) {
+    /**
+     * 按原生 MIUI 远程输入布局构造回复行：直接 inflate SystemUI 的 miui_remote_input，
+     * 仅把两个依赖 SystemUI 控制器的类替换为同基类的普通 View（LinearLayout / EditText），
+     * 所有尺寸、背景、描边、光标、发送按钮箭头和状态 selector 都来自原生资源。
+     * 结构：RemoteInputView(hover horizontal)
+     *       ├ remote_input_content(weight=1, marginStart=16dp, 原生圆角输入框背景)
+     *       │   └ remote_input_text
+     *       └ FrameLayout(gravity=center_vertical, marginStart/End=16dp)
+     *           ├ remote_input_send (圆形使能态/禁用态背景 + 原生箭头矢量)
+     *           └ remote_input_progress
+     */
+    private View buildReplyRow(final DataStore.Item item) {
+        View nativeRow = null;
+        EditText nativeInput = null;
+        ImageButton nativeSend = null;
+        try {
+            Context sysuiCtx = getContext().createPackageContext("com.android.systemui",
+                    Context.CONTEXT_INCLUDE_CODE | Context.CONTEXT_IGNORE_SECURITY);
+            Resources sysRes = sysuiCtx.getResources();
+            int layoutId = sysRes.getIdentifier("miui_remote_input", "layout", "com.android.systemui");
+            if (layoutId != 0) {
+                LayoutInflater inflater = LayoutInflater.from(sysuiCtx).cloneInContext(sysuiCtx);
+                inflater.setFactory2(new LayoutInflater.Factory2() {
+                    @Override
+                    public View onCreateView(View parent, String name, Context context, AttributeSet attrs) {
+                        return newRemoteInputLayoutView(name, context, attrs);
+                    }
+
+                    @Override
+                    public View onCreateView(String name, Context context, AttributeSet attrs) {
+                        return newRemoteInputLayoutView(name, context, attrs);
+                    }
+                });
+                View inflated = inflater.inflate(layoutId, null, false);
+                int textId = sysRes.getIdentifier("remote_input_text", "id", "com.android.systemui");
+                int sendId = sysRes.getIdentifier("remote_input_send", "id", "com.android.systemui");
+                View tv = inflated.findViewById(textId);
+                View sv = inflated.findViewById(sendId);
+                if (tv instanceof EditText && sv instanceof ImageButton) {
+                    nativeRow = inflated;
+                    nativeInput = (EditText) tv;
+                    nativeSend = (ImageButton) sv;
+                    // 原生 RemoteInputView 是 MATCH_PARENT 加进 actions_container 的，容器高度
+                    // 仍由它原来的 action 列表决定：NotificationActionListLayout 的 minHeight =
+                    // 文本高度*1.9 + 2*notification_action_padding，再加 actions 的 15dp 底边距。
+                    // MIUI RemoteInputView 根布局 gravity=center_vertical，所以把这一段高度设成
+                    // 根布局 minimumHeight（不手调固定 dp）就能复现原生的上下居中留白。
+                    int textSizeId = sysRes.getIdentifier("notification_action_text_size",
+                            "dimen", "com.android.systemui");
+                    int actionPadId = sysRes.getIdentifier("notification_action_padding",
+                            "dimen", "com.android.systemui");
+                    if (textSizeId != 0 && actionPadId != 0) {
+                        int actionTextPx = sysRes.getDimensionPixelSize(textSizeId);
+                        int actionPadPx = sysRes.getDimensionPixelSize(actionPadId);
+                        int actionMin = Math.round(actionTextPx * 1.9f) + actionPadPx * 2;
+                        int bottomMargin = Math.round(15f * sysRes.getDisplayMetrics().density);
+                        inflated.setMinimumHeight(actionMin + bottomMargin);
+                        // 原生 actions_container 的 actions 行还带着 15dp 底边距；再加上它才等于
+                        // 截图里输入框到卡片底边的距离（只加在底部，避免把输入框整体往下推）。
+                        inflated.setPadding(inflated.getPaddingLeft(), inflated.getPaddingTop(),
+                                inflated.getPaddingRight(), inflated.getPaddingBottom() + bottomMargin);
+                    }
+                }
+            }
+        } catch (Throwable t) {
+            Log.w(MergeShadeModule.TAG, "native remote input layout inflate failed, using fallback", t);
+        }
+        if (nativeRow == null || nativeInput == null || nativeSend == null) {
+            return buildReplyRowFallback(item);
+        }
+
+        final EditText input = nativeInput;
+        final ImageButton send = nativeSend;
+        input.setTag("reply_input");
+        input.setHint(replyHint(item));
+        input.setEnabled(true);
+        input.setFocusable(true);
+        input.setFocusableInTouchMode(true);
+        input.setShowSoftInputOnFocus(true);
+        input.setCursorVisible(false);
+        input.setOnFocusChangeListener((v, hasFocus) -> {
+            if (!hasFocus) return;
+            input.setCursorVisible(true);
+            // 独立模态窗口本身没有 FLAG_ALT_FOCUSABLE_IM，只有旧 ManageLayer 需要改
+            // NotificationShade 的 flags。不能给新模态窗口误改底下控制中心窗口。
+            if (modalHost == null) setHostImeAllowed(true);
+            input.postDelayed(() -> {
+                if (!input.isFocused() || input.getWindowToken() == null) return;
+                android.view.inputmethod.InputMethodManager imm =
+                        (android.view.inputmethod.InputMethodManager) getContext()
+                                .getSystemService(Context.INPUT_METHOD_SERVICE);
+                if (imm != null) imm.showSoftInput(input, 0);
+            }, 100);
+        });
+
+        final DataStore.Item.ActionInfo replyAct = findReplyAction(item);
+        final RemoteInput replyInput = freeFormInput(replyAct);
+        final Runnable sendReply = () -> {
+            String txt = input.getText() == null ? "" : input.getText().toString();
+            if (txt.trim().isEmpty() || replyAct == null || replyInput == null) return;
+            input.setText("");
+            input.clearFocus();
+            android.view.inputmethod.InputMethodManager imm =
+                    (android.view.inputmethod.InputMethodManager) getContext()
+                            .getSystemService(Context.INPUT_METHOD_SERVICE);
+            if (imm != null) imm.hideSoftInputFromWindow(input.getWindowToken(), 0);
+            if (modalHost == null) setHostImeAllowed(false);
+            if (modalHost != null) {
+                // 先把模态收起（包含退出动画），等 hideModalHost 完全结束再发送文本。
+                afterModalExitAction = () -> DataStore.fireAction(item, replyAct, replyInput, txt);
+                exitManageModeAnimated(true);
+            } else {
+                if (isManaging()) exitManageMode(true);
+                DataStore.fireAction(item, replyAct, replyInput, txt);
+            }
+        };
+        send.setEnabled(false);
+        send.setOnClickListener(v -> sendReply.run());
+        input.setOnEditorActionListener((v, actionId, event) -> {
+            if (actionId == EditorInfo.IME_ACTION_SEND) {
+                sendReply.run();
+                return true;
+            }
+            return false;
+        });
+        input.addTextChangedListener(new TextWatcher() {
+            @Override public void beforeTextChanged(CharSequence s, int start, int count, int after) {}
+            @Override public void onTextChanged(CharSequence s, int start, int before, int count) {}
+            @Override public void afterTextChanged(Editable s) {
+                boolean can = s != null && s.toString().trim().length() > 0;
+                send.setEnabled(can);
+            }
+        });
+        return nativeRow;
+    }
+
+    /** 替换 miui_remote_input 中两个依赖 SystemUI Controller 的 View 类，其余 inflater 走系统默认。 */
+    private static View newRemoteInputLayoutView(String name, Context context, AttributeSet attrs) {
+        if ("com.android.systemui.statusbar.policy.RemoteInputView".equals(name)) {
+            return new LinearLayout(context, attrs);
+        }
+        if (name != null && name.endsWith("RemoteInputView$RemoteEditText")) {
+            return new EditText(context, attrs);
+        }
+        return null;
+    }
+
+    /** inflate 原生布局失败时的旧实现回退（仍保证可回复）。 */
+    private LinearLayout buildReplyRowFallback(final DataStore.Item item) {
         final LinearLayout replyRow = new LinearLayout(getContext());
         replyRow.setOrientation(LinearLayout.HORIZONTAL);
         replyRow.setGravity(Gravity.CENTER_VERTICAL);
@@ -2915,7 +3606,7 @@ public final class NotificationOverlayView extends FrameLayout {
         // 长按展开时不自动聚焦；用户手动点输入框后，同样先让宿主窗口可接受 IME 再弹软键盘。
         input.setOnFocusChangeListener((v, hasFocus) -> {
             if (!hasFocus) return;
-            setHostImeAllowed(true);
+            if (modalHost == null) setHostImeAllowed(true);
             input.postDelayed(() -> {
                 if (!input.isFocused() || input.getWindowToken() == null) return;
                 android.view.inputmethod.InputMethodManager imm =
@@ -2951,16 +3642,21 @@ public final class NotificationOverlayView extends FrameLayout {
         final Runnable sendReply = () -> {
             String txt = input.getText() == null ? "" : input.getText().toString();
             if (txt.trim().isEmpty() || replyAct == null || replyInput == null) return;
-            DataStore.fireAction(item, replyAct, replyInput, txt);
             input.setText("");
             input.clearFocus();
             android.view.inputmethod.InputMethodManager imm =
                     (android.view.inputmethod.InputMethodManager) getContext()
                             .getSystemService(Context.INPUT_METHOD_SERVICE);
             if (imm != null) imm.hideSoftInputFromWindow(input.getWindowToken(), 0);
-            setHostImeAllowed(false);
-            // 回复在管理态内输入：发送后退出强调态并刷新列表，等应用更新/清除通知后显示结果。
-            if (manageLayer != null) exitManageMode(true);
+            if (modalHost == null) setHostImeAllowed(false);
+            // 先收起模态，再真正发送 RemoteInput 结果；避免应用先更新通知导致模态提前结束。
+            if (modalHost != null) {
+                afterModalExitAction = () -> DataStore.fireAction(item, replyAct, replyInput, txt);
+                exitManageModeAnimated(true);
+            } else {
+                if (isManaging()) exitManageMode(true);
+                DataStore.fireAction(item, replyAct, replyInput, txt);
+            }
         };
         send.setOnClickListener(v -> sendReply.run());
         input.setOnEditorActionListener((v, actionId, event) -> {
@@ -3065,7 +3761,7 @@ public final class NotificationOverlayView extends FrameLayout {
         }
         // 普通按钮点击后不收起控制中心，但退出管理态回到通知列表，让应用更新/清除通知后的
         // 结果能立即重建显示（否则管理态期间刷新被暂停，会一直停留在旧卡片）。
-        if (manageLayer != null) exitManageMode(true);
+        if (isManaging()) exitManageMode(true);
     }
 
     // ================================================================ 媒体控件通知
@@ -3770,7 +4466,7 @@ public final class NotificationOverlayView extends FrameLayout {
             }
         }
         TouchTrace.ev("MEDIA_CONTROL", "role=" + role + " ok=" + ok);
-        if (manageLayer != null) exitManageMode(true);
+        if (isManaging()) exitManageMode(true);
         return ok;
     }
 
@@ -4225,11 +4921,34 @@ public final class NotificationOverlayView extends FrameLayout {
     public boolean dispatchTouchEvent(MotionEvent ev) {
         if (ev == null) return false;
         int action = ev.getActionMasked();
+        if (modalHost != null) {
+            dispatchModalInjectedGesture(ev);
+            return true;
+        }
+        if (action == MotionEvent.ACTION_DOWN && isManageExitingNow()) {
+            // 新一次手势开始：退出动画不再继续挡住列表。
+            completeManageExitForNewTouch();
+        }
         float rawX = ev.getRawX();
         float rawY = ev.getRawY();
         TouchTrace.ev("OVERLAY_DISPATCH", TouchTrace.motion(ev) + " managing=" + isManaging()
                 + " suppressBottomExit=" + suppressBottomExitForGesture);
         if (isManaging()) {
+            if (modalHost != null && managedModalPort != null) {
+                // 原生 ModalWindowView 在 onInterceptTouchEvent/onTouchEvent 里先交给
+                // AppMiniWindowRowTouchHelper；这里在宿主 super 之前做同样的事。
+                if (managedModalPort.isMiniWindowTracking()) {
+                    managedModalPort.onMiniWindowTouchEvent(ev);
+                    TouchTrace.ev("MINI_WINDOW_TRACKING_TOUCH", TouchTrace.motion(ev));
+                    return true;
+                }
+                if (managedModalPort.onMiniWindowInterceptTouch(ev)) {
+                    cancelSuperTouch(ev);
+                    managedModalPort.onMiniWindowTouchEvent(ev);
+                    TouchTrace.ev("MINI_WINDOW_TRACKING_START", TouchTrace.motion(ev));
+                    return true;
+                }
+            }
             boolean r = super.dispatchTouchEvent(ev);
             TouchTrace.ev("OVERLAY_DISPATCH_RETURN", TouchTrace.motion(ev) + " handled=" + r + " managing=true");
             if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
@@ -4334,9 +5053,6 @@ public final class NotificationOverlayView extends FrameLayout {
                     float maxOver = scrollView.getMaxOver();
                     boolean dismiss = -over > maxOver * PULL_TO_DISMISS_FRACTION || vy < -2200f;
                     boolean allowed = !suppressBottomExitForGesture;
-                    Log.i(MergeShadeModule.TAG, "bottom exit gesture over=" + over
-                            + " maxOver=" + maxOver + " vy=" + vy + " dismiss=" + dismiss
-                            + " allowed=" + allowed + " onlyAtBottom=" + bottomExitOnlyAtBottom);
                     if (dismiss && allowed) listener.onCollapseRequested();
                 }
                 if (blankTapCandidate) {
@@ -4409,7 +5125,7 @@ public final class NotificationOverlayView extends FrameLayout {
 
     private final class RowTouch implements View.OnTouchListener {
         private final View row;
-        private final DataStore.Item item;
+        private DataStore.Item item;
         private final boolean swipeEnabled;
         private final Runnable tapAction;
         private final Runnable longPressAction;
@@ -4452,6 +5168,11 @@ public final class NotificationOverlayView extends FrameLayout {
 
         RowTouch(final View row, final DataStore.Item item, boolean swipeEnabled) {
             this(row, item, swipeEnabled, null, null, false);
+        }
+
+        /** 原位 content 重绑后把旧快照换成新快照（同一 row 对象的 RowTouch，不重建触摸状态）。 */
+        void updateItem(DataStore.Item newItem) {
+            this.item = newItem;
         }
 
         /** 列表滚动接管时：取消本次按压（停掉长按计时并恢复缩放）。 */
@@ -4503,9 +5224,14 @@ public final class NotificationOverlayView extends FrameLayout {
                     // 按压缩小反馈从手指按下就开始
                     row.animate().cancel();
                     row.setTranslationX(0f);
-                    row.animate().scaleX(0.94f).scaleY(0.94f)
-                            .setDuration(380)
-                            .setInterpolator(new DecelerateInterpolator(1.2f))
+                    // 原生 STATE_TOUCH_DOWN：scaleX/scaleY = 0.9，使用 miuix 物理弹簧 touchEase。
+                    float touchDownAmp = Math.max(Math.abs(row.getScaleX() - 0.9f),
+                            Math.abs(row.getScaleY() - 0.9f));
+                    MiuixSpringEase.Spring touchDownEase = MiuixSpringEase.pressDown(
+                            touchDownAmp, MiuixSpringEase.MIN_VISIBLE_SCALE);
+                    row.animate().scaleX(0.9f).scaleY(0.9f)
+                            .setDuration(touchDownEase.durationMs())
+                            .setInterpolator(touchDownEase)
                             .start();
                     row.removeCallbacks(longPressTask);
                     row.postDelayed(longPressTask, longPressTimeout);
@@ -4683,8 +5409,12 @@ public final class NotificationOverlayView extends FrameLayout {
 
         private void resetPressScale() {
             row.animate().cancel();
-            row.animate().scaleX(1f).scaleY(1f).setDuration(130)
-                    .setInterpolator(new DecelerateInterpolator(1.4f)).start();
+            float scaleUpAmp = Math.max(Math.abs(1f - row.getScaleX()),
+                    Math.abs(1f - row.getScaleY()));
+            MiuixSpringEase.Spring pressUpEase = MiuixSpringEase.pressUp(
+                    scaleUpAmp, MiuixSpringEase.MIN_VISIBLE_SCALE);
+            row.animate().scaleX(1f).scaleY(1f).setDuration(pressUpEase.durationMs())
+                    .setInterpolator(pressUpEase).start();
         }
 
         private void recycle() {
@@ -4702,11 +5432,126 @@ public final class NotificationOverlayView extends FrameLayout {
     // ---------------------------------------------------------------- 长按管理（原生风格）
 
     private void beginManagePress(final View row, final DataStore.Item item) {
-        if (manageLayer != null || managingPending || manageExiting) return;
+        if (isManaging() || isManageExitingNow()) return;
         // 可交互通知长按：和原生通知中心一样，长按进入管理界面时就展开它的输入框/按钮；
         // 普通通知仍然只进入管理界面，不展开。
         // 长按进入管理态：可交互卡片同样展开输入框/按钮，但回复类型不自动弹软键盘。
         enterManageMode(row, item, false, rowActions.containsKey(row), false);
+    }
+
+    /**
+     * 用当前 item 重新 createRow 一份「模态副本」行（对应原生 ModalRowInflater 的 modalRow 副本）。
+     * 副本与列表原行完全独立：原 row 原封不动留在列表里（管理态时被 root fade 遮住），
+     * 因此退出管理态直接 removeView(layer) 即可，不需要把同一 row 搬回来重新 layout。
+     */
+    private View createModalCopy(DataStore.Item item, boolean group) {
+        final Context ctx = getContext();
+        // 可回复通知：继续用现有回复输入 UI 的同一套自绘回复卡片，但放进原生 ModalNotificationRow
+        // 的 contracted child 中，走独立 ModalHost / ModalWindowViewPort 的模态链路。
+        // 该行没有 expanded child（回复区由 RowAction 展开），所以不能把原生 content 展开动画
+        // 误用在这张自绘卡上（见 enterModalHostMode 的 animateContent 判定）。
+        if (!group && hasFreeFormReply(item)) {
+            creatingModalCopy = true;
+            View inner;
+            try {
+                inner = createRow(item, false);
+            } finally {
+                creatingModalCopy = false;
+            }
+            if (inner != null) {
+                rowTouchMap.remove(inner);
+                inner.setOnTouchListener(null);
+                inner.setClickable(false);
+                inner.setFocusable(false);
+                ModalNotificationRow nr = new ModalNotificationRow(ctx);
+                ModalContentView cv = nr.getPrivateLayout();
+                cv.setContractedChild(inner);
+                cv.selectLayout(false, true);
+                RowAction replyAction = rowActions.get(inner);
+                if (replyAction != null) rowActions.put(nr, replyAction);
+                // 卡片背景必须画在 ModalNotificationRow（外层、高度随 setActualHeight 收缩）上。
+                // 若留在 inner 自绘 card 上，inner 的测量高度仍是回复展开高度，ModalContentView
+                // 只按 actualHeight 方角裁剪，退场最后几帧底部圆角不会跟着底边移动。
+                inner.setBackground(null);
+                nr.setBackground(cardBackground());
+                nr.setClickable(false);
+                nr.setFocusable(false);
+                return nr;
+            }
+        }
+        // 旧的自绘媒体样式（小米原生/安卓原生/基本功能）：外观仍用原来的 createMediaCard /
+        // createMinimalMediaCard，但接入新模态框架 —— 和可回复通知一样把自绘卡放进
+        // ModalNotificationRow 的 contracted child（无 expanded child），走 ModalHost /
+        // ModalWindowViewPort，不再落回旧的 ManageLayer 路径。
+        if (!group && isMediaNotification(item) && !useNativeTemplateCard(item)) {
+            creatingModalCopy = true;
+            View inner;
+            try {
+                inner = createRow(item, false);
+            } finally {
+                creatingModalCopy = false;
+            }
+            if (inner != null) {
+                rowTouchMap.remove(inner);
+                inner.setOnTouchListener(null);
+                inner.setClickable(false);
+                inner.setFocusable(false);
+                ModalNotificationRow nr = new ModalNotificationRow(ctx);
+                ModalContentView cv = nr.getPrivateLayout();
+                cv.setContractedChild(inner);
+                cv.selectLayout(false, true);
+                RowAction act = rowActions.get(inner);
+                if (act != null) rowActions.put(nr, act);
+                inner.setBackground(null);
+                nr.setBackground(cardBackground());
+                nr.setClickable(false);
+                nr.setFocusable(false);
+                return nr;
+            }
+        }
+        // 纯文字普通通知的模态副本：和列表源行同一套原生模板链路 —— contracted = createContentView，
+        // expanded = createBigContentView，挂进 ModalNotificationRow / ModalContentView（复刻原生两 child）。
+        if (useNativeTemplateCard(item)) {
+            try {
+                View contracted = NativeCardFactory.buildContent(ctx, item);
+                View expanded = NativeCardFactory.buildBigContent(ctx, item);
+                if (contracted != null) {
+                    ModalNotificationRow nr = new ModalNotificationRow(ctx);
+                    ModalContentView cv = nr.getPrivateLayout();
+                    cv.setContractedChild(contracted);
+                    if (expanded != null) cv.setExpandedChild(expanded);
+                    // 原生 modal 中 isInModal=true，miniBarVisible 的等价条件就是该通知可小窗滑动。
+                    // wrapper 的 actions_container 显示分支（miniBarVisible -> setVisibility(VISIBLE)）依赖它。
+                    boolean miniBarVisible = DataStore.canOpenInSmallWindow(item);
+                    NativeViewWrapperLite contractedWrapper = NativeViewWrapperLite.wrap(contracted, item);
+                    NativeViewWrapperLite expandedWrapper = expanded == null ? null
+                            : NativeViewWrapperLite.wrap(expanded, item);
+                    if (contractedWrapper != null) contractedWrapper.setMiniBarVisible(miniBarVisible);
+                    if (expandedWrapper != null) expandedWrapper.setMiniBarVisible(miniBarVisible);
+                    cv.setContractedWrapper(contractedWrapper);
+                    cv.setExpandedWrapper(expandedWrapper);
+                    cv.selectLayout(false, true);
+                    nr.setBackground(cardBackground());
+                    nr.setClickable(false);
+                    nr.setFocusable(false);
+                    return nr;
+                }
+            } catch (Throwable t) {
+                Log.w(MergeShadeModule.TAG, "native modal copy failed pkg=" + item.pkg, t);
+            }
+        }
+        creatingModalCopy = true;
+        View copy;
+        try {
+            copy = createRow(item, false);
+        } finally {
+            creatingModalCopy = false;
+        }
+        rowTouchMap.remove(copy);
+        copy.setOnTouchListener(null);
+        copy.setClickable(false);
+        copy.setFocusable(false);
+        return copy;
     }
 
     private void appendManageAppSuffix(View row, DataStore.Item item) {
@@ -4732,18 +5577,1388 @@ public final class NotificationOverlayView extends FrameLayout {
         }
     }
 
-    private void enterManageMode(View row, DataStore.Item item, boolean group, boolean expandAction,
+    private ModalWindowViewPort.MenuActionHandler newModalMenuHandler(final DataStore.Item item) {
+        return new ModalWindowViewPort.MenuActionHandler() {
+            @Override
+            public void onMenuMoreSettings() {
+                managedExitMode = "MORE"; // 原生 more → animExitModal(MORE) 用 quickExit(-2,0.95,0.05)
+                exitManageMode(true);
+                listener.onOpenNotificationSettings(item.pkg);
+            }
+
+            @Override
+            public void onMenuDisableNotifications() {
+                // 确认弹窗点击确定后走这里：与原生确认后的顺序一致，DISABLE 模式退场并关闭应用通知。
+                managedExitMode = "DISABLE";
+                exitManageModeAnimated(true);
+                listener.onDisableApp(item.pkg);
+            }
+
+            @Override
+            public void onMenuDisableChannel() {
+                // 新增项：确认后关闭当前通知所属通道；使用同一 DISABLE（fade-only）退场模式。
+                managedExitMode = "DISABLE";
+                exitManageModeAnimated(true);
+                listener.onDisableChannel(item);
+            }
+
+            @Override
+            public void onMenuCustomFold(boolean unfold) {
+                // TODO：customFold 持久化未搬；原生确认后 saveCustomFold(±1) 并以 FOLD 模式退出。
+                managedExitMode = "FOLD";
+                exitManageMode(true);
+            }
+        };
+    }
+
+    /**
+     * 第3步续：新模态（ModalWindowViewPort / ModalNotificationRow）不再使用全屏 ManageLayer，
+     * 改为独立 sibling ModalHost。host 宽度 = 卡片/通知列宽 w，left = 卡片左边界；内部坐标 x=0
+     * 即卡片左边界，y 原点仍与窗口/父容器顶部对齐（所以 row 的 topMargin=cardTop 与旧层一致）。
+     * 旧 ManageLayer 只留给 fallback 行（群组/QQ自绘/媒体/rich action 等）。
+     */
+    /** ModalHost 窗口化遮罩颜色（原生是窗口级 blur；本工程无窗口级 blur，用 scrim 近似）。 */
+    private static final int MODAL_HOST_SCRIM_COLOR = 0x66000000;
+
+    /**
+     * 第1项：原生 ModalWindowView.startEnterModalAnimation 的 targetTranslationY 公式：
+     *   translationY - max(collapsedHeight/2, intrinsicHeight + translationY - mMaxModalBottom)
+     * 其中 translationY 是源行进入管理态前的窗口 Y；mMaxModalBottom =
+     *   displayMetrics.heightPixels - navigation_bar_height - notification_modal_menu_bottom_max。
+     * 返回值是本工程 host/frameLayer 中 row 相对 layout top 的 translationY（源行 layout top=源行窗口Y，起始 translation=0）。
+     */
+    private float computeModalTargetTranslationY(Context ctx, int sourceWindowY, int collapsedHeight, int intrinsicHeight) {
+        int navBarHeight = 0;
+        try {
+            int navId = ctx.getResources().getIdentifier("navigation_bar_height", "dimen", "android");
+            if (navId != 0) navBarHeight = ctx.getResources().getDimensionPixelSize(navId);
+        } catch (Throwable ignored) {
+        }
+        int screenHeight = ctx.getResources().getDisplayMetrics().heightPixels - navBarHeight;
+        int bottomMax = 0;
+        try {
+            int id = ctx.getResources().getIdentifier("notification_modal_menu_bottom_max", "dimen", "com.android.systemui");
+            if (id != 0) bottomMax = ctx.getResources().getDimensionPixelOffset(id);
+        } catch (Throwable ignored) {
+        }
+        if (bottomMax <= 0) bottomMax = Math.round(dpF(120f)); // 资源不可解析时的保守近似
+        int maxModalBottom = screenHeight - bottomMax;
+        float shift = Math.max(collapsedHeight / 2f, intrinsicHeight + sourceWindowY - maxModalBottom);
+        if (shift < 0f) shift = 0f;
+        return -shift;
+    }
+
+    /**
+     * 原生 ModalWindowManager 使用的是 type 2017（STATUS_BAR_SUB_PANEL）的独立窗口：
+     * 在 NotificationShade（2040 / baseLayer 171000）上方的 baseLayer 181000，高于应用窗口，
+     * 低于导航栏/手势区。照它复制成我们自己的窗口（不复用原生 ModalWindowManager 实例）。
+     *
+     * 这里必须是全屏：卡片只在左侧，但“模态开始小窗过渡”后目标窗口可能在屏幕其它位置，
+     * 临时层和后续远程动画都需要能画到整块屏幕，且屏幕坐标不再依赖 Overlay 的 left/top。
+     */
+    private static final int MODAL_HOST_WINDOW_TYPE = 2017;
+
+    /**
+     * 独立模态窗口只负责绘制“模态卡片及周围空白区域”，其余像素透明，不做全屏 scrim。
+     * 不设 NOT_FOCUSABLE / NOT_TOUCH_MODAL：模态打开时用户焦点必须留在它上面；空白处点击由
+     * ModalHost 自身的 OnClick 退出，和原来 Overlay 里点击空白退出一致。
+     */
+    private WindowManager.LayoutParams newModalWindowLayoutParams() {
+        WindowManager.LayoutParams lp = new WindowManager.LayoutParams();
+        lp.type = MODAL_HOST_WINDOW_TYPE;
+        lp.width = ViewGroup.LayoutParams.MATCH_PARENT;
+        lp.height = ViewGroup.LayoutParams.MATCH_PARENT;
+        lp.gravity = Gravity.TOP | Gravity.START;
+        lp.format = android.graphics.PixelFormat.TRANSLUCENT;
+        lp.flags = WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN
+                | WindowManager.LayoutParams.FLAG_LAYOUT_INSET_DECOR
+                | WindowManager.LayoutParams.FLAG_WATCH_OUTSIDE_TOUCH
+                | WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED
+                | WindowManager.LayoutParams.FLAG_SPLIT_TOUCH
+                | WindowManager.LayoutParams.FLAG_DRAWS_SYSTEM_BAR_BACKGROUNDS;
+        lp.systemUiVisibility = View.SYSTEM_UI_FLAG_LAYOUT_STABLE
+                | View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION
+                | View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN;
+        if (android.os.Build.VERSION.SDK_INT >= 30) {
+            // 原生 ModalWindowManager 的系统栏 flags 组合会占掉一条系统栏高度；fitInsets 全关掉，
+            // 保证 type 2017 的独立模态窗口真正是 3200×2136 全屏（之前只有 2092 高，会把
+            // 确认弹窗底部按钮裁掉）。
+            lp.setFitInsetsTypes(0);
+            lp.setFitInsetsSides(0);
+        }
+        lp.softInputMode = WindowManager.LayoutParams.SOFT_INPUT_ADJUST_PAN;
+        lp.layoutInDisplayCutoutMode =
+                WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS;
+        lp.windowAnimations = 0;
+        lp.setTitle("MergeShadeModal");
+        return lp;
+    }
+
+    /**
+     * 独立窗口里的触摸入口。原 Overlay 的 dispatchTouchEvent 在 isManaging 分支手动把事件先交给
+     * miniBar helper；模态搬出 Overlay 后，事件直接从 WindowManager 进入本窗口的根 View，因此这里
+     * 复刻同一小段分发。普通触摸仍交给 FrameLayout 自身/子 View，模态外部空白由 host 的 OnClick 退出。
+     */
+    private final class ModalHost extends FrameLayout {
+        ModalHost(Context context) {
+            super(context);
+        }
+
+        @Override
+        public boolean dispatchKeyEvent(KeyEvent event) {
+            if (miniWindowMorphActive) return true;
+            if (event != null && event.getKeyCode() == KeyEvent.KEYCODE_BACK) {
+                if (event.getAction() == KeyEvent.ACTION_UP && modalHost == this && !modalHostExiting) {
+                    if (managedModalPort != null && managedModalPort.handleBackPressed()) {
+                        // 已关闭最上层确认弹窗，模态保留。
+                    } else {
+                        Log.i(MergeShadeModule.TAG, "modal back key: exit modal");
+                        exitManageModeAnimated(true);
+                    }
+                }
+                return true;
+            }
+            return super.dispatchKeyEvent(event);
+        }
+
+        @Override
+        public boolean dispatchTouchEvent(MotionEvent ev) {
+            if (ev == null) return false;
+            miniWindowMorphLastTouchX = ev.getRawX();
+            miniWindowMorphLastTouchY = ev.getRawY();
+            if (miniWindowMorphActive) {
+                handleMiniWindowMorphTouch(ev);
+                return true;
+            }
+            if (modalHost != this || modalHostWindowManager == null || managedModalPort == null) {
+                return super.dispatchTouchEvent(ev);
+            }
+            if (managedModalPort.isMiniWindowTracking()) {
+                managedModalPort.onMiniWindowTouchEvent(ev);
+                if (!managedModalPort.isMiniWindowTracking() && !miniWindowMorphActive) {
+                    // 未过阈值就松手：回到模态状态的固定 glass 颜色。
+                    applyModalMiniBarColor(false);
+                }
+                TouchTrace.ev("MINI_WINDOW_TRACKING_TOUCH", TouchTrace.motion(ev));
+                return true;
+            }
+            if (managedModalPort.onMiniWindowInterceptTouch(ev)) {
+                MotionEvent cancel = MotionEvent.obtain(ev);
+                try {
+                    cancel.setAction(MotionEvent.ACTION_CANCEL);
+                    super.dispatchTouchEvent(cancel);
+                } finally {
+                    cancel.recycle();
+                }
+                managedModalPort.onMiniWindowTouchEvent(ev);
+                // 原生 updateMiniBarColor：进入模态时是 glass 固定色；一旦开始下拉拉升，
+                // 切回按当前深/浅背景（night 资源）识别的 mini_window_bar_color。
+                applyModalMiniBarColor(true);
+                TouchTrace.ev("MINI_WINDOW_TRACKING_START", TouchTrace.motion(ev));
+                return true;
+            }
+            return super.dispatchTouchEvent(ev);
+        }
+    }
+
+    /**
+     * 原生 ModalControllerImpl.maybeDispatchMotionEvent：Activity 的 TouchHandler 在长按进入
+     * 模态后，把同一串 MotionEvent 继续转发给 ModalWindowView。第一次转发前先复制事件并
+     * setAction(ACTION_DOWN)，让 ModalWindowView 的 AppMiniWindowRowTouchHelper 拿到一个起点；
+     * 随后原样转发 MOVE，最终 UP 转 CANCEL（onMiniWindowTrackingEnd 同样会按 UP 处理速度阈值）。
+     * 独立 ModalHost 窗口会把“新起手”的触摸直接送到自己；这里只处理仍在 NotificationShade
+     * 窗口里的那次长按手势，用它避免“必须先松手再重新下拉”。
+     */
+    private void dispatchModalInjectedGesture(MotionEvent ev) {
+        final FrameLayout host = modalHost;
+        if (host == null || ev == null) return;
+        final int action = ev.getActionMasked();
+        if (miniWindowMorphActive) {
+            // 形变开始后 helper 已 detach 并清掉 tracking；不能再按“候选为空”补一次合成 DOWN，
+            // 否则会把拖过末段后的手指状态错误重置。原样把 MOVE/UP 交给形变末段拖拽处理。
+            host.dispatchTouchEvent(ev);
+            if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
+                modalGestureDownInjected = false;
+            }
+            return;
+        }
+        // 模态刚打开时可能还没完成首帧 layout / 还在入场缩放，合成 DOWN 的 rowAtRaw 检查会失败；
+        // 这时不能把 downInjected 永久置 true（否则后续 MOVE 永远没起点）。只有 helper 真正
+        // 接受了候选（mTouchingMiniWindowRow=true，此时还没越过 slop）才停止补 DOWN。
+        boolean needDown = !modalGestureDownInjected;
+        if (!needDown && managedModalPort != null && !managedModalPort.hasMiniWindowTouchCandidate()
+                && !managedModalPort.isMiniWindowTracking()) {
+            needDown = true;
+        }
+        if (needDown) {
+            MotionEvent down = MotionEvent.obtain(ev);
+            try {
+                down.setAction(MotionEvent.ACTION_DOWN);
+                host.dispatchTouchEvent(down);
+            } finally {
+                down.recycle();
+            }
+            modalGestureDownInjected = true;
+        }
+        if (action == MotionEvent.ACTION_UP) {
+            MotionEvent cancel = MotionEvent.obtain(ev);
+            try {
+                cancel.setAction(MotionEvent.ACTION_CANCEL);
+                host.dispatchTouchEvent(cancel);
+            } finally {
+                cancel.recycle();
+            }
+        } else {
+            host.dispatchTouchEvent(ev);
+        }
+        if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
+            modalGestureDownInjected = false;
+        }
+    }
+
+    /** 形变已到终点但手指未松：按手指相对末段触摸点的位移拖动当前矩形，并同步最终 launchBounds。 */
+    private void handleMiniWindowMorphTouch(MotionEvent ev) {
+        if (!miniWindowMorphActive || ev == null) return;
+        final int action = ev.getActionMasked();
+        if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
+            miniWindowMorphTouchDown = false;
+            if (miniWindowMorphAwaitingRelease) {
+                miniWindowMorphAwaitingRelease = false;
+                Log.i(MergeShadeModule.TAG, "modal miniWindow stretch end release; send at "
+                        + miniWindowMorphLaunch.targetBounds);
+                afterMiniWindowMorph(miniWindowMorphHost, miniWindowMorphRow,
+                        miniWindowMorphItem, miniWindowMorphLaunch, miniWindowMorphToken);
+            }
+            return;
+        }
+        if (action == MotionEvent.ACTION_MOVE && miniWindowMorphReachedEnd
+                && miniWindowMorphAwaitingRelease) {
+            float rawX = ev.getRawX();
+            float rawY = ev.getRawY();
+            int dx = Math.round(rawX - miniWindowMorphDragLastX);
+            int dy = Math.round(rawY - miniWindowMorphDragLastY);
+            miniWindowMorphDragLastX = rawX;
+            miniWindowMorphDragLastY = rawY;
+            if (dx != 0 || dy != 0) moveMiniWindowMorphBy(dx, dy);
+        }
+    }
+
+    /** 末段拖动：矩形与即将发送的 ActivityOptions 任务外框一起移动，并限制在屏幕内。 */
+    private void moveMiniWindowMorphBy(int dx, int dy) {
+        if (!miniWindowMorphActive || miniWindowMorphLaunch == null
+                || miniWindowMorphRow == null) return;
+        android.graphics.Rect b = miniWindowMorphLaunch.targetBounds;
+        android.util.DisplayMetrics dm = getResources().getDisplayMetrics();
+        int cdx = Math.max(-b.left, Math.min(dm.widthPixels - b.right, dx));
+        int cdy = Math.max(-b.top, Math.min(dm.heightPixels - b.bottom, dy));
+        if (cdx == 0 && cdy == 0) return;
+        ViewGroup.LayoutParams raw = miniWindowMorphRow.getLayoutParams();
+        if (raw instanceof FrameLayout.LayoutParams) {
+            FrameLayout.LayoutParams lp = (FrameLayout.LayoutParams) raw;
+            lp.leftMargin += cdx;
+            lp.topMargin += cdy;
+            miniWindowMorphRow.setLayoutParams(lp);
+        }
+        miniWindowMorphLaunch.offsetTarget(cdx, cdy);
+        Log.i(MergeShadeModule.TAG, "modal miniWindow end drag dx=" + cdx + " dy=" + cdy
+                + " target=" + b);
+    }
+
+    /**
+     * 创建并显示独立 ModalHost。
+     * 窗口层级：WindowManager(独立全屏 type 2017 窗口)
+     *            └─ ModalHost FrameLayout（全屏透明，可点击空白退出，承载 miniBar helper 分发）
+     *                 └─ modalHostFrameLayer (FrameLayout, MATCH_PARENT, 透明，为 transitionAlpha 预留)
+     *                      ├─ ModalNotificationRow
+     *                      ├─ miniBar
+     *                      └─ mMenuSlot → 原生 mMenuContainer
+     * 只允许存在一个 host：重复调用返回现有实例；destroy 时 modalHost 置 null 后可再次创建。
+     * 模态已经彻底从 NotificationOverlayView 的 View 树移除：WindowManager 添加失败也不再把
+     * ModalHost addView 到通知列表，而是返回 null 让调用方清理并保持通知列表原状。
+     */
+    private FrameLayout showModalHost(Context ctx) {
+        if (modalHost != null) {
+            updateModalHostGeometry();
+            return modalHost;
+        }
+        ModalHost host = new ModalHost(ctx);
+        host.setClipChildren(false);
+        host.setClickable(true);
+        host.setFocusable(true);
+        host.setOnClickListener(v -> {
+            if (modalHost == v && !modalHostExiting && !miniWindowMorphActive) exitManageModeAnimated(true);
+        });
+        // 用户实测后要求新模态「先不要做遮罩」：不创建、不 addView 任何 scrim/遮罩；
+        // modalHostScrim 保持 null（animateModalHostScrim 直接 no-op），host/frameLayer 全透明。
+        FrameLayout frameLayer = new FrameLayout(ctx);
+        frameLayer.setClipChildren(false);
+        frameLayer.setClickable(false);
+        host.addView(frameLayer, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        modalHost = host;
+        modalHostScrim = null;
+        modalHostFrameLayer = frameLayer;
+        modalHostExiting = false;
+        miniWindowRefreshAfterExit = false;
+        modalHostWindowManager = null;
+        try {
+            WindowManager wm = (WindowManager) ctx.getSystemService(Context.WINDOW_SERVICE);
+            if (wm == null) throw new IllegalStateException("WindowManager unavailable");
+            wm.addView(host, newModalWindowLayoutParams());
+            modalHostWindowManager = wm;
+        } catch (Throwable t) {
+            modalHostWindowManager = null;
+            modalHost = null;
+            modalHostScrim = null;
+            modalHostFrameLayer = null;
+            modalHostExiting = false;
+            Log.w(MergeShadeModule.TAG, "modalHost window add failed, aborted", t);
+            return null;
+        }
+        return host;
+    }
+
+    /** host 级遮罩 alpha 动画：进入用 enter(-2,0.75,0.3)，退出按 mode 用 exit(-2,0.9,0.3)/quickExit(-2,0.95,0.05)。 */
+    private void animateModalHostScrim(boolean visible, boolean quick) {
+        final View scrim = modalHostScrim;
+        if (scrim == null) return;
+        if (modalHostScrimAnim != null) {
+            ValueAnimator old = modalHostScrimAnim;
+            modalHostScrimAnim = null;
+            old.removeAllUpdateListeners();
+            old.removeAllListeners();
+            if (old.isStarted() || old.isRunning()) old.cancel();
+        }
+        final float from = scrim.getAlpha();
+        final float to = visible ? 1f : 0f;
+        if (from == to && !visible) return;
+        MiuixSpringEase.Spring ease = visible
+                ? MiuixSpringEase.enter(Math.abs(to - from), MiuixSpringEase.MIN_VISIBLE_ALPHA)
+                : (quick ? MiuixSpringEase.quickExit(Math.abs(to - from), MiuixSpringEase.MIN_VISIBLE_ALPHA)
+                : MiuixSpringEase.exit(Math.abs(to - from), MiuixSpringEase.MIN_VISIBLE_ALPHA));
+        ValueAnimator va = ValueAnimator.ofFloat(0f, 1f);
+        va.setDuration(ease.durationMs());
+        va.setInterpolator(ease);
+        va.addUpdateListener(a -> {
+            if (modalHostScrim != scrim) return;
+            float f = (float) a.getAnimatedValue();
+            float v = from + (to - from) * f;
+            if (v < 0f) v = 0f; else if (v > 1f) v = 1f;
+            scrim.setAlpha(v);
+        });
+        va.addListener(new AnimatorListenerAdapter() {
+            @Override
+            public void onAnimationEnd(Animator animation) {
+                if (modalHostScrim == scrim && !visible) scrim.setAlpha(0f);
+            }
+        });
+        modalHostScrimAnim = va;
+        va.start();
+    }
+
+    /**
+     * 同步 ModalHost 几何/IME：
+     *  - host 始终 MATCH_PARENT 覆盖 NotificationOverlayView（通知列/左侧面板）；本 View 尺寸变化（横竖屏）
+     *    时 host/scrim/frameLayer 自动跟随，onSizeChanged/onLayout 会再次调用本方法。
+     *  - IME 高度 = 窗口可见区底边与 overlay 底边之差；host 设 paddingBottom=ime，使 host 的交互/遮罩区域
+     *    不被键盘覆盖（MATCH_PARENT 的 scrim/frameLayer 在 padding 内布局），row/menu 锚点在顶部不受影响。
+     *  - row 的 left/top 从当前源行(INVISIBLE 但仍在 list 中布局)相对 overlay 的坐标重新计算；miniBar 跟随
+     *    卡片区域水平居中与最终底边。menu 在 frameLayer 中 CENTER_HORIZONTAL 自然居中，无需 cardLeft hack。
+     */
+    private void updateModalHostGeometry() {
+        final FrameLayout host = modalHost;
+        if (host == null || modalHostExiting) return;
+        int[] loc = new int[2];
+        getLocationInWindow(loc);
+        int imeInset = 0;
+        try {
+            Rect visible = new Rect();
+            getWindowVisibleDisplayFrame(visible);
+            imeInset = Math.max(0, loc[1] + getHeight() - visible.bottom);
+            if (imeInset > getHeight()) imeInset = 0;
+        } catch (Throwable ignored) {
+        }
+        if (host.getPaddingBottom() != imeInset) {
+            host.setPadding(0, 0, 0, imeInset);
+        }
+        View row = managedRow;
+        View source = managedSourceRow;
+        int rowLeft = 0;
+        int rowTop = 0;
+        int rowW = modalHostCardW;
+        if (row != null && row.getLayoutParams() instanceof FrameLayout.LayoutParams) {
+            FrameLayout.LayoutParams rlp = (FrameLayout.LayoutParams) row.getLayoutParams();
+            if (source != null && source.getWidth() > 0) {
+                int[] sl = new int[2];
+                // 独立顶层窗口：host 原点就是屏幕 (0,0)，直接使用屏幕坐标。
+                source.getLocationOnScreen(sl);
+                rowLeft = sl[0];
+                rowTop = sl[1];
+                rowW = source.getWidth();
+            } else {
+                rowLeft = rlp.leftMargin;
+                rowTop = rlp.topMargin;
+                rowW = rlp.width > 0 ? rlp.width : modalHostCardW;
+            }
+            boolean ch = false;
+            if (rlp.leftMargin != rowLeft) { rlp.leftMargin = rowLeft; ch = true; }
+            if (rlp.topMargin != rowTop) { rlp.topMargin = rowTop; ch = true; }
+            // 宽度跟随列/卡片；高度动画/目标高度保持当前值，下一阶段再按新宽度重测展开高度。
+            if (rowW > 0 && rlp.width != rowW) { rlp.width = rowW; ch = true; }
+            if (ch) row.requestLayout();
+        }
+        // 新模态的 bar 是 ModalNotificationRow 的子 view（in-row，靠 onLayout 里的 Y 公式定位）；
+        // 旧 ModalHost 的 bar 才是外置在 layer 里。之前只比较 managedRow（新模态里为 null），
+        // 导致这段“外置 bar”的 topMargin/leftMargin 计算把 in-row bar 的 topMargin 也改了 → bar 掉出卡片。
+        if (managedMiniBar != null && !(managedMiniBar.getParent() instanceof ModalNotificationRow)
+                && managedMiniBar.getParent() != managedRow
+                && managedMiniBar.getLayoutParams() instanceof FrameLayout.LayoutParams) {
+            FrameLayout.LayoutParams blp = (FrameLayout.LayoutParams) managedMiniBar.getLayoutParams();
+            int barW = blp.width > 0 ? blp.width : dp(60);
+            int barH = blp.height > 0 ? blp.height : Math.max(1, Math.round(dpF(3.5f)));
+            int newLeft = rowLeft + (rowW - barW) / 2;
+            int newTop = Math.round(rowTop + modalHostLayerH + modalHostMiniExtraH - dpF(7.5f) - barH);
+            if (blp.leftMargin != newLeft || blp.topMargin != newTop) {
+                blp.leftMargin = newLeft;
+                blp.topMargin = newTop;
+                managedMiniBar.requestLayout();
+            }
+        }
+    }
+
+    /** 屏幕尺寸/方向变化时同步 host/row/menu/miniBar 几何。 */
+    @Override
+    protected void onSizeChanged(int w, int h, int oldw, int oldh) {
+        super.onSizeChanged(w, h, oldw, oldh);
+        if (modalHost != null) updateModalHostGeometry();
+    }
+
+    @Override
+    protected void onLayout(boolean changed, int left, int top, int right, int bottom) {
+        super.onLayout(changed, left, top, right, bottom);
+        if (modalHost != null && !modalHostExiting) updateModalHostGeometry();
+    }
+
+    @Override
+    protected void onConfigurationChanged(Configuration newConfig) {
+        super.onConfigurationChanged(newConfig);
+        if (miniWindowMorphActive) return;
+        if (newConfig != null && newConfig.orientation != modalHostOrientation) {
+            if (modalHost != null) {
+                Log.i(MergeShadeModule.TAG, "modal orientation changed "
+                        + modalHostOrientation + "->" + newConfig.orientation + ", exit immediately");
+                // 用户要求：模态期间屏幕旋转，直接退出模态显示通知列表，不播过渡动画。
+                exitModalHostModeImmediate(true);
+            } else if (manageLayer != null || managedRow != null) {
+                // 旧 ManageLayer 处理路径（群组/富样式等）同样直接退出，不留半旋转的模态。
+                exitManageMode(true);
+            }
+        }
+    }
+
+    private void enterModalHostMode(final View sourceRow, final DataStore.Item item,
+                                    final ModalNotificationRow row, final boolean autoKeyboard) {
+        // 每次进入新模态默认普通退出 OTHER（收缩+位移）；菜单点击才会临时改为 MORE/DISABLE/FOLD。
+        managedExitMode = "OTHER";
+        afterModalExitAction = null;
+        modalGestureDownInjected = false;
+        modalHostOrientation = getResources().getConfiguration().orientation;
+        final Context ctx = getContext();
+        final float pressedScale = Math.max(0.88f, Math.min(1f, sourceRow.getScaleX()));
+        sourceRow.animate().cancel();
+        sourceRow.setScaleX(1f);
+        sourceRow.setScaleY(1f);
+        row.animate().cancel();
+        row.setScaleX(1f);
+        row.setScaleY(1f);
+        // 独立窗口使用屏幕绝对坐标。
+        int[] rl = new int[2];
+        sourceRow.getLocationOnScreen(rl);
+        // 计算几何时临时按 scale=1 取未变换位置；视觉上先把源卡片恢复成长按后的按压 scale，
+        // 等新窗口首帧真正画出来之后再隐藏它，避免“源先消失、模态窗口还没显示”的空白帧。
+        sourceRow.setScaleX(pressedScale);
+        sourceRow.setScaleY(pressedScale);
+        // 用户明确：模态卡片宽度保持源通知列宽，不按原生 notification_panel_width 改宽。
+        final int w = sourceRow.getWidth();
+        if (w <= 0) return;
+        row.measure(View.MeasureSpec.makeMeasureSpec(w, View.MeasureSpec.EXACTLY),
+                View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED));
+        int h = row.getMeasuredHeight();
+        if (h <= 0) return;
+        // 可回复通知进入新模态时直接展开回复区（对应旧路径的 reply RowAction.apply(true)）。
+        // 必须在量折叠高 h 之后执行；后续原生 ModalWindowViewPort 的整段高度/菜单/进场
+        // 动画才能以展开后的高度为终值，不再依赖旧 ManageLayer 的 layerH/IME 逻辑。
+        RowAction modalReplyAction = hasFreeFormReply(item) ? rowActions.get(row) : null;
+        int replyGrow = 0;
+        if (modalReplyAction != null && !modalReplyAction.expanded) {
+            modalReplyAction.apply(true);
+            row.measure(View.MeasureSpec.makeMeasureSpec(w, View.MeasureSpec.EXACTLY),
+                    View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED));
+            int mh = row.getMeasuredHeight();
+            if (mh > h) replyGrow = mh - h;
+        }
+        busyRows = 0;
+        managedSourceRow = sourceRow;
+        managedOriginParent = null;
+        managedOriginIndex = -1;
+        managedOriginLp = null;
+        managedOriginTouch = null;
+        managedOriginClickable = false;
+        managedOriginFocusable = false;
+        if (showAppNameOnLongPress) appendManageAppSuffix(row, item);
+        row.setOnTouchListener(null);
+        row.setClickable(false);
+        row.setFocusable(false);
+        row.setPivotX(w / 2f);
+        row.setPivotY(h / 2f);
+        row.setScaleX(pressedScale);
+        row.setScaleY(pressedScale);
+        row.setTranslationX(0f);
+        row.setTranslationY(0f);
+        row.setAlpha(1f);
+
+        // 原生模板展开预测量：先切 expanded 量高度，再切回 contracted 作为进场起点（旧路径相同）。
+        int layerH = h;
+        int textGrow = 0;
+        ModalContentView cv = row.getPrivateLayout();
+        managedBodyContentView = null;
+        if (cv != null && cv.getExpandedChild() != null) {
+            try {
+                cv.setIsContentExpandable(true);
+                cv.setExpandedSelected(true);
+                cv.selectLayout(false, true);
+                row.measure(View.MeasureSpec.makeMeasureSpec(w, View.MeasureSpec.EXACTLY),
+                        View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED));
+                int mh = row.getMeasuredHeight();
+                if (mh > h) {
+                    textGrow = mh - h;
+                    managedBodyContentView = cv;
+                    cv.setExpandedSelected(false);
+                    cv.selectLayout(false, true);
+                } else {
+                    cv.setExpandedSelected(false);
+                    cv.setIsContentExpandable(false);
+                    cv.selectLayout(false, true);
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+        if (modalReplyAction != null) textGrow = replyGrow;
+        layerH += textGrow;
+        final boolean canSmallWindow = DataStore.canOpenInSmallWindow(item);
+        final int miniExtraH = canSmallWindow ? Math.max(1, Math.round(dpF(3.5f))) : 0;
+        final int cardTop = rl[1];
+        final int cardLeft = rl[0];
+        final float targetScale = 1.0f;
+        managedLiftPx = dpF(34f);
+        managedBaseRowTop = cardTop;
+        managedCollapsedHeight = h;
+        managedExpandedHeight = layerH - textGrow;
+        managedPills = null;
+        managedBasePillsTop = 0;
+        managedImeShift = 0;
+        managedIsGroup = false;
+        managedItem = item;
+        managedDiscardRow = false;
+        manageExiting = false;
+        managingPending = false;
+        modalHostExiting = false;
+
+        // ModalHost：独立窗口，使用屏幕坐标。
+        modalHostCardW = w;
+        modalHostLayerH = layerH;
+        modalHostMiniExtraH = miniExtraH;
+        // 第1项：高度目标用 row.getIntrinsicHeight()；实际高度走 setActualHeight（MODAL_ROW_ACTUAL_HEIGHT）。
+        row.setCollapsedHeight(h);
+        row.setExpandedHeight(layerH + miniExtraH);
+        int initialActualHeight = textGrow > 0 ? h + miniExtraH : layerH + miniExtraH;
+        row.setActualHeight(initialActualHeight);
+        final FrameLayout host = showModalHost(ctx);
+        if (host == null) {
+            // 窗口创建失败时不再回退到通知列表层：把源行恢复原状，保持列表可见。
+            try {
+                sourceRow.setVisibility(View.VISIBLE);
+                sourceRow.setScaleX(1f);
+                sourceRow.setScaleY(1f);
+            } catch (Throwable ignored) {
+            }
+            busyRows = 0;
+            managedSourceRow = null;
+            managedItem = null;
+            managedBodyContentView = null;
+            managedMiniBar = null;
+            modalHostCardW = 0;
+            modalHostLayerH = 0;
+            modalHostMiniExtraH = 0;
+            resetManagedGeometry();
+            Log.w(MergeShadeModule.TAG, "modalHost enter aborted: window add failed pkg=" + item.pkg);
+            return;
+        }
+        final int hostCardLeft = cardLeft;
+        final int hostCardTop = cardTop;
+        final FrameLayout frameLayer = modalHostFrameLayer;
+        if (frameLayer == null) throw new IllegalStateException("modalHost frameLayer missing");
+
+        try {
+
+        // 高度由 row.setActualHeight → ModalContentView.onMeasure(mActualHeight) 决定，LayoutParams 高度用 WRAP_CONTENT。
+        // 首帧就固定为折叠后起始高度，避免 WRAP_CONTENT 第一轮测量先取 expanded 自然高度（下缘闪到目标高度）。
+        FrameLayout.LayoutParams rlp = new FrameLayout.LayoutParams(w, initialActualHeight);
+        rlp.leftMargin = hostCardLeft;
+        rlp.topMargin = hostCardTop;
+        frameLayer.addView(row, rlp);
+
+        // 阶段 1：直接 inflate 原生 heads_up_mini_window_bar（R.id.mini_window_bar / mini_window_icon），
+        // 使用原生尺寸与 translationY 公式；颜色按用户要求覆盖为固定玻璃色，可见性仍由 canSmallWindow 决定。
+        View bar = null;
+        if (canSmallWindow) {
+            bar = attachNativeMiniWindowBar(ctx, (ModalNotificationRow) row, item);
+        }
+        managedMiniBar = bar;
+
+        // 其余通知元素淡出（保留 root/list 隐藏；token 用 modalHost，不触碰旧 manageLayer）。
+        if (rootFadeAnim != null) rootFadeAnim.cancel();
+        root.setVisibility(View.VISIBLE);
+        root.setAlpha(1f);
+        ValueAnimator fadeOut = ValueAnimator.ofFloat(0f, 1f);
+        fadeOut.setDuration(150);
+        fadeOut.setInterpolator(new DecelerateInterpolator(1.2f));
+        fadeOut.addUpdateListener(a -> {
+            float f = (float) a.getAnimatedValue();
+            if (modalHost != host) return;
+            root.setAlpha(1f - f);
+        });
+        fadeOut.addListener(new AnimatorListenerAdapter() {
+            @Override
+            public void onAnimationEnd(Animator animation) {
+                if (modalHost == host && !modalHostExiting) {
+                    root.setVisibility(View.INVISIBLE);
+                    root.setAlpha(0f);
+                }
+            }
+        });
+        rootFadeAnim = fadeOut;
+        fadeOut.start();
+
+        // 挂 ModalWindowViewPort（外框层作为其 layer/menu slot 父容器），再按真实条件建原生菜单。
+        ModalWindowViewPort port = ModalWindowViewPort.attach(frameLayer, row, bar, sourceRow);
+        managedModalPort = port;
+        port.setMiniWindowLaunchHandler((launchedItem, reason, velocity) ->
+                onModalMiniWindowLaunchRequested(port, launchedItem, reason, velocity));
+        port.setupNativeMenu(item, newModalMenuHandler(item));
+        // 第1项：进入 targetTranslationY 切原生 ModalWindowView.startEnterModalAnimation 公式：
+        // translationY - max(collapsedHeight/2, intrinsicHeight + translationY - mMaxModalBottom)。
+        float nativeTargetTy = computeModalTargetTranslationY(ctx, rl[1], h, layerH + miniExtraH);
+        Log.i(MergeShadeModule.TAG, "modalHost enter geom: rl1=" + rl[1]
+                + " collapsedH=" + h + " layerH=" + layerH + " miniExtraH=" + miniExtraH
+                + " textGrow=" + textGrow + " nativeTargetTy=" + nativeTargetTy
+                + " screenH=" + getResources().getDisplayMetrics().heightPixels);
+        managedExitMode = "OTHER";
+        // 可回复通知的 ModalContentView 只有自绘 contracted child（没有 expanded child）；
+        // 如果传 true，ModalContentView 会按原生 expanded 路径切换把唯一 child 隐藏。
+        // 与原生 ModalWindowView 一致：startEnterModalAnimation 不能紧跟 addView 同步调。
+        // native 用 SurfaceSyncGroup.add(rootSurfaceControl, runnable)，等首帧窗口 attach+layout
+        // 之后再开始（ExpandableNotificationRow 的 selectLayout(true) 才读得到两端真实几何）。
+        // 同步调时 mAttachInfo == null → View.getLocationOnScreen() 直接返回 (0,0)（framework
+        // transformFromViewToWindowSpace 的早退分支）→ TransformState 起点全 0 → 展开没有图标动画。
+        // 方案 B：整体推迟到首帧 OnPreDraw（此时已 attach、已 layout，getLocationOnScreen 有效）。
+        final int enterTargetHeight = layerH + miniExtraH;
+        final boolean enterAnimateContent = textGrow > 0 && cv != null && cv.getExpandedChild() != null;
+        host.getViewTreeObserver().addOnPreDrawListener(new ViewTreeObserver.OnPreDrawListener() {
+            @Override
+            public boolean onPreDraw() {
+                try {
+                    host.getViewTreeObserver().removeOnPreDrawListener(this);
+                } catch (Throwable ignored) {
+                }
+                if (modalHost != host || modalHostExiting) return true;
+                try {
+                    port.startEnterModalAnimation(enterTargetHeight, nativeTargetTy, enterAnimateContent);
+                } catch (Throwable t) {
+                    Log.w(MergeShadeModule.TAG, "deferred startEnterModalAnimation failed", t);
+                }
+                return true;
+            }
+        });
+        animateModalHostScrim(true, false);
+        updateModalHostGeometry();
+        // WindowManager.addView 后新窗口的 Surface 至少需要一帧才 show/首绘。源行在这之前保持
+        // 可见（长按后的 pressedScale 状态），等独立窗口已经画过之后才隐藏；否则会闪出空白帧。
+        host.postOnAnimation(() -> {
+            if (modalHost != host || managedSourceRow != sourceRow) return;
+            sourceRow.setVisibility(View.INVISIBLE);
+            sourceRow.setScaleX(1f);
+            sourceRow.setScaleY(1f);
+        });
+        if (autoKeyboard && modalReplyAction != null) {
+            final View replyWrap = modalReplyAction.wrap;
+            host.postDelayed(() -> {
+                if (modalHost == host) showReplyKeyboard(replyWrap);
+            }, 180);
+        }
+        } catch (Throwable t) {
+            // 添加窗口之后任何异常都要把独立窗口连同 port/dialog/菜单清掉，否则会留下
+            // 全屏可拦截触摸的透明层。源行恢复为正常列表卡。
+            Log.w(MergeShadeModule.TAG, "modalHost enter failed pkg=" + item.pkg, t);
+            try {
+                sourceRow.setVisibility(View.VISIBLE);
+                sourceRow.setScaleX(1f);
+                sourceRow.setScaleY(1f);
+            } catch (Throwable ignored) {
+            }
+            try {
+                if (modalHost == host) hideModalHost(host, false);
+            } catch (Throwable ignored2) {
+                Log.w(MergeShadeModule.TAG, "modalHost failed-entry cleanup failed", ignored2);
+            }
+        }
+    }
+
+    /**
+     * 阶段 1：原生 heads_up_mini_window_bar 的 <merge> 布局直接 inflate 进 ModalNotificationRow。
+     * 模态初始用原生 glass 色 #33FFFFFF / 2dp 圆角；开始拉升后由 applyModalMiniBarColor
+     * 按 day/night 的 mini_window_bar_color 切换（#33000000 / #33FFFFFF）；
+     * bar 的 translationY 沿用原生公式（setActualHeight → actualHeight - marginBottom - barHeight）。
+     */
+    private View attachNativeMiniWindowBar(Context ctx, ModalNotificationRow row, DataStore.Item item) {
+        try {
+            Context sysui = ctx.createPackageContext("com.android.systemui",
+                    Context.CONTEXT_INCLUDE_CODE | Context.CONTEXT_IGNORE_SECURITY);
+            Resources res = sysui.getResources();
+            int layoutId = res.getIdentifier("heads_up_mini_window_bar",
+                    "layout", "com.android.systemui");
+            if (layoutId == 0) {
+                Log.w(MergeShadeModule.TAG, "native mini window bar layout missing");
+                return null;
+            }
+            // 关键：<merge> 的 LayoutParams 由 root.getContext() 生成。直接传到 row 时，
+            // row 的 Context 是 MergeShade，系统 UI 布局里的 @dimen 数字 ID 会按 MergeShade
+            // 自己的资源表解析（此前 60dp×3.5dp 被解析成 52×31px）。所以先用 SystemUI Context
+            // 建临时容器 inflate，再把带着已解析像素尺寸的 LayoutParams 的子 View 移入 row。
+            FrameLayout inflatedRoot = new FrameLayout(sysui);
+            LayoutInflater.from(sysui).inflate(layoutId, inflatedRoot, true);
+            int barId = res.getIdentifier("mini_window_bar", "id", "com.android.systemui");
+            int iconId = res.getIdentifier("mini_window_icon", "id", "com.android.systemui");
+            View bar = inflatedRoot.findViewById(barId);
+            ImageView icon = inflatedRoot.findViewById(iconId);
+            if (bar == null) return null;
+            int rowWidth = row.getLayoutParams() != null
+                    ? row.getLayoutParams().width : row.getWidth();
+            while (inflatedRoot.getChildCount() > 0) {
+                View child = inflatedRoot.getChildAt(0);
+                inflatedRoot.removeViewAt(0);
+                ViewGroup.LayoutParams src = child.getLayoutParams();
+                // 原布局是 TOP|CENTER_HORIZONTAL。实测在该 FrameLayout 子类里 CENTER_HORIZONTAL
+                // 被排到了右边（x=rowWidth-childWidth），这里改用等效的 TOP|START + 精确 leftMargin，
+                // 保证 bar/icon 都在 row 水平居中（旧自绘条也是这个中心位置）。
+                FrameLayout.LayoutParams dst = new FrameLayout.LayoutParams(
+                        src != null ? src.width : ViewGroup.LayoutParams.WRAP_CONTENT,
+                        src != null ? src.height : ViewGroup.LayoutParams.WRAP_CONTENT);
+                dst.gravity = Gravity.TOP | Gravity.LEFT;
+                if (rowWidth > 0 && dst.width > 0) {
+                    dst.leftMargin = Math.max(0, (rowWidth - dst.width) / 2);
+                }
+                row.addView(child, dst);
+            }
+
+            GradientDrawable barBg = new GradientDrawable();
+            barBg.setShape(GradientDrawable.RECTANGLE);
+            barBg.setCornerRadius(dpF(2f));
+            barBg.setColor(0x33FFFFFF);
+            bar.setBackground(barBg);
+
+            int marginId = res.getIdentifier("mini_window_bar_marginBottom",
+                    "dimen", "com.android.systemui");
+            int marginBottom = marginId != 0 ? res.getDimensionPixelSize(marginId)
+                    : Math.round(dpF(7.5f));
+            row.setNativeMiniBarView(bar, marginBottom);
+
+            if (icon != null) {
+                Drawable appIcon = item != null ? item.icon : null;
+                if (appIcon != null && appIcon.getConstantState() != null) {
+                    appIcon = appIcon.getConstantState().newDrawable().mutate();
+                }
+                icon.setImageDrawable(appIcon);
+                icon.setVisibility(View.GONE);
+                icon.setAlpha(0f);
+                row.setNativeMiniWindowIcon(icon);
+            }
+            bar.setVisibility(View.VISIBLE);
+            bar.setAlpha(0f);
+            return bar;
+        } catch (Throwable t) {
+            Log.w(MergeShadeModule.TAG, "attach native mini window bar failed", t);
+            return null;
+        }
+    }
+
+    /**
+     * 原生 ExpandableNotificationRowInjector.updateMiniBarColor 的三个可见状态：
+     *  - 模态里：R.color.mini_window_bar_color_glass = #33ffffff（固定值）；
+     *  - 开始拉升后：R.color.mini_window_bar_color，日间 #33000000 / 夜间 #33ffffff；
+     *  - gamemode/transparent 等其它状态不在本绘制区域出现，不应用。
+     */
+    private void applyModalMiniBarColor(boolean dragStarted) {
+        View bar = managedMiniBar;
+        if (bar == null) return;
+        Drawable bg = bar.getBackground();
+        if (!(bg instanceof GradientDrawable)) return;
+        int color;
+        if (!dragStarted) {
+            color = 0x33FFFFFF; // mini_window_bar_color_glass
+        } else {
+            boolean night = (getContext().getResources().getConfiguration().uiMode
+                    & Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES;
+            color = night ? 0x33FFFFFF : 0x33000000; // mini_window_bar_color
+        }
+        ((GradientDrawable) bg).setColor(color);
+    }
+
+    /**
+     * ModalHost 路径的动画退出：root/list 淡入 + port.exitModal(FOCUS/DISABLE/FOLD/MORE)；
+     * 不触碰 manageLayer/manageExiting，不会触发旧 finishManageExit 或旧 shrink/grow 动画。
+     */
+    private void exitModalHostModeAnimated(final boolean requestRefresh) {
+        if (miniWindowMorphActive) return;
+        final FrameLayout host = modalHost;
+        if (host == null || modalHostExiting) return;
+        modalHostExiting = true;
+        hideModalReplyKeyboardIfAny();
+        stopManagedImeTracking();
+        String exitMode = managedExitMode == null ? "OTHER" : managedExitMode;
+        if ("DISABLE".equals(exitMode)) {
+            // 用户要求：模态动画结束、通知列表重新露出前，被禁用的通知已经消失。
+            // 列表源行改 GONE（不是只 INVISIBLE 留空位），并在随后刷新时跳过对它播
+            // 外部删除/补位动画；效果等同于列表直接以最终内容出现。
+            suppressRemovalAnimationKey = managedItem != null ? managedItem.key : null;
+            if (managedSourceRow != null) managedSourceRow.setVisibility(View.GONE);
+        }
+        // 第2项：原生只有 OTHER（位移退出）才会改变内容布局；FOCUS/DISABLE/FOLD/MORE 只做 transitionAlpha 淡出。
+        if (managedBodyContentView != null && "OTHER".equals(exitMode)) {
+            managedBodyContentView.setExpandedSelected(false);
+            managedBodyContentView.selectLayout(true, true);
+        }
+        if (rootFadeAnim != null) {
+            rootFadeAnim.cancel();
+            rootFadeAnim = null;
+        }
+        root.setVisibility(View.VISIBLE);
+        root.setAlpha(0f);
+        ValueAnimator fadeIn = ValueAnimator.ofFloat(0f, 1f);
+        fadeIn.setDuration(180);
+        fadeIn.setInterpolator(new DecelerateInterpolator(1.4f));
+        fadeIn.addUpdateListener(a -> {
+            float f = (float) a.getAnimatedValue();
+            if (modalHost != host) return;
+            root.setAlpha(f);
+        });
+        fadeIn.start();
+        rootFadeAnim = fadeIn;
+        FrameLayout.LayoutParams erlp = managedRow != null && managedRow.getLayoutParams() instanceof FrameLayout.LayoutParams
+                ? (FrameLayout.LayoutParams) managedRow.getLayoutParams() : null;
+        final int targetH = managedCollapsedHeight > 0 ? managedCollapsedHeight
+                : (erlp != null ? erlp.height : 0);
+        final ModalWindowViewPort exitingPort = managedModalPort;
+        if (exitingPort == null) {
+            hideModalHost(host, requestRefresh);
+            return;
+        }
+        animateModalHostScrim(false, "MORE".equals(exitMode));
+        // 原生 ModalWindowView.10.onUpdate 的 OTHER 分支：退场位移离目标 <0.5px 时提前
+        // 恢复源行；原生 modalRow 与源行结构相同，叠在同一位置看不出来。本工程源行是
+        // holder、模态行是 ModalNotificationRow，两层轮廓并不完全相同，所以恢复源行时
+        // 还要让独立窗口内容在同一帧透明（WM LP alpha=0 + View alpha=0），再等一帧移除
+        // 窗口：否则要么最后一帧露两张重叠，要么窗口先没了闪空槽。
+        // DISABLE 必须在模态消失前保持源行 GONE，不能走这个提前恢复。
+        final Runnable revealSourceBeforeComplete = "DISABLE".equals(exitMode) ? null : () -> {
+            if (managedSourceRow != null) managedSourceRow.setVisibility(View.VISIBLE);
+            host.setAlpha(0f);
+            try {
+                WindowManager.LayoutParams lp = (WindowManager.LayoutParams) host.getLayoutParams();
+                lp.alpha = 0f;
+                WindowManager wm = modalHostWindowManager;
+                if (wm != null) wm.updateViewLayout(host, lp);
+            } catch (Throwable t) {
+                Log.w(MergeShadeModule.TAG, "modal host alpha0 handoff failed", t);
+            }
+        };
+        exitingPort.exitModal(exitMode, 0f, targetH, new Runnable() {
+            @Override
+            public void run() {
+                if ("DISABLE".equals(exitMode)) {
+                    hideModalHost(host, requestRefresh);
+                    return;
+                }
+                // 等一帧让底层列表真正画出源行（窗口内容已经在 beforeComplete 透明）；
+                // 下一帧再销毁独立窗口，窗口旧缓冲不会再和源行重叠。
+                host.postOnAnimation(() -> {
+                    if (modalHost == host) hideModalHost(host, requestRefresh);
+                });
+            }
+        }, revealSourceBeforeComplete);
+    }
+
+    /**
+     * 阶段 3：miniBar 达到 DISTANCE/SPEED 阈值后的宿主处理。
+     *
+     * 顺序对应原生 onStartMiniWindowExpandAnimation + startEnterAndLaunchMiniWindow：
+     * 隐藏菜单 → 真实启动（ActivityOptions + PendingIntent）→ 从当前拉伸状态 DOWNPULL 退场 →
+     * 收起控制中心 → 延迟清除通知。阶段 3 不创建远程窗口动画，300ms 后直接清通知。
+     *
+     * 返回 true 表示本次手势已经被接管；false 则调用方继续按原 spring 回弹。
+     */
+    private boolean onModalMiniWindowLaunchRequested(ModalWindowViewPort port, DataStore.Item item,
+            int reason, float velocity) {
+        if (port == null || port != managedModalPort || modalHost == null || modalHostExiting
+                || miniWindowMorphActive || item == null || item != managedItem) {
+            return false;
+        }
+        Log.i(MergeShadeModule.TAG, "modal miniWindow launch begin reason="
+                + (reason == MiniWindowRowTouchHelperPort.REASON_SPEED ? "SPEED" : "DISTANCE")
+                + " velocity=" + velocity + " pkg=" + item.pkg);
+        port.hideMenuForMiniWindowLaunch();
+        DataStore.MiniWindowLaunch prepared = DataStore.prepareMiniWindowLaunch(item);
+        MiniWindowRowTouchHelperPort.LaunchSnapshot snapshot =
+                prepared == null ? null : port.snapshotMiniWindowLaunch();
+        if (prepared == null || snapshot == null || prepared.targetBounds == null
+                || prepared.targetBounds.width() <= 0 || prepared.targetBounds.height() <= 0) {
+            Log.w(MergeShadeModule.TAG, "modal miniWindow morph prepare unavailable; stage3 fallback");
+            return fallbackStage3MiniWindowLaunch(port, item);
+        }
+        // 默认位置：不把原生默认的右侧 x 当作终点，而是让目标矩形与小窗条的中心保持在
+        // 模态通知的横向中心线上。这样形变过程中 miniBar 没有横向位移。
+        int modalCenterX = Math.round((snapshot.left + snapshot.right) / 2f);
+        int nativeCenterX = (prepared.targetBounds.left + prepared.targetBounds.right) / 2;
+        int defaultDx = modalCenterX - nativeCenterX;
+        if (defaultDx != 0) {
+            prepared.offsetTarget(defaultDx, 0);
+            Log.i(MergeShadeModule.TAG, "modal miniWindow default horizontal center="
+                    + modalCenterX + " dx=" + defaultDx
+                    + " bounds=" + prepared.targetBounds);
+        }
+        return startMiniWindowMorph(port, item, snapshot, prepared);
+    }
+
+    /** 形变所需的启动参数/冻结快照不可用时的阶段 3 路径（仍保留原有启动与 DOWNPULL 收尾）。 */
+    private boolean fallbackStage3MiniWindowLaunch(ModalWindowViewPort port, DataStore.Item item) {
+        boolean launched = DataStore.launchMiniWindowFromGesture(item);
+        if (!launched) {
+            port.restoreMenuAfterMiniWindowLaunchFailure();
+            Log.w(MergeShadeModule.TAG, "modal miniWindow launch failed pkg=" + item.pkg);
+            return false;
+        }
+        managedExitMode = "DOWNPULL";
+        // 列表若在清除前刷新，也不要为被启动的通知播删除/补位动画。
+        suppressRemovalAnimationKey = item.key;
+        port.detachMiniWindowTouchForLaunch();
+        // 与原生的 300ms 淡出边界一致：退场完成时不立即拿“当前还未取消”的旧数据刷新，
+        // 等下面的延迟 dismiss 真正移除通知后再刷新；若那时退场还没结束，请求会攒到 hideModalHost。
+        exitModalHostModeAnimated(false);
+        // 原生 mCollapseRunnable：启动后收起整个通知面板（此时 modalHostExiting=true，不会被重复退出）。
+        DataStore.collapsePanels();
+
+        // 原生要等 RemoteAnimation 结束后再 300ms 淡出、dismiss、reset；阶段 3 没有该回调，
+        // 先用同样 300ms 延迟作为临时边界，阶段 4 再换成动画结束回调驱动。
+        final DataStore.Item dismissItem = item;
+        main.postDelayed(() -> {
+            Log.i(MergeShadeModule.TAG, "modal miniWindow dismiss pkg=" + dismissItem.pkg);
+            // 中途若已刷新过一次，suppress key 会被消费；真正清除前再设一次，跳过补位动画。
+            suppressRemovalAnimationKey = dismissItem.key;
+            boolean stillExiting = modalHostExiting;
+            if (stillExiting) miniWindowRefreshAfterExit = true;
+            DataStore.cancel(dismissItem);
+            if (!stillExiting) listener.onRefreshRequested();
+        }, 300L);
+        return true;
+    }
+
+    /**
+     * 阶段 4：从当前拉伸卡片形变到 launchBounds 指向的小窗目标矩形。
+     * 复用同一个 ModalHost/ModalNotificationRow，不新建临时窗口，也不在形变中重排类型（只改
+     * LayoutParams 宽高/位置和背景圆角，内容 alpha 随进度淡到 0）。形变完成后才发送启动。
+     */
+    private boolean startMiniWindowMorph(final ModalWindowViewPort port, final DataStore.Item item,
+            final MiniWindowRowTouchHelperPort.LaunchSnapshot snap,
+            final DataStore.MiniWindowLaunch launch) {
+        final FrameLayout host = modalHost;
+        final ModalNotificationRow row = port == null ? null : port.getModalRowForMiniWindow();
+        if (host == null || row == null || snap == null || launch == null
+                || launch.targetBounds == null || snap.width() <= 1 || snap.height() <= 1) {
+            return false;
+        }
+        final int token = ++miniWindowMorphToken;
+        final float startL = snap.left, startT = snap.top, startR = snap.right, startB = snap.bottom;
+        final float targetL = launch.targetBounds.left, targetT = launch.targetBounds.top;
+        final float targetR = launch.targetBounds.right, targetB = launch.targetBounds.bottom;
+        final float startW = Math.max(1f, startR - startL);
+        final float startH = Math.max(1f, startB - startT);
+        final float targetW = Math.max(1f, targetR - targetL);
+        final float targetH = Math.max(1f, targetB - targetT);
+        final float startAlpha = Math.max(0f, Math.min(1f, snap.alpha));
+        final int startHeight = snap.startHeight > 0 ? snap.startHeight : Math.round(startH);
+        final android.graphics.drawable.Drawable rowBg = row.getBackground();
+        final GradientDrawable gradient = rowBg instanceof GradientDrawable ? (GradientDrawable) rowBg : null;
+        final float startRadius = gradient != null ? gradient.getCornerRadius() : dpF(24f);
+        final float targetRadius = Math.min(startRadius, Math.min(targetW, targetH) / 2f);
+        final View morphBar = managedMiniBar;
+        final int startBarW = morphBar != null && morphBar.getLayoutParams() != null
+                ? morphBar.getLayoutParams().width : 0;
+        // 原生小窗底部 caption 的可见宽度约为小窗宽度的 32%；from 60dp(~165px) 渐变到 ~317px。
+        final int targetBarW = Math.max(1, Math.round(targetW * 0.32f));
+        // 形变终点必须是不透明罩住原生过渡，否则会透出背后的展开动画。
+        // 起点仍是原卡片的半透明白色渐变；随形变进度渐变到当前日夜模式对应的不透明填充。
+        final boolean night = (getContext().getResources().getConfiguration().uiMode
+                & Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES;
+        final int opaqueTop = night ? 0xFF2A2A2C : 0xFFFFFFFF;
+        final int opaqueBottom = night ? 0xFF1B1B1D : 0xFFF8F8F8;
+
+        miniWindowMorphActive = true;
+        miniWindowMorphItem = item;
+        miniWindowMorphTouchDown = true;
+        miniWindowMorphReachedEnd = false;
+        miniWindowMorphAwaitingRelease = false;
+        applyModalMiniBarColor(true);
+        miniWindowMorphHost = host;
+        miniWindowMorphRow = row;
+        miniWindowMorphLaunch = launch;
+        miniWindowMorphSent = false;
+        managedExitMode = "DOWNPULL";
+        suppressRemovalAnimationKey = item.key;
+        port.detachMiniWindowTouchForLaunch();
+
+        final ValueAnimator morph = ValueAnimator.ofFloat(0f, 1f);
+        morph.setDuration(300L);
+        morph.setInterpolator(new DecelerateInterpolator(1.3f));
+        morph.addUpdateListener(a -> {
+            if (!miniWindowMorphActive || miniWindowMorphToken != token || modalHost != host) return;
+            float f = (float) a.getAnimatedValue();
+            float curL = startL + (targetL - startL) * f;
+            float curT = startT + (targetT - startT) * f;
+            float curR = startR + (targetR - startR) * f;
+            float curB = startB + (targetB - startB) * f;
+            int iw = Math.max(1, Math.round(curR - curL));
+            int ih = Math.max(1, Math.round(curB - curT));
+            int il = Math.round(curL);
+            int it = Math.round(curT);
+            ViewGroup.LayoutParams raw = row.getLayoutParams();
+            if (raw instanceof FrameLayout.LayoutParams) {
+                FrameLayout.LayoutParams lp = (FrameLayout.LayoutParams) raw;
+                boolean changed = false;
+                if (lp.width != iw) { lp.width = iw; changed = true; }
+                if (lp.leftMargin != il) { lp.leftMargin = il; changed = true; }
+                if (lp.topMargin != it) { lp.topMargin = it; changed = true; }
+                if (changed) row.setLayoutParams(lp);
+            }
+            row.applyMiniWindowExpandParams(ih, startHeight,
+                    startAlpha * (1f - f), Math.max(snap.backgroundAlpha, f));
+            row.centerMiniWindowIconForMorph(iw, ih, Math.round(startW));
+            if (morphBar != null && startBarW > 0) {
+                row.centerMiniWindowBarForMorph(iw,
+                        Math.max(1, Math.round(startBarW + (targetBarW - startBarW) * f)));
+            }
+            row.setTranslationX(0f);
+            row.setTranslationY(0f);
+            row.setScaleX(1f);
+            row.setScaleY(1f);
+            if (gradient != null) {
+                gradient.setColors(new int[]{
+                        blendArgb(0x40FFFFFF, opaqueTop, f),
+                        blendArgb(0x1FFFFFFF, opaqueBottom, f)
+                });
+                gradient.setCornerRadius(startRadius + (targetRadius - startRadius) * f);
+            }
+            row.requestLayout();
+        });
+        morph.addListener(new AnimatorListenerAdapter() {
+            @Override
+            public void onAnimationEnd(Animator animation) {
+                if (miniWindowMorphAnim == animation) miniWindowMorphAnim = null;
+                if (!miniWindowMorphActive || miniWindowMorphToken != token || modalHost != host) return;
+                afterMiniWindowMorph(host, row, item, launch, token);
+            }
+        });
+        miniWindowMorphAnim = morph;
+
+        // 原生 onStartMiniWindowExpandAnimation 的 mCollapseRunnable：控制中心先收起，ModalHost
+        // 留在独立窗口上继续完成本地形变（cancelManageMode / setItems 会被 morphActive 拦住）。
+        DataStore.collapsePanels();
+        morph.start();
+        final Runnable timeout = new Runnable() {
+            @Override
+            public void run() {
+                if (!miniWindowMorphActive || miniWindowMorphToken != token) return;
+                Log.w(MergeShadeModule.TAG, "modal miniWindow morph timeout token=" + token);
+                if (miniWindowMorphSent) finishMiniWindowMorph(host, item);
+                else abortMiniWindowMorph(item, "timeout");
+            }
+        };
+        miniWindowMorphTimeout = timeout;
+        main.postDelayed(timeout, 1500L);
+        Log.i(MergeShadeModule.TAG, "modal miniWindow morph start from=" + startL + "," + startT
+                + "," + startR + "," + startB + " to=" + launch.targetBounds);
+        return true;
+    }
+
+    private void afterMiniWindowMorph(FrameLayout host, ModalNotificationRow row, DataStore.Item item,
+                                      DataStore.MiniWindowLaunch launch, int token) {
+        if (!miniWindowMorphActive || miniWindowMorphToken != token || modalHost != host) return;
+        if (miniWindowMorphTouchDown) {
+            // 拉伸已结束（背景完全不透明），但手指还没抬：停在终点等手指。
+            // 不立刻启动；之后的 MOVE 会按相对此刻触摸点的位移搬运矩形/最终 launchBounds，
+            // 松开时才真正 PendingIntent.send。
+            miniWindowMorphReachedEnd = true;
+            miniWindowMorphAwaitingRelease = true;
+            miniWindowMorphDragLastX = miniWindowMorphLastTouchX;
+            miniWindowMorphDragLastY = miniWindowMorphLastTouchY;
+            if (miniWindowMorphTimeout != null) {
+                main.removeCallbacks(miniWindowMorphTimeout);
+                miniWindowMorphTimeout = null;
+            }
+            Log.i(MergeShadeModule.TAG, "modal miniWindow morph stretch end; waiting for finger release"
+                    + " at=" + miniWindowMorphDragLastX + "," + miniWindowMorphDragLastY);
+            return;
+        }
+        if (!launch.send()) {
+            Log.w(MergeShadeModule.TAG, "modal miniWindow morph send failed; cleanup");
+            abortMiniWindowMorph(item, "send failed");
+            return;
+        }
+        miniWindowMorphSent = true;
+        Log.i(MergeShadeModule.TAG, "modal miniWindow morph send ok token=" + token);
+        if (miniWindowMorphTimeout != null) {
+            main.removeCallbacks(miniWindowMorphTimeout);
+            miniWindowMorphTimeout = null;
+        }
+        final Runnable safetyTimeout = new Runnable() {
+            @Override
+            public void run() {
+                if (!miniWindowMorphActive || miniWindowMorphToken != token || modalHost != host) return;
+                Log.w(MergeShadeModule.TAG, "modal miniWindow morph post-send timeout token=" + token);
+                finishMiniWindowMorph(host, item);
+            }
+        };
+        miniWindowMorphTimeout = safetyTimeout;
+        main.postDelayed(safetyTimeout, 3000L);
+        // 不再用 RemoteTransition 接管：原生 MiuiFreeformModeAnimation 必须在后台照常跑，
+        // 它才会把 freeform caption（顶部三点、底部小横条）的 SurfaceControl 移到小窗上。
+        // 占位停在 targetRect 继续盖住原生展开动画，等它跑完（实测约 580ms）再开始 300ms 淡出。
+        final ValueAnimator fade = ValueAnimator.ofFloat(1f, 0f);
+        fade.setDuration(300L);
+        fade.setInterpolator(new DecelerateInterpolator(1.4f));
+        fade.addUpdateListener(a -> {
+            if (miniWindowMorphActive && miniWindowMorphToken == token) row.setAlpha((float) a.getAnimatedValue());
+        });
+        fade.addListener(new AnimatorListenerAdapter() {
+            @Override
+            public void onAnimationEnd(Animator animation) {
+                if (miniWindowMorphAnim == animation) miniWindowMorphAnim = null;
+                if (!miniWindowMorphActive || miniWindowMorphToken != token || modalHost != host) return;
+                finishMiniWindowMorph(host, item);
+            }
+        });
+        final Runnable startFade = new Runnable() {
+            @Override
+            public void run() {
+                if (!miniWindowMorphActive || miniWindowMorphToken != token || modalHost != host) return;
+                miniWindowMorphFadeStarter = null;
+                miniWindowMorphAnim = fade;
+                fade.start();
+            }
+        };
+        miniWindowMorphFadeStarter = startFade;
+        main.postDelayed(startFade, 650L);
+    }
+
+    private void finishMiniWindowMorph(FrameLayout host, DataStore.Item item) {
+        if (!miniWindowMorphActive || modalHost != host) return;
+        cancelMiniWindowMorphCallbacks();
+        suppressRemovalAnimationKey = item.key;
+        DataStore.cancel(item);
+        miniWindowMorphActive = false;
+        miniWindowMorphSent = false;
+        miniWindowMorphLaunch = null;
+        miniWindowMorphRow = null;
+        miniWindowMorphHost = null;
+        miniWindowMorphItem = null;
+        miniWindowMorphTouchDown = false;
+        miniWindowMorphReachedEnd = false;
+        miniWindowMorphAwaitingRelease = false;
+        Log.i(MergeShadeModule.TAG, "modal miniWindow morph finish pkg=" + item.pkg);
+        hideModalHost(host, true);
+    }
+
+    private void abortMiniWindowMorph(DataStore.Item item, String reason) {
+        if (!miniWindowMorphActive) return;
+        cancelMiniWindowMorphCallbacks();
+        FrameLayout host = miniWindowMorphHost;
+        miniWindowMorphActive = false;
+        boolean hadSent = miniWindowMorphSent;
+        miniWindowMorphSent = false;
+        miniWindowMorphLaunch = null;
+        miniWindowMorphRow = null;
+        miniWindowMorphHost = null;
+        miniWindowMorphItem = null;
+        miniWindowMorphTouchDown = false;
+        miniWindowMorphReachedEnd = false;
+        miniWindowMorphAwaitingRelease = false;
+        Log.w(MergeShadeModule.TAG, "modal miniWindow morph abort reason=" + reason);
+        if (host != null && modalHost == host) hideModalHost(host, true);
+        if (item != null && !hadSent) {
+            // 若最终启动失败，尽量退回已有小窗启动路径（重新走一次，失败最终回 launch fallback）。
+            try {
+                boolean launched = DataStore.launchMiniWindowFromGesture(item);
+                Log.i(MergeShadeModule.TAG, "modal miniWindow morph fallback launched=" + launched);
+                if (launched) {
+                    suppressRemovalAnimationKey = item.key;
+                    DataStore.collapsePanels();
+                    final DataStore.Item dismissItem = item;
+                    main.postDelayed(() -> {
+                        suppressRemovalAnimationKey = dismissItem.key;
+                        DataStore.cancel(dismissItem);
+                        listener.onRefreshRequested();
+                    }, 300L);
+                }
+            } catch (Throwable t) {
+                Log.w(MergeShadeModule.TAG, "modal miniWindow morph fallback failed", t);
+            }
+        }
+    }
+
+    /** 取消 morph 的 ValueAnimator / 超时 RPC，不改 `miniWindowMorphActive`（由调用方负责）。 */
+    private void cancelMiniWindowMorphCallbacks() {
+        if (miniWindowMorphAnim != null) {
+            ValueAnimator a = miniWindowMorphAnim;
+            miniWindowMorphAnim = null;
+            a.removeAllUpdateListeners();
+            a.removeAllListeners();
+            if (a.isStarted() || a.isRunning()) a.cancel();
+        }
+        if (miniWindowMorphTimeout != null) {
+            main.removeCallbacks(miniWindowMorphTimeout);
+            miniWindowMorphTimeout = null;
+        }
+        if (miniWindowMorphFadeStarter != null) {
+            main.removeCallbacks(miniWindowMorphFadeStarter);
+            miniWindowMorphFadeStarter = null;
+        }
+        miniWindowMorphToken++;
+    }
+
+    /** ModalHost 路径退出收尾：销毁 port（含 removeRow/menu/content）、清理 host/row/源行恢复/root。 */
+    private void hideModalHost(FrameLayout host, boolean requestRefresh) {
+        if (modalHost != host) return;
+        modalGestureDownInjected = false;
+        hideModalReplyKeyboardIfAny();
+        final boolean refreshAfterHide = requestRefresh || miniWindowRefreshAfterExit;
+        miniWindowRefreshAfterExit = false;
+        stopManagedImeTracking();
+        if (managedModalPort != null) {
+            managedModalPort.destroy();
+            managedModalPort = null;
+        }
+        View row = managedRow;
+        if (row != null) {
+            row.animate().cancel();
+            setRowClipping(row, false);
+            row.setScaleX(1f);
+            row.setScaleY(1f);
+            row.setTranslationX(0f);
+            row.setTranslationY(0f);
+            row.setAlpha(1f);
+            if (row.getParent() instanceof ViewGroup) {
+                ((ViewGroup) row.getParent()).removeView(row);
+            }
+            restoreRowInteraction(row);
+            restoreManageAppSuffix(row);
+        }
+        if (managedBodyContentView != null) {
+            managedBodyContentView.finishTransition();
+        }
+        managedBodyContentView = null;
+        managedBodyCollapsedView = null;
+        managedBodyExpandedView = null;
+        if (modalHostScrimAnim != null) {
+            modalHostScrimAnim.cancel();
+            modalHostScrimAnim = null;
+        }
+        if (modalHostScrim != null) modalHostScrim.setAlpha(0f);
+        WindowManager hostWm = modalHostWindowManager;
+        try {
+            if (hostWm != null) hostWm.removeViewImmediate(host);
+        } catch (Throwable t) {
+            Log.w(MergeShadeModule.TAG, "remove modalHost failed", t);
+        }
+        modalHostWindowManager = null;
+        modalHostScrim = null;
+        modalHostFrameLayer = null;
+        modalHost = null;
+        modalHostExiting = false;
+        modalHostCardW = 0;
+        modalHostLayerH = 0;
+        modalHostMiniExtraH = 0;
+        boolean keepSourceGone = "DISABLE".equals(managedExitMode);
+        if (managedSourceRow != null) {
+            if (managedSourceRow instanceof ModalNotificationRow) {
+                ((ModalNotificationRow) managedSourceRow).setIsRowInModalState(false);
+            }
+            managedSourceRow.setVisibility(keepSourceGone ? View.GONE : View.VISIBLE);
+            managedSourceRow = null;
+        }
+        managedMiniBar = null;
+        managedRow = null;
+        managedPills = null;
+        managedItem = null;
+        managedOriginParent = null;
+        managedOriginLp = null;
+        managedOriginTouch = null;
+        managedOriginIndex = -1;
+        managedIsGroup = false;
+        manageGrowAnim = null;
+        if (rootFadeAnim != null) {
+            rootFadeAnim.cancel();
+            rootFadeAnim = null;
+        }
+        resetManagedGeometry();
+        root.setAlpha(1f);
+        root.setVisibility(View.VISIBLE);
+        if (refreshAfterHide) listener.onRefreshRequested();
+        Runnable afterExit = afterModalExitAction;
+        afterModalExitAction = null;
+        if (afterExit != null) afterExit.run();
+    }
+
+    /** ModalHost 路径立即退出：统一走 hideModalHost（取消动画/port.destroy/row/menu/源行/root/remove host）。 */
+    private void exitModalHostModeImmediate(boolean requestRefresh) {
+        FrameLayout host = modalHost;
+        if (host == null) return;
+        hideModalHost(host, requestRefresh);
+    }
+
+    private void enterManageMode(View sourceRow, DataStore.Item item, boolean group, boolean expandAction,
                                   boolean autoKeyboard) {
-        if (manageLayer != null) return;
+        if (manageLayer != null || modalHost != null) return;
+        managedExitMode = "OTHER";
+        final View source = sourceRow;
+        // 模态副本（对应原生 ModalRowInflater 的 modalRow）：重新构建一份同样的行，原列表行原封不动。
+        // 原列表行留着不删、不占位、不搬走 -> 退出时不需要 addView 回去 -> 不会「完成后下跳」。
+        final View row = createModalCopy(item, group);
         final RowAction action = (!group && expandAction) ? rowActions.get(row) : null;
         final boolean doExpand = action != null;
-        final float pressedScale = Math.max(0.88f, Math.min(1f, row.getScaleX()));
+        // 第3步续：新模态（原生模板 ModalNotificationRow）走独立 ModalHost；旧 ManageLayer 只留给 fallback。
+        if (!group && row instanceof ModalNotificationRow) {
+            enterModalHostMode(sourceRow, item, (ModalNotificationRow) row, autoKeyboard);
+            return;
+        }
+        final float pressedScale = Math.max(0.88f, Math.min(1f, source.getScaleX()));
+        source.animate().cancel();
+        source.setScaleX(1f);
+        source.setScaleY(1f);
         row.animate().cancel();
         // 取未变换坐标：按压缩放会让 getLocationInWindow 返回缩放后的左边界，导致卡片横移
         row.setScaleX(1f);
         row.setScaleY(1f);
         int[] rl = new int[2];
-        row.getLocationInWindow(rl);
+        source.getLocationInWindow(rl);
         View parentView = getParent() instanceof View ? (View) getParent() : null;
         int pWinX = 0;
         int pWinY = 0;
@@ -4753,37 +6968,27 @@ public final class NotificationOverlayView extends FrameLayout {
             pWinX = pw[0];
             pWinY = pw[1];
         }
-        int w = row.getWidth();
-        int h = row.getHeight();
-        if (w <= 0 || h <= 0) return;
+        int w = source.getWidth();
+        if (w <= 0) return;
+        row.measure(View.MeasureSpec.makeMeasureSpec(w, View.MeasureSpec.EXACTLY),
+                View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED));
+        int h = row.getMeasuredHeight();
+        if (h <= 0) return;
         busyRows = 0;
+        // 原列表行立刻隐藏（对齐原生 ModalWindowView.enterModal：isRowInModalState=true 后
+        // setVisibility(INVISIBLE)，ExpandableNotificationRow.setVisibility 也会在 modal 态强制 INVISIBLE）。
+        // 模态副本在 layer 里显示；退出动画结束才把原行还原 VISIBLE -> 不再「原通知与模态重叠」。
+        managedSourceRow = source;
+        source.setVisibility(View.INVISIBLE);
 
         final float startScale = pressedScale;
-        managedOriginParent = row.getParent() instanceof ViewGroup ? (ViewGroup) row.getParent() : null;
-        managedOriginIndex = managedOriginParent != null ? managedOriginParent.indexOfChild(row) : -1;
-        managedOriginLp = row.getLayoutParams();
-        if (managedOriginParent != null) managedOriginParent.removeView(row);
-        // 原卡槽放一个同尺寸透明占位，管理态期间后面的卡片不顶上来
-        if (managedOriginParent instanceof LinearLayout && managedOriginIndex >= 0) {
-            View ph = new View(getContext());
-            LinearLayout.LayoutParams php = new LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT, h);
-            if (managedOriginLp instanceof LinearLayout.LayoutParams) {
-                LinearLayout.LayoutParams olp = (LinearLayout.LayoutParams) managedOriginLp;
-                php.topMargin = olp.topMargin;
-                php.bottomMargin = olp.bottomMargin;
-                php.leftMargin = olp.leftMargin;
-                php.rightMargin = olp.rightMargin;
-            }
-            managedOriginParent.addView(ph,
-                    Math.min(managedOriginIndex, managedOriginParent.getChildCount()), php);
-            managedPlaceholder = ph;
-        }
-        // 记录原来的触摸/可点状态：退出管理插回原卡槽时必须恢复，
-        // 否则同一份数据不重建列表时这张卡片会永久失去 RowTouch（长按失效、点击穿透到空白区收起控制中心）
-        managedOriginTouch = rowTouchMap.get(row);
-        managedOriginClickable = row.isClickable();
-        managedOriginFocusable = row.isFocusable();
+        // 模态副本没有原卡槽/原占位：清空 origin 字段，退出时就不会走「插回原 parent」分支。
+        managedOriginParent = null;
+        managedOriginIndex = -1;
+        managedOriginLp = null;
+        managedOriginTouch = null;
+        managedOriginClickable = false;
+        managedOriginFocusable = false;
         // 管理态：标题后追加 " [APP名]"（仅单条通知；分组管理标题不变；开关关闭时不做）
         if (!group && showAppNameOnLongPress) appendManageAppSuffix(row, item);
         row.setOnTouchListener(null);
@@ -4806,9 +7011,82 @@ public final class NotificationOverlayView extends FrameLayout {
                     View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED));
             layerH = Math.max(h, row.getMeasuredHeight());
         }
+        // 复刻原生「普通通知长按管理态」：正文在折叠 2 行内没显示完，但字不多（提到 8 行内能放下，
+        // 对应 MiuiNotificationBigTextViewWrapper.mBigText maxLines=8）时，向上拉长卡片显示完整。
+        int textGrow = 0;
+        TextView rowBody = rowBodyViews.get(row);
+        TextView rowBodyExpanded = rowBodyExpandedViews.get(row);
+        ModalContentView modalBodyCv = rowBodyExpanded != null
+                && rowBodyExpanded.getParent() instanceof ModalContentView
+                ? (ModalContentView) rowBodyExpanded.getParent() : null;
+        if (!group && !doExpand && rowBody != null) {
+            try {
+                android.text.Layout lay = rowBody.getLayout();
+                int oldMax = rowBody.getMaxLines();
+                if (lay != null && oldMax > 0 && lay.getLineCount() >= oldMax
+                        && lay.getEllipsisCount(lay.getLineCount() - 1) > 0) {
+                    if (modalBodyCv != null) {
+                        // 对应原生 tryAnimEnterModal：setUserExpanded(true) + selectLayout(false, true)
+                        // —— 不带动画，直接切到 expanded child 再量高度；8 行放得下才展开。
+                        modalBodyCv.setIsContentExpandable(true);
+                        modalBodyCv.setExpandedSelected(true);
+                        modalBodyCv.selectLayout(false, true);
+                        row.measure(View.MeasureSpec.makeMeasureSpec(w, View.MeasureSpec.EXACTLY),
+                                View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED));
+                        int mh = row.getMeasuredHeight();
+                        android.text.Layout lay2 = rowBodyExpanded.getLayout();
+                        boolean fits = lay2 != null && lay2.getLineCount() <= 8
+                                && lay2.getEllipsisCount(Math.max(0, lay2.getLineCount() - 1)) == 0;
+                        if (fits && mh > h) {
+                            textGrow = mh - h;
+                            managedBodyContentView = modalBodyCv;
+                            managedBodyCollapsedView = rowBody;
+                            managedBodyExpandedView = rowBodyExpanded;
+                        } else {
+                            modalBodyCv.setExpandedSelected(false);
+                            modalBodyCv.setIsContentExpandable(false);
+                            modalBodyCv.selectLayout(false, true);
+                        }
+                    }
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+        // 原生模板模态副本（ModalNotificationRow）的展开：对应原生
+        // tryAnimEnterModal 的 setUserExpanded(true) + selectLayout(false, true)，换成 expanded child。
+        if (textGrow == 0 && !group && !doExpand && row instanceof ModalNotificationRow) {
+            try {
+                ModalContentView cv = ((ModalNotificationRow) row).getPrivateLayout();
+                if (cv.getExpandedChild() != null) {
+                    cv.setIsContentExpandable(true);
+                    cv.setExpandedSelected(true);
+                    cv.selectLayout(false, true);
+                    row.measure(View.MeasureSpec.makeMeasureSpec(w, View.MeasureSpec.EXACTLY),
+                            View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED));
+                    int mh = row.getMeasuredHeight();
+                    if (mh > h) {
+                        textGrow = mh - h;
+                        managedBodyContentView = cv;
+                        // 观察到的原生顺序：展开模态时图标跟着标题+前两行先随卡片上浮，
+                        // 高度展开接近结束时才做 contracted→expanded 切换（图标这时才回到中间高度）。
+                        // 所以先把 visibleType 设回 contracted，末段由 grow animator 触发 selectLayout。
+                        cv.setExpandedSelected(false);
+                        cv.selectLayout(false, true);
+                    } else {
+                        cv.setExpandedSelected(false);
+                        cv.setIsContentExpandable(false);
+                        cv.selectLayout(false, true);
+                    }
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+        if (textGrow > 0) {
+            layerH += textGrow;
+        }
 
         final Context ctx = getContext();
-        final FrameLayout layer = new FrameLayout(ctx);
+        final ManageLayer layer = new ManageLayer(ctx);
         layer.setClipChildren(false);
         // 取消压暗：管理态背景保持原样，图层自己消费空白处点击用于退出管理
         layer.setClickable(true);
@@ -4825,47 +7103,112 @@ public final class NotificationOverlayView extends FrameLayout {
         // 卡片下方的操作圆片：与卡片同宽并水平居中在卡片正下方
         final float targetScale = 1.0f;
         managedLiftPx = dpF(34f);
-        LinearLayout pills = new LinearLayout(ctx);
-        pills.setOrientation(LinearLayout.HORIZONTAL);
-        pills.setGravity(Gravity.CENTER);
-        // 圆片菜单：只有对应的系统设置真的能被修改时才显示对应的「关闭」按钮（系统/系统应用一律不显示）
-        if (!group && DataStore.canDisableChannel(item)) {
-            addPill(pills, "关闭频道通知", PillIconView.ICON_DISMISS, () -> {
-                exitManageMode(true);
-                listener.onDisableChannel(item);
-            });
+        // 第3步：走 ModalWindowViewPort 的原生模板模态不再创建/显示旧的四粒胶囊与旧文字按钮；
+        // 原生菜单由 ModalWindowViewPort 的 mMenuSlot 承载（miui_notification_modal_menu 的 1/3 个按钮）。
+        // 其它 fallback 行（群组/自绘/媒体等）仍走旧 pills。
+        final boolean useModalPort = !group && !doExpand && action == null && row instanceof ModalNotificationRow;
+        final boolean canSmallWindow = !group && DataStore.canOpenInSmallWindow(item);
+        final int miniExtraH = canSmallWindow ? Math.max(1, Math.round(dpF(3.5f))) : 0;
+        if (miniExtraH > 0) {
+            rlp.height = layerH + miniExtraH;
+            row.requestLayout();
         }
-        if (!group && DataStore.canDisableApp(item.pkg)) {
-            addPill(pills, "关闭应用通知", PillIconView.ICON_DISMISS, () -> {
-                exitManageMode(true);
-                listener.onDisableApp(item.pkg);
-            });
+        if (textGrow > 0) {
+            // 进场动画：高度从折叠高 h 长到 layerH（上边沿升高）。
+            rlp.height = h + miniExtraH;
+            row.requestLayout();
         }
-        // 小窗打开放在「更多设置」左边（用户 20:05 指定）；只在该通知的目标确实支持小窗时显示
-        // （Android 系统通知的 contentIntent 指向系统设置，设置不支持小窗，因此不显示此圆片）。
-        if (DataStore.canOpenInSmallWindow(item)) {
-            addPill(pills, "小窗打开", PillIconView.ICON_SMALL_WINDOW, () -> {
+        LinearLayout pills = null;
+        if (!useModalPort) {
+            pills = new LinearLayout(ctx);
+            pills.setOrientation(LinearLayout.HORIZONTAL);
+            pills.setGravity(Gravity.CENTER);
+            if (!group && DataStore.canDisableChannel(item)) {
+                addPill(pills, "关闭频道通知", PillIconView.ICON_DISMISS, () -> {
+                    exitManageMode(true);
+                    listener.onDisableChannel(item);
+                });
+            }
+            if (!group && DataStore.canDisableApp(item.pkg)) {
+                addPill(pills, "关闭应用通知", PillIconView.ICON_DISMISS, () -> {
+                    exitManageMode(true);
+                    listener.onDisableApp(item.pkg);
+                });
+            }
+            if (canSmallWindow) {
+                addPill(pills, "小窗打开", PillIconView.ICON_SMALL_WINDOW, () -> {
+                    exitManageMode(true);
+                    listener.onOpenInSmallWindow(item);
+                });
+            }
+            addPill(pills, "更多设置", PillIconView.ICON_MORE, () -> {
                 exitManageMode(true);
-                listener.onOpenInSmallWindow(item);
+                listener.onOpenNotificationSettings(item.pkg);
             });
+            FrameLayout.LayoutParams plp = new FrameLayout.LayoutParams(
+                    w, ViewGroup.LayoutParams.WRAP_CONTENT);
+            plp.gravity = Gravity.TOP | Gravity.START;
+            plp.leftMargin = cardLeft;
+            float visualBottom = cardTop + layerH / 2f + (layerH / 2f) * targetScale - managedLiftPx;
+            managedBasePillsTop = Math.round(visualBottom + dpF(34f));
+            plp.topMargin = managedBasePillsTop;
+            layer.addView(pills, plp);
+            pills.setAlpha(0f);
         }
-        addPill(pills, "更多设置", PillIconView.ICON_MORE, () -> {
-            exitManageMode(true);
-            listener.onOpenNotificationSettings(item.pkg);
-        });
-        FrameLayout.LayoutParams plp = new FrameLayout.LayoutParams(
-                w, ViewGroup.LayoutParams.WRAP_CONTENT);
-        plp.gravity = Gravity.TOP | Gravity.START;
-        plp.leftMargin = cardLeft;
-        float visualBottom = cardTop + layerH / 2f + (layerH / 2f) * targetScale - managedLiftPx;
         managedBaseRowTop = cardTop;
-        managedBasePillsTop = Math.round(visualBottom + dpF(34f));
         managedCollapsedHeight = h;
-        managedExpandedHeight = layerH;
+        managedExpandedHeight = layerH - textGrow;
         managedImeShift = 0;
-        plp.topMargin = managedBasePillsTop;
-        layer.addView(pills, plp);
-        pills.setAlpha(0f);
+
+        // ---- 小窗手势（复刻原生 heads_up_mini_window_bar）：底部短横线 + 下拉
+        // 原生：60dp×3.5dp、2dp 圆角、距底 7.5dp、颜色 #33000000；只有 canSlide 才显示。
+        if (canSmallWindow) {
+            View bar = new View(ctx);
+            GradientDrawable barBg = new GradientDrawable();
+            barBg.setShape(GradientDrawable.RECTANGLE);
+            barBg.setCornerRadius(dpF(2f));
+            // 原生 color/mini_window_bar_color：日间 #33000000，夜间 #33ffffff。
+            // 注意不能在 SystemUI 进程里用 UiKit.DARK（只有 App 的 Activity 会 UiKit.configure）。
+            boolean nightBar = (getContext().getResources().getConfiguration().uiMode
+                    & Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES;
+            barBg.setColor(nightBar ? 0x33FFFFFF : 0x33000000);
+            bar.setBackground(barBg);
+            int barH = Math.max(1, Math.round(dpF(3.5f)));
+            int barW = dp(60);
+            FrameLayout.LayoutParams barLp = new FrameLayout.LayoutParams(barW, barH);
+            barLp.gravity = Gravity.TOP | Gravity.START;
+            // 水平对齐卡片中心（不能 CENTER_HORIZONTAL——那是整层屏幕中心）；
+            // 垂直要减掉管理态的上浮 managedLiftPx（进管理态后 row translationY = -lift）。
+            barLp.leftMargin = cardLeft + (w - barW) / 2;
+            // 先用「未上浮」的卡片底边定位，随后与 row 的进场动画一起 translationY 到 -managedLiftPx，
+            // 这样横线是跟着卡片一起浮上来的，而不是凭空在终点淡入（对齐原生 modal 起始时 alpha0→1 同 ease）。
+            barLp.topMargin = Math.round(cardTop + layerH + miniExtraH - dpF(7.5f) - barH);
+            layer.addView(bar, barLp);
+            bar.setAlpha(0f);
+            managedMiniBar = bar;
+            miniWindowDrag = new MiniWindowDragController(ctx, row, bar, pills,
+                    new MiniWindowDragController.Callback() {
+                        @Override
+                        public void onTrackingStart() {
+                            stopManagedImeTracking();
+                        }
+
+                        @Override
+                        public void onTrackingUpdate(float alpha) {
+                        }
+
+                        @Override
+                        public void onTrackingEnd() {
+                        }
+
+                        @Override
+                        public void onTriggered() {
+                            miniWindowDrag = null;
+                            exitManageMode(true);
+                            listener.onOpenInSmallWindow(item);
+                        }
+                    });
+        }
 
         // 其余通知元素：淡出隐藏（不做压暗、不做模糊）
         if (rootFadeAnim != null) rootFadeAnim.cancel();
@@ -4911,11 +7254,89 @@ public final class NotificationOverlayView extends FrameLayout {
         fadeOut.start();
 
         // 按压缩小后回到原本大小（1.0）并略微上浮（无横向位移）
-        row.animate().scaleX(targetScale).scaleY(targetScale).translationY(-managedLiftPx)
-                .setDuration(220)
-                .setInterpolator(new DecelerateInterpolator(1.6f))
-                .start();
-        pills.animate().alpha(1f).setDuration(180).setStartDelay(40).start();
+        // 原生是「下边界拉伸」：上边界不动，只把高度向下长（不额外减 translationY）。
+        final float liftWithExtra = -managedLiftPx - miniExtraH;
+        // 第1-2步：已走原生模板的 ModalNotificationRow 交给 ModalWindowViewPort（原生 ModalWindowView 壳层）；
+        // 其它群组/QQ旧自绘/媒体/回复等行 managedModalPort=null，继续走下面的旧 ManageLayer 动画兜底。
+        if (useModalPort) {
+            ModalWindowViewPort port = ModalWindowViewPort.attach(layer, (ModalNotificationRow) row, managedMiniBar, source);
+            managedModalPort = port;
+            port.setupNativeMenu(item, new ModalWindowViewPort.MenuActionHandler() {
+                @Override
+                public void onMenuMoreSettings() {
+                    managedExitMode = "MORE"; // 原生 more → animExitModal(MORE) 用 quickExit(-2,0.95,0.05)
+                    exitManageMode(true);
+                    listener.onOpenNotificationSettings(item.pkg);
+                }
+                @Override
+                public void onMenuDisableNotifications() {
+                    // 原生先弹 ModalDialog 确认后关闭通知；本工程暂无 ModalDialog 移植，直接执行同样的最终动作。
+                    managedExitMode = "DISABLE";
+                    exitManageMode(true);
+                    listener.onDisableApp(item.pkg);
+                }
+                @Override
+                public void onMenuCustomFold(boolean unfold) {
+                    // TODO 第3步后续：原生会确认后 saveCustomFold(pkg+"_customFold", ±1) 并退出；本工程暂无 customFold 设置桥。
+                    managedExitMode = "FOLD";
+                    exitManageMode(true);
+                }
+            });            // 原生 startEnterModalAnimation：enter ease(-2,0.75,0.3) 驱动 translationY + MODAL_ROW_ACTUAL_HEIGHT + scale；
+            // 目标 translationY 保持旧壳层的 liftWithExtra（pills 按它定位）；miniBar alpha→1 同 ease。
+            port.startEnterModalAnimation(layerH + miniExtraH, liftWithExtra, textGrow > 0);
+        } else {
+            float enterScaleAmp = Math.max(Math.abs(targetScale - row.getScaleX()),
+                    Math.abs(targetScale - row.getScaleY()));
+            float enterTransAmp = Math.abs(liftWithExtra - row.getTranslationY());
+            MiuixSpringEase.Spring enterEase = MiuixSpringEase.enter(
+                    enterScaleAmp, MiuixSpringEase.MIN_VISIBLE_SCALE,
+                    enterTransAmp, MiuixSpringEase.MIN_VISIBLE_PIXELS);
+            row.animate().scaleX(targetScale).scaleY(targetScale).translationY(liftWithExtra)
+                    .setDuration(enterEase.durationMs())
+                    .setInterpolator(enterEase)
+                    .start();
+            if (textGrow > 0) {
+                final int growFrom = h + miniExtraH;
+                final int growTo = layerH + miniExtraH;
+                manageBodyTransformStarted = false;
+                // 原生 startEnterModalAnimation 一开始就 setUserExpanded(true)+selectLayout(true,false)；
+                // 不能等高度 f>=0.82 才切，否则 expanded 独有的 actions 容器不参与 transformFrom 的
+                // CrossFadeHelper 淡入，表现为按钮在卡片已经长到位置后才突然出现。
+                if (managedBodyContentView != null) {
+                    managedBodyContentView.setExpandedSelected(true);
+                    managedBodyContentView.selectLayout(true, true);
+                    manageBodyTransformStarted = true;
+                }
+                final ValueAnimator grow = ValueAnimator.ofFloat(0f, 1f);
+                MiuixSpringEase.Spring growEase = MiuixSpringEase.enter(
+                        Math.abs(growTo - growFrom), MiuixSpringEase.MIN_VISIBLE_PIXELS);
+                grow.setDuration(growEase.durationMs());
+                grow.setInterpolator(growEase);
+                grow.addUpdateListener(a -> {
+                    if (manageLayer != layer) return;
+                    float f = (float) a.getAnimatedValue();
+                    FrameLayout.LayoutParams lp = (FrameLayout.LayoutParams) row.getLayoutParams();
+                    lp.height = Math.round(growFrom + (growTo - growFrom) * f);
+                    row.requestLayout();
+                });
+                manageGrowAnim = grow;
+                grow.start();
+            }
+            if (managedMiniBar != null) {
+                // 原生：startEnterModalAnimation() 里 miniWindowBar alpha 0→1 用与 modal 入场相同的 ease；
+                // 且 bar 是 modalRow 的子 view，会跟着 row 的 translation/缩放一起动。
+                MiuixSpringEase.Spring miniBarEase = MiuixSpringEase.enter(
+                        Math.abs(1f - managedMiniBar.getAlpha()), MiuixSpringEase.MIN_VISIBLE_ALPHA,
+                        Math.abs(liftWithExtra - managedMiniBar.getTranslationY()), MiuixSpringEase.MIN_VISIBLE_PIXELS);
+                managedMiniBar.animate().alpha(1f).translationY(liftWithExtra)
+                        .setDuration(miniBarEase.durationMs())
+                        .setInterpolator(miniBarEase)
+                        .start();
+            }
+        }
+        if (pills != null) {
+            pills.animate().alpha(1f).setDuration(180).setStartDelay(40).start();
+        }
         if (doExpand && "r".equals(action.tag)) {
             startManagedImeTracking();
             if (autoKeyboard) {
@@ -4925,6 +7346,28 @@ public final class NotificationOverlayView extends FrameLayout {
                 }, 180);
             }
         }
+    }
+
+    /**
+     * 管理态的全屏层。触摸先交给 MiniWindowDragController：
+     * 没开始拖返回 false（原来的点击空白退出不受影响），进入 tracking 后返回 true 独占。
+     */
+    private final class ManageLayer extends FrameLayout {
+        ManageLayer(Context context) {
+            super(context);
+        }
+
+        @Override
+        public boolean onTouchEvent(MotionEvent ev) {
+            MiniWindowDragController d = miniWindowDrag;
+            if (d != null && manageLayer == this && d.onTouchEvent(ev)) return true;
+            return super.onTouchEvent(ev);
+        }
+    }
+
+    private void cancelMiniWindowDrag() {
+        MiniWindowDragController d = miniWindowDrag;
+        if (d != null) d.cancel();
     }
 
     private void addPill(LinearLayout parent, String label, int iconType, Runnable action) {
@@ -5002,10 +7445,28 @@ public final class NotificationOverlayView extends FrameLayout {
      * 小圆片淡出、通知列表淡入；动画结束后才折回内容并插回原列表，不再出现“短动画后闪回”。
      */
     private void exitManageModeAnimated(final boolean requestRefresh) {
+        if (miniWindowMorphActive) return;
+        if (modalHost != null) {
+            exitModalHostModeAnimated(requestRefresh);
+            return;
+        }
         final FrameLayout layer = manageLayer;
         if (layer == null || manageExiting) return;
         manageExiting = true;
         stopManagedImeTracking();
+        cancelMiniWindowDrag();
+        if (manageGrowAnim != null) {
+            manageGrowAnim.cancel();
+            manageGrowAnim = null;
+        }
+        if (managedBodyContentView != null) {
+            managedBodyContentView.setExpandedSelected(false);
+            managedBodyContentView.selectLayout(true, true);
+        }
+        if (managedMiniBar != null && managedModalPort == null) {
+            managedMiniBar.animate().cancel();
+            managedMiniBar.animate().alpha(0f).setDuration(80).start();
+        }
         RowAction action = managedRow == null ? null : rowActions.get(managedRow);
         if (action != null && "r".equals(action.tag)) hideReplyKeyboard(action.wrap);
         if (rootFadeAnim != null) {
@@ -5015,6 +7476,39 @@ public final class NotificationOverlayView extends FrameLayout {
         final View row = managedRow;
         final LinearLayout pills = managedPills;
 
+        if (managedModalPort != null) {
+            // 第1-2步：原生 ModalWindowView.exitModal(FOCUS) 壳层。FOCUS → mExitModalTranslationEase(-2,0.9,0.3)；
+            // 目标 Exit ModalAnim=1、height=源行折叠高、translationY=0、scale=1。
+            if (managedPills != null) {
+                managedPills.animate().cancel();
+                managedPills.animate().alpha(0f).setDuration(90).start();
+            }
+            root.setVisibility(View.VISIBLE);
+            root.setAlpha(0f);
+            ValueAnimator fadeIn = ValueAnimator.ofFloat(0f, 1f);
+            fadeIn.setDuration(180);
+            fadeIn.setInterpolator(new DecelerateInterpolator(1.4f));
+            fadeIn.addUpdateListener(a -> {
+                float f = (float) a.getAnimatedValue();
+                if (manageLayer != layer) return;
+                root.setAlpha(f);
+            });
+            fadeIn.start();
+            rootFadeAnim = fadeIn;
+            FrameLayout.LayoutParams portLp = row != null && row.getLayoutParams() instanceof FrameLayout.LayoutParams
+                    ? (FrameLayout.LayoutParams) row.getLayoutParams() : null;
+            final int portTargetH = managedCollapsedHeight > 0 ? managedCollapsedHeight
+                    : (portLp != null ? portLp.height : 0);
+            final ModalWindowViewPort exitingPort = managedModalPort;
+        String exitMode = managedExitMode == null ? "OTHER" : managedExitMode;
+            exitingPort.exitModal(exitMode, 0f, portTargetH, new Runnable() {
+                @Override
+                public void run() {
+                    if (manageLayer == layer) finishManageExit(layer, requestRefresh);
+                }
+            });
+            return;
+        }
         if (row != null && action != null && action.expanded
                 && row.getLayoutParams() instanceof FrameLayout.LayoutParams) {
             final FrameLayout.LayoutParams rlp = (FrameLayout.LayoutParams) row.getLayoutParams();
@@ -5102,11 +7596,59 @@ public final class NotificationOverlayView extends FrameLayout {
 
         if (row != null) {
             row.animate().cancel();
-            row.animate().scaleX(1f).scaleY(1f).translationY(0f).translationX(0f)
-                    .setDuration(190)
-                    .setInterpolator(new DecelerateInterpolator(1.5f))
-                    .withEndAction(() -> finishManageExit(layer, requestRefresh))
-                    .start();
+            FrameLayout.LayoutParams erlp = row.getLayoutParams() instanceof FrameLayout.LayoutParams
+                    ? (FrameLayout.LayoutParams) row.getLayoutParams() : null;
+            final int fromH = erlp != null ? erlp.height : 0;
+            final int toH = managedCollapsedHeight > 0 ? managedCollapsedHeight : fromH;
+            final float fromTy = row.getTranslationY();
+            if (fromH != toH) {
+                // 进场时被拉长（textGrow/miniExtraH）的卡片，退出也要动画缩回折叠高度，
+                // 顺带 translationY 回 0（不是一下子跳回去）。
+                final ValueAnimator shrink = ValueAnimator.ofFloat(0f, 1f);
+                MiuixSpringEase.Spring shrinkEase = MiuixSpringEase.exit(
+                        Math.abs(fromH - toH), MiuixSpringEase.MIN_VISIBLE_PIXELS,
+                        Math.abs(fromTy), MiuixSpringEase.MIN_VISIBLE_PIXELS);
+                shrink.setDuration(shrinkEase.durationMs());
+                shrink.setInterpolator(shrinkEase);
+                shrink.addUpdateListener(a -> {
+                    if (manageLayer != layer) return;
+                    float f = (float) a.getAnimatedValue();
+                    row.setScaleX(1f);
+                    row.setScaleY(1f);
+                    row.setTranslationX(0f);
+                    row.setTranslationY(fromTy * (1f - f));
+                    erlp.height = Math.round(fromH + (toH - fromH) * f);
+                    row.requestLayout();
+                });
+                shrink.addListener(new AnimatorListenerAdapter() {
+                    @Override
+                    public void onAnimationEnd(Animator animation) {
+                        if (manageExitAnim == shrink) manageExitAnim = null;
+                        // 先让模态停在最终 contracted 布局并经过一次 measure/layout 再切回源行；
+                        // 之前 shrink 190ms 结束时文字 crossfade 仍差最后一帧，源行立刻显示会下跳。
+                        if (managedBodyContentView != null) managedBodyContentView.finishTransition();
+                        row.requestLayout();
+                        row.postDelayed(() -> {
+                            // 试验：退出后不再请求 refresh/rebuild，确认下跳是否来自后续列表重建。
+                            if (manageLayer == layer) finishManageExit(layer, false);
+                        }, 32);
+                    }
+                });
+                manageExitAnim = shrink;
+                shrink.start();
+            } else {
+                float exitScaleAmp = Math.max(Math.abs(1f - row.getScaleX()),
+                        Math.abs(1f - row.getScaleY()));
+                MiuixSpringEase.Spring exitEase = MiuixSpringEase.exit(
+                        exitScaleAmp, MiuixSpringEase.MIN_VISIBLE_SCALE,
+                        Math.abs(row.getTranslationX()), MiuixSpringEase.MIN_VISIBLE_PIXELS,
+                        Math.abs(row.getTranslationY()), MiuixSpringEase.MIN_VISIBLE_PIXELS);
+                row.animate().scaleX(1f).scaleY(1f).translationY(0f).translationX(0f)
+                        .setDuration(exitEase.durationMs())
+                        .setInterpolator(exitEase)
+                        .withEndAction(() -> finishManageExit(layer, requestRefresh))
+                        .start();
+            }
         } else {
             finishManageExit(layer, requestRefresh);
         }
@@ -5119,6 +7661,10 @@ public final class NotificationOverlayView extends FrameLayout {
             ValueAnimator a = manageExitAnim;
             manageExitAnim = null;
             a.cancel();
+        }
+        if (managedModalPort != null) {
+            managedModalPort.destroy();
+            managedModalPort = null;
         }
         manageLayer = null;
         manageExiting = false;
@@ -5149,6 +7695,21 @@ public final class NotificationOverlayView extends FrameLayout {
         removePlaceholder();
         removeView(layer);
         if (row != null) restoreManageAppSuffix(row);
+        if (managedBodyExpandedView != null) {
+            managedBodyExpandedView.setVisibility(View.GONE);
+            managedBodyExpandedView.setAlpha(0f);
+            managedBodyExpandedView = null;
+        }
+        managedBodyCollapsedView = null;
+        if (managedBodyContentView != null) {
+            managedBodyContentView.finishTransition();
+            managedBodyContentView = null;
+        }
+        if (managedSourceRow != null) {
+            managedSourceRow.setVisibility(View.VISIBLE);
+            managedSourceRow = null;
+        }
+        manageGrowAnim = null;
         managedRow = null;
         managedOriginParent = null;
         managedOriginLp = null;
@@ -5157,6 +7718,11 @@ public final class NotificationOverlayView extends FrameLayout {
         managedItem = null;
         managedPills = null;
         managedIsGroup = false;
+        if (miniWindowDrag != null) {
+            miniWindowDrag.destroy();
+            miniWindowDrag = null;
+        }
+        managedMiniBar = null;
         resetManagedGeometry();
         if (rootFadeAnim != null) {
             rootFadeAnim.cancel();
@@ -5216,13 +7782,52 @@ public final class NotificationOverlayView extends FrameLayout {
                 if (imm != null) imm.hideSoftInputFromWindow(input.getWindowToken(), 0);
             }
         }
-        setHostImeAllowed(false);
+        if (modalHost == null) setHostImeAllowed(false);
+    }
+
+    /** 新模态回复态退出时先清输入焦点/软键盘，再走模态动画。 */
+    private void hideModalReplyKeyboardIfAny() {
+        ModalWindowViewPort port = managedModalPort;
+        ModalNotificationRow modalRow = port == null ? null : port.getModalRow();
+        RowAction action = modalRow == null ? null : rowActions.get(modalRow);
+        if (action != null && "r".equals(action.tag)) hideReplyKeyboard(action.wrap);
     }
 
     /** 立即退出管理（圆片操作 / 控制中心收起 / 列表重建时使用）。 */
     private void exitManageMode(boolean requestRefresh) {
+        if (miniWindowMorphActive) return;
+        if (modalHost != null) {
+            // 已经进入退出动画（例如 miniBar 启动小窗后的 DOWNPULL）：控制中心收起触发的
+            // cancelManageMode 不能再用 immediate 路径把正在跑的动画和独立窗口一起清掉。
+            if (modalHostExiting) return;
+            exitModalHostModeImmediate(requestRefresh);
+            return;
+        }
         boolean had = manageLayer != null || managedRow != null;
         stopManagedImeTracking();
+        cancelMiniWindowDrag();
+        if (managedModalPort != null) {
+            managedModalPort.destroy();
+            managedModalPort = null;
+        }
+        if (manageGrowAnim != null) {
+            manageGrowAnim.cancel();
+            manageGrowAnim = null;
+        }
+        if (managedBodyExpandedView != null) {
+            managedBodyExpandedView.setVisibility(View.GONE);
+            managedBodyExpandedView.setAlpha(0f);
+            managedBodyExpandedView = null;
+        }
+        managedBodyCollapsedView = null;
+        if (managedBodyContentView != null) {
+            managedBodyContentView.finishTransition();
+            managedBodyContentView = null;
+        }
+        if (managedSourceRow != null) {
+            managedSourceRow.setVisibility(View.VISIBLE);
+            managedSourceRow = null;
+        }
         if (manageExitAnim != null) {
             ValueAnimator a = manageExitAnim;
             manageExitAnim = null;
@@ -5281,6 +7886,11 @@ public final class NotificationOverlayView extends FrameLayout {
         managedItem = null;
         managedPills = null;
         managedIsGroup = false;
+        if (miniWindowDrag != null) {
+            miniWindowDrag.destroy();
+            miniWindowDrag = null;
+        }
+        managedMiniBar = null;
         resetManagedGeometry();
         managingPending = false;
         manageExiting = false;

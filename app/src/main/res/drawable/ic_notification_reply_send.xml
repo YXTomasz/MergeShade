@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="12.669983dp"
+    android:height="10.669983dp"
+    android:viewportWidth="38"
+    android:viewportHeight="32">
+    <!-- 原生的向上发送箭头，绕 (16,19) 顺时针旋转 90° 并平移到 38×32 视口，箭头朝右。 -->
+    <group
+        android:pivotX="16"
+        android:pivotY="19"
+        android:rotation="90"
+        android:translateX="3"
+        android:translateY="-3">
+        <path
+            android:fillColor="#ffffffff"
+            android:fillType="evenOdd"
+            android:pathData="M14.1596,0.7402C14.6126,0.2831 15.2409,0 15.9353,0C16.6297,0 17.258,0.2831 17.7111,0.7403L17.7386,0.7674L31.1288,14.1576C32.1051,15.1339 32.1051,16.7168 31.1288,17.6931C30.1525,18.6694 28.5695,18.6694 27.5932,17.6931L18.4353,8.5352V35.5C18.4353,36.8807 17.316,38 15.9353,38C14.5546,38 13.4353,36.8807 13.4353,35.5V8.5351L4.2678,17.7027C3.2915,18.679 1.7085,18.679 0.7322,17.7027C-0.2441,16.7264 -0.2441,15.1435 0.7322,14.1671L14.132,0.7674C14.1411,0.7582 14.1503,0.7492 14.1596,0.7402Z" />
+    </group>
+</vector>

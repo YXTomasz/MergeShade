@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <item name="clip_clipping_set_tag" type="id" />
+    <item name="clip_children_tag" type="id" />
+    <item name="clip_to_padding_tag" type="id" />
+</resources>

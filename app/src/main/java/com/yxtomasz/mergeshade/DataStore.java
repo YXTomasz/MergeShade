@@ -6,6 +6,7 @@ import android.content.Context;
 import android.content.ContextWrapper;
 import android.content.Intent;
 import android.content.pm.PackageManager;
+import android.content.res.Resources;
 import android.graphics.drawable.Drawable;
 import android.media.MediaMetadata;
 import android.media.session.MediaController;
@@ -260,6 +261,18 @@ final class DataStore {
         return out;
     }
 
+    /** 跨快照稳定的 Bitmap 签名（不能用 getGenerationId：每次 getActiveNotifications 都是新 Bitmap 对象）。 */
+    private static String stableBitmapSig(android.graphics.Bitmap b) {
+        if (b == null) return "null";
+        try {
+            int w = b.getWidth(), h = b.getHeight();
+            int px = (w > 0 && h > 0) ? b.getPixel(w / 2, h / 2) : 0;
+            return w + "x" + h + ":" + b.getAllocationByteCount() + ":" + px;
+        } catch (Throwable t) {
+            return "err";
+        }
+    }
+
     /** 从 Notification 里提取富样式数据（按钮/图片/回复/进度/媒体/多行）。 */
     private static void fillRich(Item item, Notification n, Bundle ex) {
         try {
@@ -296,18 +309,20 @@ final class DataStore {
                 sig.append('|').append(ex.containsKey(EXTRA_PICTURE));
                 sig.append('|').append(ex.get(EXTRA_MESSAGES) != null);
                 Object p0 = ex.get(EXTRA_PICTURE);
-                if (p0 instanceof android.graphics.Bitmap) sig.append(((android.graphics.Bitmap) p0).getGenerationId());
-                // 头像（大图标）变化时需要重建，才能把新头像换到主图标位；generationId 能感知 Bitmap 被改写。
+                if (p0 instanceof android.graphics.Bitmap) sig.append(stableBitmapSig((android.graphics.Bitmap) p0));
+                // 头像（大图标）变化时需要重建，才能把新头像换到主图标位。
+                // 不能用 getGenerationId()：getActiveNotifications() 每次返回的是新反序列化的 Bitmap 对象，
+                // generationId/identityHashCode 每次都不同 → styleSig 永远不等于上一份 → 每次都误判为“结构变了”。
                 Object li0 = ex.get(EXTRA_LARGE_ICON_BIG);
                 if (li0 == null) li0 = ex.get(EXTRA_LARGE_ICON);
                 sig.append("|li=");
                 if (li0 instanceof android.graphics.Bitmap) {
-                    sig.append(((android.graphics.Bitmap) li0).getGenerationId());
+                    sig.append(stableBitmapSig((android.graphics.Bitmap) li0));
                 } else if (li0 != null) {
-                    sig.append(li0.getClass().getName()).append('@').append(System.identityHashCode(li0));
+                    sig.append(li0.getClass().getName());
                 }
                 sig.append("|cat=").append(n.category);
-                item.styleSig = sig.toString();
+            item.styleSig = sig.toString();
             }
             CharSequence tpl = ex.getCharSequence(EXTRA_TEMPLATE);
             item.template = tpl != null ? tpl.toString() : "";
@@ -670,10 +685,17 @@ final class DataStore {
      */
     static boolean canOpenInSmallWindow(Item item) {
         if (item == null) return false;
+        // 可回复通知（含 RemoteInput 的回复动作）不提供小窗打开/下拉小窗手势，
+        // 也不显示 miniBar。入口在能力判断处统一关闭，列表“小窗打开”和模态 host 都会遵循。
+        if (item.hasReply) return false;
         Context ctx = context;
         if (ctx == null) return false;
         String targetPkg = resolveSmallWindowTargetPackage(ctx, item);
         if (targetPkg == null || targetPkg.isEmpty()) return false;
+        // packageSupportFreeform 对 android/com.android.systemui/com.android.settings 也会返回 true，
+        // 但这些包没有可展示的小窗 Activity（android 通知尤其如此），原生也不会显示小窗横条。
+        if ("android".equals(targetPkg) || "com.android.systemui".equals(targetPkg)
+                || "com.android.settings".equals(targetPkg)) return false;
         try {
             Class<?> cls = Class.forName("android.util.MiuiMultiWindowUtils");
             java.lang.reflect.Method m = cls.getMethod("packageSupportFreeform", Context.class, String.class);
@@ -736,6 +758,369 @@ final class DataStore {
         return item.pkg;
     }
 
+    private static final int MINI_WINDOW_PENDING_INTENT_LAUNCH_FLAGS = 0x18000100;
+    private static final int MIUI_INTENT_FLAG_MINI_WINDOW = 256;
+
+    /**
+     * 阶段 4 的最小本地形变：把原生 ActivityOptions 的启动矩形（或推导出的矩形）
+     * 作为唯一 targetRect，形变完成后才调用 send()。启动参数和形变动画终点共用同一份。
+     */
+    static final class MiniWindowLaunch {
+        final String targetPkg;
+        final android.graphics.Rect targetBounds;
+        private final Context ctx;
+        private final PendingIntent pendingIntent;
+        private final Intent fillIn;
+        private final Bundle options;
+
+        MiniWindowLaunch(Context ctx, String targetPkg, PendingIntent pendingIntent,
+                         Intent fillIn, Bundle options, android.graphics.Rect targetBounds) {
+            this.ctx = ctx;
+            this.targetPkg = targetPkg;
+            this.pendingIntent = pendingIntent;
+            this.fillIn = fillIn;
+            this.options = options;
+            this.targetBounds = targetBounds;
+        }
+
+        /** 形变结束后才真正发出原生小窗启动。 */
+        boolean send() {
+            try {
+                pendingIntent.send(ctx, 0, fillIn, null, null, null, options);
+                Log.i(TAG, "gestureSmallWindow native launch sent target=" + targetPkg
+                        + " bounds=" + targetBounds);
+                return true;
+            } catch (Throwable t) {
+                Log.w(TAG, "gestureSmallWindow native launch send failed target=" + targetPkg, t);
+                return false;
+            }
+        }
+
+        /** 形变过程中/结束后手指拖动：同步搬运可见 target 与 ActivityOptions 的任务外框。 */
+        void offsetTarget(int dx, int dy) {
+            if (dx == 0 && dy == 0) return;
+            targetBounds.offset(dx, dy);
+            try {
+                android.graphics.Rect taskBounds = readLaunchBounds(options);
+                if (taskBounds != null) {
+                    taskBounds.offset(dx, dy);
+                    options.putParcelable(LAUNCH_BOUNDS_KEY, taskBounds);
+                }
+            } catch (Throwable t) {
+                Log.w(TAG, "gestureSmallWindow offset launch bounds failed", t);
+            }
+        }
+    }
+
+    private static final String LAUNCH_BOUNDS_KEY = "android:activity.launchBounds";
+
+    private static android.graphics.Rect readLaunchBounds(Bundle opts) {
+        if (opts == null) return null;
+        try {
+            Object value = opts.get(LAUNCH_BOUNDS_KEY);
+            if (!(value instanceof android.graphics.Rect)) {
+                for (String key : opts.keySet()) {
+                    if (key != null && key.contains("launchBounds")) {
+                        Object alt = opts.get(key);
+                        if (alt instanceof android.graphics.Rect) { value = alt; break; }
+                    }
+                }
+            }
+            if (value instanceof android.graphics.Rect) {
+                android.graphics.Rect r = (android.graphics.Rect) value;
+                if (r.width() > 0 && r.height() > 0) return new android.graphics.Rect(r);
+            }
+        } catch (Throwable t) {
+            Log.w(TAG, "read launchBounds from ActivityOptions failed", t);
+        }
+        return null;
+    }
+
+    /** getActivityOptions 没带 launchBounds 时的兜底（原生优先路径；能读到 bounds 时不会使用）。 */
+    private static android.graphics.Rect deriveFallbackLaunchBounds(Context ctx, Item item) {
+        android.util.DisplayMetrics dm = ctx.getResources().getDisplayMetrics();
+        int sw = Math.max(1, dm.widthPixels);
+        int sh = Math.max(1, dm.heightPixels);
+        int w = Math.round(sw * 0.42f);
+        int h = Math.round(sh * 0.62f);
+        boolean landscape = w >= h;
+        try {
+            Intent intent = smallWindowTargetIntent(ctx, item);
+            android.content.pm.ResolveInfo ri = intent == null ? null
+                    : ctx.getPackageManager().resolveActivity(intent, PackageManager.MATCH_DEFAULT_ONLY);
+            int orientation = ri == null || ri.activityInfo == null
+                    ? android.content.pm.ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+                    : ri.activityInfo.screenOrientation;
+            if (orientation == android.content.pm.ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE
+                    || orientation == android.content.pm.ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+                    || orientation == android.content.pm.ActivityInfo.SCREEN_ORIENTATION_REVERSE_LANDSCAPE) {
+                landscape = true;
+            } else if (orientation == android.content.pm.ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+                    || orientation == android.content.pm.ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT
+                    || orientation == android.content.pm.ActivityInfo.SCREEN_ORIENTATION_REVERSE_PORTRAIT) {
+                landscape = false;
+            }
+        } catch (Throwable ignored) {
+        }
+        if (landscape != (w >= h)) {
+            int tmp = w; w = h; h = tmp;
+            w = Math.min(w, sw); h = Math.min(h, sh);
+        }
+        w = Math.max(1, Math.min(w, sw));
+        h = Math.max(1, Math.min(h, sh));
+        int left = (sw - w) / 2;
+        int top = Math.round((sh - h) * 0.28f);
+        return new android.graphics.Rect(left, top, left + w, top + h);
+    }
+
+    /**
+     * 阶段 4：取得启动参数但不发送。成功时返回带 targetBounds 的 MiniWindowLaunch；
+     * 失败返回 null，由调用方退回阶段 3 的 launchMiniWindowFromGesture（含它的旧小窗回退）。
+     */
+    static MiniWindowLaunch prepareMiniWindowLaunch(Item item) {
+        if (item == null) return null;
+        Context ctx = context;
+        if (ctx == null) return null;
+        String targetPkg = null;
+        PendingIntent pi = null;
+        try {
+            targetPkg = resolveSmallWindowTargetPackage(ctx, item);
+        } catch (Throwable t) {
+            Log.w(TAG, "gestureSmallWindow target resolve failed", t);
+        }
+        try {
+            if (item.sbn != null && item.sbn.getNotification() != null) {
+                pi = item.sbn.getNotification().contentIntent;
+            }
+        } catch (Throwable t) {
+            Log.w(TAG, "gestureSmallWindow contentIntent read failed", t);
+        }
+        if (targetPkg == null || targetPkg.isEmpty() || pi == null) {
+            Log.w(TAG, "gestureSmallWindow native prerequisites missing target=" + targetPkg
+                    + " hasContentIntent=" + (pi != null));
+            return null;
+        }
+        try {
+            return buildNativeMiniWindowLaunch(ctx, item, targetPkg, pi);
+        } catch (Throwable t) {
+            Log.w(TAG, "gestureSmallWindow prepare failed target=" + targetPkg, t);
+            return null;
+        }
+    }
+
+    /**
+     * 原 launchNativeMiniWindow 的参数准备部分。先读 getActivityOptions bundle 里的 launchBounds；
+     * 缺失时按目标方向推导并 setLaunchBounds 写回同一 ActivityOptions。末尾才交给 send()。
+     */
+    private static MiniWindowLaunch buildNativeMiniWindowLaunch(Context ctx, Item item,
+            String targetPkg, PendingIntent pi) throws Throwable {
+        Class<?> utils = Class.forName("android.util.MiuiMultiWindowUtils");
+        Object raw = utils.getMethod("getActivityOptions", Context.class, String.class,
+                boolean.class, boolean.class).invoke(null, ctx, targetPkg, true, false);
+        if (!(raw instanceof android.app.ActivityOptions)) {
+            Log.w(TAG, "gestureSmallWindow getActivityOptions returned null/non-ActivityOptions target="
+                    + targetPkg + " value=" + raw);
+            return null;
+        }
+        android.app.ActivityOptions ao = (android.app.ActivityOptions) raw;
+        try {
+            ao.getClass().getMethod("setFreeformAnimation", boolean.class).invoke(ao, false);
+        } catch (Throwable t) {
+            Log.w(TAG, "gestureSmallWindow setFreeformAnimation failed", t);
+        }
+        // 不用 RemoteTransition 强行跳过 OPEN transition：MIUI 的 MiuiFreeformModeAnimation
+        // 除了做缩放，还负责把顶部三点/底部小横条等 freeform caption SurfaceControl 移到位。
+        // 接管 transition 后 app 能直接显示，但这些 caption 会停在屏幕左上/左下且无控件可改。
+        // 现在让原生过渡照常跑，在它后面用已经到达 targetBounds 的 ModalHost 占位罩住，
+        // 等原生过渡完成后再淡出占位（见 afterMiniWindowMorph），用户看不到自带展开动画。
+        if (!isTargetInSystemUiArray(ctx, "config_miniWindowActivityOptionsSpecialList", targetPkg)) {
+            try {
+                ao.getClass().getMethod("setPendingIntentLaunchFlags", int.class)
+                        .invoke(ao, MINI_WINDOW_PENDING_INTENT_LAUNCH_FLAGS);
+            } catch (Throwable t) {
+                Log.w(TAG, "gestureSmallWindow setPendingIntentLaunchFlags failed", t);
+            }
+        }
+        Bundle opts = ao.toBundle();
+        if (opts == null) return null;
+        android.graphics.Rect bounds = readLaunchBounds(opts);
+        if (bounds == null) {
+            bounds = deriveFallbackLaunchBounds(ctx, item);
+            try {
+                ao.setLaunchBounds(bounds);
+                Bundle rebuilt = ao.toBundle();
+                if (rebuilt != null) opts = rebuilt;
+                android.graphics.Rect round = readLaunchBounds(opts);
+                if (round != null) bounds = round;
+                Log.i(TAG, "gestureSmallWindow launchBounds fallback set bounds=" + bounds);
+            } catch (Throwable t) {
+                Log.w(TAG, "gestureSmallWindow setLaunchBounds fallback failed", t);
+            }
+        } else {
+            Log.i(TAG, "gestureSmallWindow launchBounds native=" + bounds);
+        }
+        // MIUI freeform 的 launchBounds 是任务外框（例如 1155x2063），实际小窗还会按
+        // ActivityOptionsInjector.mFreeformScale（本机 0.8571055）从左上角缩成可见窗口
+        // （约 990x1768）。本地形变的终点必须用同一可见 rect；若直接用任务外框会右/下偏大。
+        try {
+            Object injector = android.app.ActivityOptions.class
+                    .getMethod("getActivityOptionsInjector").invoke(ao);
+            if (injector != null) {
+                Object scaleObj = injector.getClass().getMethod("getFreeformScale").invoke(injector);
+                float scale = scaleObj instanceof Float ? (Float) scaleObj : 1f;
+                if (scale > 0f && scale < 1f) {
+                    int vw = Math.max(1, Math.round(bounds.width() * scale));
+                    int vh = Math.max(1, Math.round(bounds.height() * scale));
+                    bounds = new android.graphics.Rect(bounds.left, bounds.top,
+                            bounds.left + vw, bounds.top + vh);
+                    Log.i(TAG, "gestureSmallWindow freeformScale=" + scale
+                            + " visibleTarget=" + bounds);
+                }
+            }
+        } catch (Throwable t) {
+            Log.w(TAG, "gestureSmallWindow read freeformScale failed", t);
+        }
+        // 与原生 launchMiniWindowActivity 的 bundle.putInt 完全一致；Android 14+ 用它允许后台启动。
+        opts.putInt("android.pendingIntent.backgroundActivityAllowed", 1);
+        // MIUI 小窗自带的展开/缩放 transition 仍会由 WMC 默认跑；ActivityOptions.ANIM_NONE=0
+        // 通过标准 bundle key 覆盖 mAnimationType，让 app 直接出现在我们已画好的 targetBounds。
+        opts.putInt("android:activity.animType", 0);
+        Intent fillIn = new Intent();
+        if (!isTargetInSystemUiArray(ctx, "config_miniWindowIntentFlagsSpecialList", targetPkg)) {
+            fillIn.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_MULTIPLE_TASK);
+            try {
+                Intent.class.getMethod("addMiuiFlags", int.class)
+                        .invoke(fillIn, MIUI_INTENT_FLAG_MINI_WINDOW);
+            } catch (Throwable t) {
+                Log.w(TAG, "gestureSmallWindow addMiuiFlags failed", t);
+            }
+        }
+        return new MiniWindowLaunch(ctx, targetPkg, pi, fillIn, opts, bounds);
+    }
+
+    /**
+     * 阶段 3：下拉 miniBar 达到阈值后的原生小窗启动。
+     *
+     * 对应 AppMiniWindowManagerImpl$launchMiniWindowActivity$1 中与窗口打开有关的部分：
+     * 反射 MiuiMultiWindowUtils.getActivityOptions → setFreeformAnimation(false) →
+     * 按 SystemUI 的两个资源白名单决定是否设置 PendingIntent launch flags / MIUI intent flags →
+     * contentIntent.send(..., ActivityOptions bundle)。远程窗口动画属于阶段 4，这里不创建。
+     *
+     * 原生路径不可用时回退到原来的「小窗打开」菜单路径，确保不会回归。
+     */
+    static boolean launchMiniWindowFromGesture(Item item) {
+        if (item == null) return false;
+        Context ctx = context;
+        if (ctx == null) return false;
+        String targetPkg = null;
+        PendingIntent pi = null;
+        try {
+            targetPkg = resolveSmallWindowTargetPackage(ctx, item);
+        } catch (Throwable t) {
+            Log.w(TAG, "gestureSmallWindow target resolve failed", t);
+        }
+        try {
+            if (item.sbn != null && item.sbn.getNotification() != null) {
+                pi = item.sbn.getNotification().contentIntent;
+            }
+        } catch (Throwable t) {
+            Log.w(TAG, "gestureSmallWindow contentIntent read failed", t);
+        }
+        boolean nativeLaunched = false;
+        if (targetPkg != null && !targetPkg.isEmpty() && pi != null) {
+            try {
+                nativeLaunched = launchNativeMiniWindow(ctx, item, targetPkg, pi);
+            } catch (Throwable t) {
+                Log.w(TAG, "gestureSmallWindow native launch failed target=" + targetPkg, t);
+            }
+        } else {
+            Log.w(TAG, "gestureSmallWindow native prerequisites missing target=" + targetPkg
+                    + " hasContentIntent=" + (pi != null));
+        }
+        if (nativeLaunched) return true;
+        Log.w(TAG, "gestureSmallWindow fallback to existing openInSmallWindow pkg=" + item.pkg);
+        boolean fallbackLaunched = openInSmallWindowInternal(item, false);
+        Log.i(TAG, "gestureSmallWindow fallback launched=" + fallbackLaunched + " pkg=" + item.pkg);
+        return fallbackLaunched;
+    }
+
+    /**
+     * 原生 launchMiniWindowActivity 的 ActivityOptions/PendingIntent 部分。
+     * 本方法只负责“成功发出启动”；远程动画与动画结束后的收尾由调用方处理。
+     */
+    private static boolean launchNativeMiniWindow(Context ctx, Item item, String targetPkg,
+            PendingIntent pi) throws Throwable {
+        Class<?> utils = Class.forName("android.util.MiuiMultiWindowUtils");
+        Object raw = utils.getMethod("getActivityOptions", Context.class, String.class,
+                boolean.class, boolean.class).invoke(null, ctx, targetPkg, true, false);
+        if (!(raw instanceof android.app.ActivityOptions)) {
+            Log.w(TAG, "gestureSmallWindow getActivityOptions returned null/non-ActivityOptions target="
+                    + targetPkg + " value=" + raw);
+            return false;
+        }
+        android.app.ActivityOptions ao = (android.app.ActivityOptions) raw;
+        try {
+            ao.getClass().getMethod("setFreeformAnimation", boolean.class).invoke(ao, false);
+        } catch (Throwable t) {
+            Log.w(TAG, "gestureSmallWindow setFreeformAnimation failed", t);
+        }
+        if (!isTargetInSystemUiArray(ctx, "config_miniWindowActivityOptionsSpecialList", targetPkg)) {
+            try {
+                ao.getClass().getMethod("setPendingIntentLaunchFlags", int.class)
+                        .invoke(ao, MINI_WINDOW_PENDING_INTENT_LAUNCH_FLAGS);
+            } catch (Throwable t) {
+                Log.w(TAG, "gestureSmallWindow setPendingIntentLaunchFlags failed", t);
+            }
+        }
+        Bundle opts = ao.toBundle();
+        if (opts == null) return false;
+        // 与原生 launchMiniWindowActivity 的 bundle.putInt 完全一致；Android 14+ 用它允许后台启动。
+        opts.putInt("android.pendingIntent.backgroundActivityAllowed", 1);
+
+        Intent fillIn = new Intent();
+        if (!isTargetInSystemUiArray(ctx, "config_miniWindowIntentFlagsSpecialList", targetPkg)) {
+            fillIn.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_MULTIPLE_TASK);
+            try {
+                Intent.class.getMethod("addMiuiFlags", int.class)
+                        .invoke(fillIn, MIUI_INTENT_FLAG_MINI_WINDOW);
+            } catch (Throwable t) {
+                Log.w(TAG, "gestureSmallWindow addMiuiFlags failed", t);
+            }
+        }
+        pi.send(ctx, 0, fillIn, null, null, null, opts);
+        Log.i(TAG, "gestureSmallWindow native launch sent target=" + targetPkg
+                + " pkg=" + item.pkg + " flags=" + fillIn.getFlags());
+        return true;
+    }
+
+    /**
+     * 读取 SystemUI 的字符串数组资源（两个原生 ResourceCache 白名单同源）。
+     * DataStore.context 未必持有 SystemUI 资源表，找不到时改用 SystemUI package context 再查。
+     * 资源或数组不可读时按“不在列表”处理：更接近原生普通路径，并放弃设置这些附加 flags。
+     */
+    private static boolean isTargetInSystemUiArray(Context ctx, String name, String targetPkg) {
+        if (ctx == null || targetPkg == null) return false;
+        try {
+            Resources res = ctx.getResources();
+            int id = res.getIdentifier(name, "array", "com.android.systemui");
+            if (id == 0) {
+                Context sysui = ctx.createPackageContext("com.android.systemui",
+                        Context.CONTEXT_INCLUDE_CODE | Context.CONTEXT_IGNORE_SECURITY);
+                res = sysui.getResources();
+                id = res.getIdentifier(name, "array", "com.android.systemui");
+            }
+            if (id == 0) return false;
+            String[] values = res.getStringArray(id);
+            if (values == null) return false;
+            for (String value : values) {
+                if (targetPkg.equals(value)) return true;
+            }
+        } catch (Throwable t) {
+            Log.w(TAG, "gestureSmallWindow resource array " + name + " failed", t);
+        }
+        return false;
+    }
+
     /**
      * 管理菜单「小窗打开」：优先用通知 contentIntent，在 freeform/小窗窗口模式 + 指定 bounds 下启动；
      * 无 contentIntent 时回退为应用的 Launcher Intent。启动后收起控制中心。
@@ -743,7 +1128,12 @@ final class DataStore {
      * 仍会让支持多窗口的应用以指定窗口尺寸打开。
      */
     static void openInSmallWindow(Item item) {
-        if (item == null) return;
+        openInSmallWindowInternal(item, true);
+    }
+
+    /** collapse 参数供 miniBar 手势路径复用；手势路径自己掌握收起面板时机。 */
+    private static boolean openInSmallWindowInternal(Item item, boolean collapseAfter) {
+        if (item == null) return false;
         Context ctx = context;
         Bundle opts = smallWindowOptions(ctx);
         Intent fillIn = new Intent();
@@ -776,7 +1166,8 @@ final class DataStore {
             }
         }
         Log.i(TAG, "openInSmallWindow pkg=" + item.pkg + " launched=" + launched);
-        collapsePanels();
+        if (collapseAfter) collapsePanels();
+        return launched;
     }
 
     private static Bundle smallWindowOptions(Context ctx) {
@@ -1028,10 +1419,44 @@ final class DataStore {
             Object nm = notifManager();
             if (nm != null && !TextUtils.isEmpty(channelId)) {
                 try {
-                    android.app.NotificationChannel ch = new android.app.NotificationChannel(
-                            channelId, item.appLabel != null ? item.appLabel : channelId,
-                            android.app.NotificationManager.IMPORTANCE_NONE);
+                    android.app.NotificationChannel ch = null;
+                    // 原生 NotificationInfo.UpdateImportanceRunnable 是读取已有 channel，
+                    // setImportance(NONE) + lockFields(USER_LOCKED_IMPORTANCE=4) 后更新；
+                    // 不能新建同名 channel，否则会把原通道的名称/描述/震动等配置一并覆盖掉。
+                    try {
+                        int userId = item.sbn.getUserId();
+                        Object got = invoke(nm, "getNotificationChannel",
+                                context.getPackageName(), Integer.valueOf(userId),
+                                item.pkg, channelId);
+                        if (got instanceof android.app.NotificationChannel) {
+                            ch = (android.app.NotificationChannel) got;
+                        }
+                    } catch (Throwable t) {
+                        Log.w(TAG, "getNotificationChannel(INM) failed: " + t);
+                    }
+                    if (ch == null) {
+                        try {
+                            android.app.NotificationManager publicNm =
+                                    (android.app.NotificationManager)
+                                            context.getSystemService(Context.NOTIFICATION_SERVICE);
+                            if (publicNm != null) {
+                                ch = publicNm.getNotificationChannel(item.pkg, channelId);
+                                if (ch == null) ch = publicNm.getNotificationChannel(channelId);
+                            }
+                        } catch (Throwable t) {
+                            Log.w(TAG, "getNotificationChannel(public) failed: " + t);
+                        }
+                    }
+                    if (ch == null) {
+                        Log.w(TAG, "disableChannel channel not found " + item.pkg + "/" + channelId);
+                        return false;
+                    }
                     ch.setImportance(android.app.NotificationManager.IMPORTANCE_NONE);
+                    try {
+                        invoke(ch, "lockFields", Integer.valueOf(4));
+                    } catch (Throwable t) {
+                        Log.w(TAG, "NotificationChannel.lockFields failed: " + t);
+                    }
                     invoke(nm, "updateNotificationChannelForPackage",
                             item.pkg, Integer.valueOf(item.sbn.getUid()), ch);
                     Log.i(TAG, "disableChannel channel none ok " + item.pkg + "/" + channelId);
@@ -1057,6 +1482,48 @@ final class DataStore {
             }
         }
         return ok;
+    }
+
+    /** 当前通知所属通道的用户可见名称（用于「禁用频道通知」确认文案）。 */
+    static String channelName(Item item) {
+        if (item == null || item.sbn == null) return null;
+        Notification n = item.sbn.getNotification();
+        if (n == null) return null;
+        String channelId = Build.VERSION.SDK_INT >= 26 ? n.getChannelId() : null;
+        if (TextUtils.isEmpty(channelId)) return null;
+        try {
+            Object nm = notifManager();
+            if (nm != null && context != null) {
+                try {
+                    Object got = invoke(nm, "getNotificationChannel",
+                            context.getPackageName(), Integer.valueOf(item.sbn.getUserId()),
+                            item.pkg, channelId);
+                    if (got instanceof android.app.NotificationChannel) {
+                        CharSequence name = ((android.app.NotificationChannel) got).getName();
+                        if (!TextUtils.isEmpty(name)) return name.toString();
+                    }
+                } catch (Throwable t) {
+                    Log.w(TAG, "channelName(INM) failed: " + t);
+                }
+                try {
+                    android.app.NotificationManager publicNm =
+                            (android.app.NotificationManager)
+                                    context.getSystemService(Context.NOTIFICATION_SERVICE);
+                    if (publicNm != null) {
+                        android.app.NotificationChannel ch =
+                                publicNm.getNotificationChannel(item.pkg, channelId);
+                        if (ch != null && !TextUtils.isEmpty(ch.getName())) {
+                            return ch.getName().toString();
+                        }
+                    }
+                } catch (Throwable t) {
+                    Log.w(TAG, "channelName(public) failed: " + t);
+                }
+            }
+        } catch (Throwable t) {
+            Log.w(TAG, "channelName failed: " + t);
+        }
+        return null;
     }
 
     /** 关闭该应用的全部通知：等同系统通知设置页里把应用通知总开关设为「关闭」。 */

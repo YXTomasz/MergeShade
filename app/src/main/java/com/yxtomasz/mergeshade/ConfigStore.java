@@ -86,12 +86,13 @@ final class ConfigStore {
     static final String KEY_RICH_PROGRESS = "rich_progress";
     static final String KEY_RICH_INBOX = "rich_inbox";
     static final String KEY_RICH_MESSAGING = "rich_messaging";
-    /** 媒体控件风格：0=小米原生、1=安卓原生、2=基本功能、3=无元素。 */
+    /** 媒体控件风格：0=小米原生(旧)、1=安卓原生(旧)、2=基本功能、3=无元素、4=AOSP 2025。 */
     static final String KEY_MEDIA_CONTROL_STYLE = "media_control_style";
     static final int MEDIA_STYLE_MIUI = 0;
     static final int MEDIA_STYLE_ANDROID = 1;
     static final int MEDIA_STYLE_MINIMAL = 2;
     static final int MEDIA_STYLE_NONE = 3;
+    static final int MEDIA_STYLE_TEMPLATE = 4;
     static final int VERSION = 4;
 
     private ConfigStore() {
@@ -188,6 +189,8 @@ final class ConfigStore {
             o.put("version", VERSION);
             if (!o.has(KEY_SHOW_GROUP_HEADER_ALWAYS)) o.put(KEY_SHOW_GROUP_HEADER_ALWAYS, false);
             if (!o.has(KEY_SHOW_APP_NAME_ON_LONG_PRESS)) o.put(KEY_SHOW_APP_NAME_ON_LONG_PRESS, false);
+            // 边距锁定是每次打开 App 的会话内状态，不写入 JSON；清掉旧版本/测试写入的字段。
+            o.remove("lock_margin_edits");
             if (!o.has(KEY_BOTTOM_EXIT_ONLY_AT_BOTTOM)) o.put(KEY_BOTTOM_EXIT_ONLY_AT_BOTTOM, true);
             if (!o.has(KEY_CONTROL_CENTER_FULL_STATUSBAR)) o.put(KEY_CONTROL_CENTER_FULL_STATUSBAR, false);
             if (!o.has(KEY_SHOW_NOTIFICATION_COUNT)) o.put(KEY_SHOW_NOTIFICATION_COUNT, false);
@@ -211,7 +214,7 @@ final class ConfigStore {
             if (!o.has(KEY_RICH_INBOX)) o.put(KEY_RICH_INBOX, false);
             if (!o.has(KEY_RICH_MESSAGING)) o.put(KEY_RICH_MESSAGING, false);
             int mediaStyle = o.optInt(KEY_MEDIA_CONTROL_STYLE, MEDIA_STYLE_MINIMAL);
-            if (mediaStyle < MEDIA_STYLE_MIUI || mediaStyle > MEDIA_STYLE_NONE) {
+            if (mediaStyle < MEDIA_STYLE_MIUI || mediaStyle > MEDIA_STYLE_TEMPLATE) {
                 mediaStyle = MEDIA_STYLE_MINIMAL;
             }
             o.put(KEY_MEDIA_CONTROL_STYLE, mediaStyle);
@@ -236,7 +239,7 @@ final class ConfigStore {
     }
 
     static int normalizeMediaStyle(int style) {
-        return style >= MEDIA_STYLE_MIUI && style <= MEDIA_STYLE_NONE ? style : MEDIA_STYLE_MINIMAL;
+        return style >= MEDIA_STYLE_MIUI && style <= MEDIA_STYLE_TEMPLATE ? style : MEDIA_STYLE_MINIMAL;
     }
 
     static synchronized boolean save(Context ctx, JSONObject o) {

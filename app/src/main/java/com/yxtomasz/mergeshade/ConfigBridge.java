@@ -18,6 +18,8 @@ final class ConfigBridge {
     private static final Uri URI = Uri.parse("content://" + AUTHORITY);
     /** App 首次启动时广播给 SystemUI：请求在横竖屏各检测一次右边距。 */
     static final String ACTION_DETECT = "com.yxtomasz.mergeshade.ACTION_DETECT";
+    /** App 取消尚未完成的边距检测（超时或用户改为手动填值）：SystemUI 立刻停止等待。 */
+    static final String ACTION_CANCEL_DETECT = "com.yxtomasz.mergeshade.ACTION_CANCEL_DETECT";
     /** App 请求重启 SystemUI（模块侧收广播后自己结束 SystemUI 进程，系统会重新拉起来）。 */
     static final String ACTION_RESTART_SYSTEMUI = "com.yxtomasz.mergeshade.ACTION_RESTART_SYSTEMUI";
     /** App 权限/引导页探测 SystemUI 内模块是否已加载并勾选作用域。 */

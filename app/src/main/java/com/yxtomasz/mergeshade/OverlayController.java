@@ -93,6 +93,10 @@ final class OverlayController {
     private int savedListInsetPortrait = -1;
     private int detectMarginRetries;
     private int detectLayoutRetries;
+    // 边距检测的稳定门：展开动画未结束时右侧日期中心还会移动，候选值要隔 250ms 读到两次一致才采信。
+    private int detectStableTop = Integer.MIN_VALUE;
+    private int detectStableDateCenter = Integer.MIN_VALUE;
+    private int lastTopMeasureDateCenter = -1;
     private Runnable detectMarginTask;
     private volatile boolean restartScheduled;
     private boolean detectReceiverRegistered;
@@ -155,6 +159,10 @@ final class OverlayController {
             if (w > 0 && h > 0 && (w != lastLayoutW || h != lastLayoutH)) {
                 lastLayoutW = w;
                 lastLayoutH = h;
+                Log.i(TAG, "window size changed " + w + "x" + h
+                        + " detectPending=" + detectPending
+                        + " savedMargins=" + savedMarginLandscape + "/" + savedMarginPortrait
+                        + " savedInsets=" + savedListInsetLandscape + "/" + savedListInsetPortrait);
                 tileAlignCandidate = Integer.MIN_VALUE;
                 tileAlignDone = false;
                 // 仅窗口尺寸/方向变化时更新布局位置（边距始终用启动时固定值，不会被配置改动触发）
@@ -207,6 +215,7 @@ final class OverlayController {
         if (overlay != null && overlay.getParent() == wv) {
             updateLayout();
             scheduleRefresh();
+            if (detectPending) armDetectRetry(300);
             return;
         }
         try {
@@ -324,6 +333,7 @@ final class OverlayController {
             scheduleRefresh();
             Log.i(TAG, "overlay attached: panelId=" + id + " panelFound=" + (panelContainer != null)
                     + " index=" + index + " width=" + lp.width);
+            if (detectPending) armDetectRetry(300);
         } catch (Throwable t) {
             Log.e(TAG, "attach overlay failed", t);
         }
@@ -591,6 +601,12 @@ final class OverlayController {
         }
         int action = ev.getActionMasked();
         if (action == MotionEvent.ACTION_DOWN) {
+            if (ov.isManageExitingNow()) {
+                // 退出收缩动画期间的新手势：立即收尾旧模态并把这次 DOWN 正常放行。
+                ov.completeManageExitForNewTouch();
+                consumingManageOutside = false;
+                return false;
+            }
             if (ov.containsRawPoint(ev.getRawX(), ev.getRawY())) {
                 consumingManageOutside = false;
                 return false;
@@ -641,7 +657,14 @@ final class OverlayController {
         NotificationOverlayView ov = overlay;
         if (ov == null) return;
         if (ov.isManaging()) {
-            // 通知管理面板打开期间不重建列表，退出管理态时再刷新
+            // 通知管理面板打开期间不重建列表，退出管理态时再刷新。
+            // 用户要求：模态卡片里的进度条也要继续更新 → 把新快照的进度原位写回模态的模板 ProgressBar
+            // + title/text（原生 ModalControllerImpl 没有更新入口，这是本工程额外保留的行为）。
+            try {
+                ov.applyLiveProgressWhileManaging(DataStore.snapshot());
+            } catch (Throwable t) {
+                Log.w(TAG, "live progress while managing failed", t);
+            }
             return;
         }
         if (ov.isBusy()) {
@@ -808,6 +831,8 @@ final class OverlayController {
                     if (intent == null) return;
                     if (ConfigBridge.ACTION_DETECT.equals(intent.getAction())) {
                         onDetectRequested();
+                    } else if (ConfigBridge.ACTION_CANCEL_DETECT.equals(intent.getAction())) {
+                        onDetectCancelled();
                     } else if (ConfigBridge.ACTION_PING.equals(intent.getAction())) {
                         // 权限页/作用域检测：模块在 SystemUI 内回写 pong 时间戳（证明已激活且在作用域内）。
                         ConfigBridge.markPong(c, System.currentTimeMillis());
@@ -835,6 +860,7 @@ final class OverlayController {
             };
             android.content.IntentFilter f = new android.content.IntentFilter();
             f.addAction(ConfigBridge.ACTION_DETECT);
+            f.addAction(ConfigBridge.ACTION_CANCEL_DETECT);
             f.addAction(ConfigBridge.ACTION_RESTART_SYSTEMUI);
             f.addAction(ConfigBridge.ACTION_PING);
             f.addAction(ConfigBridge.ACTION_REBOOT_SYSTEM);
@@ -869,6 +895,9 @@ final class OverlayController {
         savedListInsetPortrait = -1;
         detectMarginRetries = 0;
         detectLayoutRetries = 0;
+        detectStableTop = Integer.MIN_VALUE;
+        detectStableDateCenter = Integer.MIN_VALUE;
+        lastTopMeasureDateCenter = -1;
         restartScheduled = false;
         // 检测由 App 在前台发起（此时控制中心已收起）：清掉旧进程残留的展开状态，
         // 防止旋转/收起动画的旧值让测量在面板没有真正展开时触发。
@@ -878,10 +907,33 @@ final class OverlayController {
         detectPending = true;
         Log.i(TAG, "detect requested by App: pending landscape & portrait (layout stays fixed="
                 + marginLandscape + "/" + marginPortrait + ")");
-        if (panelAppearance) {
-            main.removeCallbacks(realignTask);
-            main.postDelayed(realignTask, 400);
-        }
+        armDetectRetry(300);
+    }
+
+    /** App 超时或用户改为手动填值：丢弃内存里的待检测状态和已排队的重测任务。 */
+    private void onDetectCancelled() {
+        detectPending = false;
+        detectMarginRetries = 0;
+        detectLayoutRetries = 0;
+        detectStableTop = Integer.MIN_VALUE;
+        detectStableDateCenter = Integer.MIN_VALUE;
+        lastTopMeasureDateCenter = -1;
+        if (detectMarginTask != null) main.removeCallbacks(detectMarginTask);
+        Log.i(TAG, "detect cancelled by App: pending=false (layout stays fixed="
+                + marginLandscape + "/" + topMarginLandscape + ")");
+    }
+
+    /**
+     * 检测未完成时保持一个轻量轮询：不依赖之后是否还有 appearance / expansion / realign 回调。
+     * 尤其是测完一个方向、旋转到另一个方向后，之前只靠 UI 事件驱动，回调没来检测就断在半路。
+     */
+    private void armDetectRetry(long delayMs) {
+        if (detectMarginTask != null) main.removeCallbacks(detectMarginTask);
+        detectMarginTask = () -> {
+            View current = windowView;
+            if (current != null) maybeDetectMargin(current);
+        };
+        main.postDelayed(detectMarginTask, delayMs);
     }
 
     /** 当前方向的固定右边距（仅使用启动时读到的值；未记录时用 20dp 兜底，永不在运行中跟配置变化）。 */
@@ -897,15 +949,18 @@ final class OverlayController {
      */
     private void maybeDetectMargin(final View wv) {
         if (!detectPending || restartScheduled) return;
-        if (!panelAppearance) return;
-        if (wv.getWidth() <= 0 || wv.getHeight() <= 0) return;
+        if (!panelAppearance) { armDetectRetry(300); return; }
+        if (wv.getWidth() <= 0 || wv.getHeight() <= 0) { armDetectRetry(300); return; }
         // 只在面板完全展开、没有越界跟手时测量（坐标稳定）
-        if (lastExpansion < 0.99f) return;
+        if (lastExpansion < 0.99f) { armDetectRetry(300); return; }
         final boolean landscape = wv.getWidth() >= wv.getHeight();
         final int have = landscape ? savedMarginLandscape : savedMarginPortrait;
         final int haveListInset = landscape ? savedListInsetLandscape : savedListInsetPortrait;
         if (have > 0 && haveListInset >= 0) {
             detectMarginRetries = 0;
+            // 当前方向已经测完，但另一个方向还没测：继续轮询。切换横竖屏时 UI 的 appearance/expansion
+            // 回调可能不会再来一次，只靠 realignTask 触发会让检测在这里悄悄停住。
+            armDetectRetry(400);
             return;
         }
         final int w = wv.getWidth();
@@ -914,12 +969,21 @@ final class OverlayController {
         int top = measureTopMargin(wv);
         if (left <= 0 || left > w / 5 || top <= 0) {
             if (++detectMarginRetries <= 8) {
-                if (detectMarginTask != null) main.removeCallbacks(detectMarginTask);
-                detectMarginTask = () -> maybeDetectMargin(wv);
-                main.postDelayed(detectMarginTask, 180);
+                armDetectRetry(180);
             } else {
                 Log.w(TAG, "detect margins failed after retries left=" + left + " top=" + top);
+                detectMarginRetries = 0;
+                armDetectRetry(800);
             }
+            return;
+        }
+        // 控制中心展开/入场动画期间右侧日期中心还在移动，此时算出的 top 只是动画中间态（日志里
+        // 曾有 244 这种“收敛得很快但并不是 217”的读数）。同一个候选 top + dateCenter 隔 250ms
+        // 连续读到两次一致，才允许应用和保存。
+        if (top != detectStableTop || lastTopMeasureDateCenter != detectStableDateCenter) {
+            detectStableTop = top;
+            detectStableDateCenter = lastTopMeasureDateCenter;
+            armDetectRetry(250);
             return;
         }
         // 先让本进程的固定布局采用刚测到的 left/top，再重排通知层，等布局稳定后测
@@ -933,26 +997,36 @@ final class OverlayController {
             if (marginPortrait != left) { marginPortrait = left; fixedChanged = true; }
             if (topMarginPortrait != top) { topMarginPortrait = top; fixedChanged = true; }
         }
-        if (fixedChanged && ++detectLayoutRetries <= 5) {
+        if (fixedChanged) {
+            // 必须先让候选 top 真正生效，下一轮量到的 title/date 和 listInset 才是同一套布局。
+            // 达到重试上限也不能掉到下面的测量：否则会把「未应用的 top」和「旧布局量出的 listInset」
+            // 拼成一对保存（上次 154 + 171 就是这样写坏的）。
+            updateLayout();
+            if (++detectLayoutRetries <= 5) {
                 Log.i(TAG, "detect: applied provisional left=" + left + " top=" + top
                         + " to fixed layout before measuring listInset");
-            updateLayout();
-            if (detectMarginTask != null) main.removeCallbacks(detectMarginTask);
-            detectMarginTask = () -> maybeDetectMargin(wv);
-            main.postDelayed(detectMarginTask, 450);
+                armDetectRetry(450);
+            } else {
+                Log.w(TAG, "detect: top margin did not settle after retries; skip saving this round top=" + top);
+                detectLayoutRetries = 0;
+                armDetectRetry(800);
+            }
             return;
         }
         detectLayoutRetries = 0;
         int listInset = measureListInset(wv);
         if (listInset < 0) {
             if (++detectMarginRetries <= 8) {
-                if (detectMarginTask != null) main.removeCallbacks(detectMarginTask);
-                detectMarginTask = () -> maybeDetectMargin(wv);
-                main.postDelayed(detectMarginTask, 180);
+                armDetectRetry(180);
+            } else {
+                detectMarginRetries = 0;
+                armDetectRetry(800);
             }
             return;
         }
         detectMarginRetries = 0;
+        detectStableTop = Integer.MIN_VALUE;
+        detectStableDateCenter = Integer.MIN_VALUE;
         if (landscape) savedMarginLandscape = left;
         else savedMarginPortrait = left;
         if (landscape) savedListInsetLandscape = listInset;
@@ -969,6 +1043,7 @@ final class OverlayController {
             appCtx = c.getApplicationContext() != null ? c.getApplicationContext() : c;
         } catch (Throwable t) {
             if (complete) restartScheduled = false;
+            armDetectRetry(500);
             return;
         }
         final int fLeft = left, fTop = top, fListInset = listInset;
@@ -981,11 +1056,12 @@ final class OverlayController {
                 Log.i(TAG, "both directions detected and saved; waiting for App to restart SystemUI after its 3s toast");
             }
         });
+        if (!complete) armDetectRetry(400);
     }
 
     /**
      * 测上边距：让复刻区标题「通知」的中心对齐原生日期文本中心时的 topMargin 值。
-     * 注意此时复刻层还没到过正确位置（用的是配置缺省值），所以要按 delta 计算而不是直接读 lp.topMargin。
+     * 用当前已生效的 header offset 加 title/date 中心的差值，并按 delta 计算。
      */
     private int measureTopMargin(View wv) {
         try {
@@ -1006,10 +1082,12 @@ final class OverlayController {
             NotificationOverlayView ov = overlay;
             if (ov == null) return -1;
             int titleCenter = ov.getTitleCenterWindowY();
-            ViewGroup.LayoutParams raw = ov.getLayoutParams();
-            if (!(raw instanceof FrameLayout.LayoutParams)) return -1;
-            int curTop = ((FrameLayout.LayoutParams) raw).topMargin;
+            // 全高叠加层之后叠加层自己的 LP.topMargin 恒为 0，标题栏位置由
+            // NotificationOverlayView 内部的 headerTopOffsetPx 决定。必须用当前生效的 offset 作基准；
+            // 读 LP.topMargin 会把「相对当前位置的差值」当成「绝对值」，反复校准会来回跳动。
+            int curTop = ov.getHeaderTopOffsetPx();
             if (titleCenter <= 0 || dateCenterY <= 0) return -1;
+            lastTopMeasureDateCenter = dateCenterY;
             int top = curTop + (dateCenterY - titleCenter);
             Log.i(TAG, "measureTopMargin curTop=" + curTop + " titleCenter=" + titleCenter
                     + " dateCenter=" + dateCenterY + " -> top=" + top);

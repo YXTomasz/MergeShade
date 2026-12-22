@@ -10,8 +10,8 @@ android {
         applicationId "com.yxtomasz.mergeshade"
         minSdk 29
         targetSdk 36
-        versionCode 26122001
-        versionName "1.0.0"
+        versionCode 26122303
+        versionName "1.1.5"
     }
 
     buildTypes {
@@ -29,4 +29,7 @@ android {
 dependencies {
     compileOnly 'io.github.libxposed:api:102.0.0'
     compileOnly 'androidx.annotation:annotation:1.8.2'
+    // Compile-time signatures for hidden android.window.RemoteTransition AIDL classes
+    // (the real classes are loaded from the framework at runtime on the device).
+    compileOnly files('libs/hidden_transition_stubs.jar')
 }

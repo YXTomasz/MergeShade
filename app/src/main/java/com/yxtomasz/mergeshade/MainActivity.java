@@ -9,12 +9,14 @@ import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.pm.PackageInfo;
 import android.content.res.ColorStateList;
+import android.content.res.Configuration;
 import android.graphics.Typeface;
 import android.graphics.drawable.ColorDrawable;
 import android.graphics.drawable.Drawable;
 import android.graphics.drawable.GradientDrawable;
 import android.graphics.drawable.LayerDrawable;
 import android.net.Uri;
+import android.os.Build;
 import android.os.Bundle;
 import android.os.Environment;
 import android.os.Handler;
@@ -129,6 +131,22 @@ public class MainActivity extends Activity {
     private long topBarTitleLastNanos;
     private boolean topBarTitleAnimRunning;
 
+    /** 边距锁定的会话内状态：每次打开 App 默认开启，不写入 JSON。 */
+    private boolean marginLocked = true;
+    /** 主页手动检测的界面状态：未测出的方向清空六格并显示绿色呼吸边框。 */
+    private final List<EditText> marginInputs = new ArrayList<>();
+    private final List<View> marginLockedActionRows = new ArrayList<>();
+    private HyperSwitch marginLockSwitch;
+    private EditText[] marginLandscapeFields = new EditText[0];
+    private EditText[] marginPortraitFields = new EditText[0];
+    private boolean marginDetectRunning;
+    private boolean marginDetectLandscapeDone;
+    private boolean marginDetectPortraitDone;
+    private ValueAnimator marginLandscapeBreath;
+    private ValueAnimator marginPortraitBreath;
+    /** 最近一次横竖屏切换的 onConfigurationChanged 时间：避免在旋转动画中途重启 SystemUI。 */
+    private long lastConfigChangeAt;
+
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
@@ -161,6 +179,7 @@ public class MainActivity extends Activity {
     protected void onResume() {
         super.onResume();
         UiKit.configure(this);
+        maybeShowAppliedMarginToast();
         // 触摸记录按钮显示状态是运行时 UI 开关：每次回到 App 都同步一次（SystemUI 重启后也能恢复）。
         sendTouchLogVisibilityBroadcast(isTouchLogButtonVisible());
         if (page == PAGE_PERMISSION) {
@@ -168,6 +187,26 @@ public class MainActivity extends Activity {
         } else {
             renderPage();
         }
+    }
+
+    @Override
+    public void onConfigurationChanged(Configuration newConfig) {
+        super.onConfigurationChanged(newConfig);
+        lastConfigChangeAt = SystemClock.uptimeMillis();
+    }
+
+    @Override
+    public void onWindowFocusChanged(boolean hasFocus) {
+        super.onWindowFocusChanged(hasFocus);
+        if (hasFocus) maybeShowAppliedMarginToast();
+    }
+
+    /** 手动检测完成并重启 SystemUI 后，用户回到 App 时的一次性成功提示（存 SharedPreferences，不写 JSON）。 */
+    private void maybeShowAppliedMarginToast() {
+        SharedPreferences p = getSharedPreferences("mergeshade_ui", MODE_PRIVATE);
+        if (!p.getBoolean("pending_margin_applied_toast", false)) return;
+        p.edit().remove("pending_margin_applied_toast").apply();
+        Toast.makeText(this, "应用成功，边距修改已锁定", Toast.LENGTH_LONG).show();
     }
 
     private boolean isTouchLogButtonVisible() {
@@ -1099,6 +1138,12 @@ public class MainActivity extends Activity {
             ConfigStore.KEY_LANDSCAPE, ConfigStore.KEY_PORTRAIT,
             ConfigStore.KEY_TOP_LANDSCAPE, ConfigStore.KEY_TOP_PORTRAIT,
             ConfigStore.KEY_LIST_INSET_LANDSCAPE, ConfigStore.KEY_LIST_INSET_PORTRAIT };
+    private static final String[] MARGIN_LANDSCAPE_KEYS = {
+            ConfigStore.KEY_LANDSCAPE, ConfigStore.KEY_TOP_LANDSCAPE,
+            ConfigStore.KEY_LIST_INSET_LANDSCAPE };
+    private static final String[] MARGIN_PORTRAIT_KEYS = {
+            ConfigStore.KEY_PORTRAIT, ConfigStore.KEY_TOP_PORTRAIT,
+            ConfigStore.KEY_LIST_INSET_PORTRAIT };
 
     private boolean marginsComplete(JSONObject cfg) {
         for (String k : MARGIN_KEYS) {
@@ -1147,21 +1192,30 @@ public class MainActivity extends Activity {
         return Math.max(1, Math.round(shortSide * 0.75f));
     }
 
+    /** 一个方向一行：左边距 / 上边距 / 列表顶部缩进三个数字框并排。 */
     private void addMarginEditors(LinearLayout card, JSONObject cfg, String direction,
-                                  String keyLeft, String keyTop, String keyListInset) {
-        TextView dir = UiKit.tv(this, direction, 13f, UiKit.SUB, true);
-        dir.setPadding(0, UiKit.dp(this, 12), 0, UiKit.dp(this, 2));
-        card.addView(dir);
-        addMarginField(card, "左边距", keyLeft, cfg);
-        addMarginField(card, "上边距", keyTop, cfg);
-        addMarginField(card, "列表顶部缩进", keyListInset, cfg);
+                                  String keyLeft, String keyTop, String keyListInset,
+                                  List<EditText> inputs, EditText[] group) {
+        LinearLayout row = UiKit.hbox(this);
+        row.setPadding(0, UiKit.dp(this, 9), 0, UiKit.dp(this, 9));
+        TextView dir = UiKit.tv(this, direction, 14f, UiKit.SUB, true);
+        row.addView(dir, new LinearLayout.LayoutParams(
+                UiKit.dp(this, 46), ViewGroup.LayoutParams.WRAP_CONTENT));
+        addMarginField(row, "左边距", keyLeft, cfg, inputs, group, 0);
+        addMarginField(row, "上边距", keyTop, cfg, inputs, group, 1);
+        addMarginField(row, "列表顶部缩进", keyListInset, cfg, inputs, group, 2);
+        card.addView(row, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
     }
 
-    private void addMarginField(LinearLayout card, String label, String key, JSONObject cfg) {
+    /** 三个并排格中的一格：上面标签，下面数字框。 */
+    private void addMarginField(LinearLayout row, String label, String key, JSONObject cfg,
+                                List<EditText> inputs, EditText[] group, int groupIndex) {
         int value = cfg.optInt(key, -1);
         int max = marginMaxFor(key);
         int min = isListInsetKey(key) ? 0 : 1;
-        TextView t = UiKit.tv(this, label + " (" + min + "–" + max + " px)", 15f, UiKit.TEXT, true);
+        TextView t = UiKit.tv(this, label + " (" + min + "–" + max + " px)", 12f, UiKit.SUB, true);
+        t.setSingleLine(false);
         EditText input = new EditText(this);
         input.setText(value >= min ? String.valueOf(value) : "");
         input.setHint("--");
@@ -1187,15 +1241,154 @@ public class MainActivity extends Activity {
         input.setOnFocusChangeListener((v, hasFocus) -> {
             if (!hasFocus) commitMarginField((EditText) v, key);
         });
-        LinearLayout row = UiKit.hbox(this);
-        row.setPadding(0, UiKit.dp(this, 7), 0, UiKit.dp(this, 7));
-        row.addView(t, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-        LinearLayout.LayoutParams ilp = new LinearLayout.LayoutParams(
-                UiKit.dp(this, 104), UiKit.dp(this, 42));
-        ilp.leftMargin = UiKit.dp(this, 12);
-        row.addView(input, ilp);
-        card.addView(row, new LinearLayout.LayoutParams(
+        LinearLayout col = UiKit.vbox(this);
+        col.addView(t, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        LinearLayout.LayoutParams ilp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, UiKit.dp(this, 42));
+        ilp.topMargin = UiKit.dp(this, 5);
+        col.addView(input, ilp);
+        LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        if (row.getChildCount() > 1) clp.leftMargin = UiKit.dp(this, 12);
+        row.addView(col, clp);
+        if (inputs != null) inputs.add(input);
+        if (group != null && groupIndex >= 0 && groupIndex < group.length) group[groupIndex] = input;
+    }
+
+    /** 边距锁定：数字框灰显禁改，手动检测 / 重新运行引导两行也灰显禁点。 */
+    private void applyMarginLock(boolean locked, List<EditText> inputs, List<View> actionRows) {
+        for (int i = 0; i < inputs.size(); i++) {
+            EditText input = inputs.get(i);
+            if (locked && input.isFocused()) input.clearFocus();
+            input.setEnabled(!locked);
+            input.setFocusable(!locked);
+            input.setFocusableInTouchMode(!locked);
+            input.setAlpha(locked ? 0.38f : 1f);
+        }
+        for (int i = 0; i < actionRows.size(); i++) {
+            View row = actionRows.get(i);
+            row.setEnabled(!locked);
+            row.setClickable(!locked);
+            row.setFocusable(!locked);
+            row.setAlpha(locked ? 0.38f : 1f);
+        }
+    }
+
+    /**
+     * 与检测进度同步：未测出的方向清空三格并显示绿色呼吸边框，已经测出的方向填入配置值并停止呼吸。
+     * 页面重建（onResume/renderPage）时也按当前检测状态重建，不会因为界面刷新丢失呼吸状态。
+     */
+    private void syncMarginDetectUi(JSONObject cfg) {
+        if (marginLandscapeBreath != null) {
+            marginLandscapeBreath.cancel();
+            marginLandscapeBreath = null;
+        }
+        if (marginPortraitBreath != null) {
+            marginPortraitBreath.cancel();
+            marginPortraitBreath = null;
+        }
+        restoreMarginBoxBackground(marginLandscapeFields);
+        restoreMarginBoxBackground(marginPortraitFields);
+        if (!marginDetectRunning) return;
+        if (marginDetectLandscapeDone) {
+            fillMarginDirectionFromConfig(marginLandscapeFields, MARGIN_LANDSCAPE_KEYS);
+        } else {
+            clearMarginFields(marginLandscapeFields);
+            marginLandscapeBreath = startMarginBreath(marginLandscapeFields);
+        }
+        if (marginDetectPortraitDone) {
+            fillMarginDirectionFromConfig(marginPortraitFields, MARGIN_PORTRAIT_KEYS);
+        } else {
+            clearMarginFields(marginPortraitFields);
+            marginPortraitBreath = startMarginBreath(marginPortraitFields);
+        }
+        // 检测期间不许改数字框（否则失焦校验会把清空的值又填回去），按钮也不可重复触发。
+        for (int i = 0; i < marginInputs.size(); i++) {
+            EditText input = marginInputs.get(i);
+            input.setEnabled(false);
+            input.setFocusable(false);
+            input.setFocusableInTouchMode(false);
+        }
+        for (int i = 0; i < marginLockedActionRows.size(); i++) {
+            View row = marginLockedActionRows.get(i);
+            row.setEnabled(false);
+            row.setClickable(false);
+            row.setFocusable(false);
+        }
+    }
+
+    private void clearMarginFields(EditText[] fields) {
+        for (int i = 0; i < fields.length; i++) {
+            if (fields[i] != null) fields[i].setText("");
+        }
+    }
+
+    private void fillMarginDirectionFromConfig(EditText[] fields, String[] keys) {
+        JSONObject c = ConfigStore.load(this);
+        for (int i = 0; i < fields.length && i < keys.length; i++) {
+            if (fields[i] == null) continue;
+            int v = c.optInt(keys[i], -1);
+            int min = isListInsetKey(keys[i]) ? 0 : 1;
+            fields[i].setText(v >= min ? String.valueOf(v) : "");
+        }
+    }
+
+    private void restoreMarginBoxBackground(EditText[] fields) {
+        for (int i = 0; i < fields.length; i++) {
+            if (fields[i] != null) {
+                fields[i].setBackground(UiKit.roundStroke(
+                        UiKit.CARD_ELEV, UiKit.DIVIDER, 1f, 12f, this));
+            }
+        }
+    }
+
+    /** 绿色渐变呼吸框：在深色输入框背景上用绿色描边做往复明暗呼吸。 */
+    private ValueAnimator startMarginBreath(EditText[] fields) {
+        final int green = 0xFF35D27D;
+        final List<GradientDrawable> drawables = new ArrayList<>();
+        for (int i = 0; i < fields.length; i++) {
+            EditText input = fields[i];
+            if (input == null) continue;
+            GradientDrawable d = UiKit.roundStroke(UiKit.CARD_ELEV,
+                    UiKit.alpha(green, 0.22f), 2.4f, 12f, this);
+            input.setBackground(d);
+            drawables.add(d);
+        }
+        ValueAnimator anim = ValueAnimator.ofArgb(UiKit.alpha(green, 0.22f), green);
+        anim.setDuration(850L);
+        anim.setRepeatMode(ValueAnimator.REVERSE);
+        anim.setRepeatCount(ValueAnimator.INFINITE);
+        final int stroke = Math.max(2, UiKit.dp(this, 2.4f));
+        anim.addUpdateListener(a -> {
+            int color = (Integer) a.getAnimatedValue();
+            for (int i = 0; i < drawables.size(); i++) drawables.get(i).setStroke(stroke, color);
+        });
+        anim.start();
+        return anim;
+    }
+
+    /**
+     * 通知中心可回复通知的发送按钮：31.33dp 蓝色圆 + 居中的原生同形白色箭头（已顺时针转 90°）。
+     * 外层用固定尺寸容器，避免 UiKit.row 以 WRAP_CONTENT 覆盖 ImageView 的尺寸后把圆压成窄椭圆。
+     */
+    private View makeReplySendButton(String description) {
+        int size = UiKit.dp(this, 31.33f);
+        FrameLayout holder = new FrameLayout(this);
+        ImageView button = new ImageView(this);
+        button.setImageResource(R.drawable.ic_notification_reply_send);
+        GradientDrawable bg = new GradientDrawable();
+        bg.setShape(GradientDrawable.OVAL);
+        bg.setColor(0xFF0D84FF);
+        button.setBackground(bg);
+        // CENTER（不缩放）：箭头保持原生 10.67×12.67dp（旋转后 12.67×10.67dp）大小，不随 31.33dp 圆放大。
+        button.setScaleType(ImageView.ScaleType.CENTER);
+        button.setPadding(0, 0, 0, 0);
+        button.setContentDescription(description);
+        button.setClickable(false);
+        button.setFocusable(false);
+        holder.addView(button, new FrameLayout.LayoutParams(size, size));
+        return holder;
     }
 
     /** 数字框失焦时校验并保存；非法值恢复原值。空值也视为非法，不写配置。 */
@@ -1235,6 +1428,8 @@ public class MainActivity extends Activity {
                     input.setText(old >= min ? String.valueOf(old) : "");
                     return;
                 }
+                // 用户手动改边距＝接管校准：取消还挂着的检测请求，避免之后的展开又把它改回去。
+                cancelPendingDetectRequest();
             } catch (Throwable t) {
                 Toast.makeText(this, "保存失败：" + t.getMessage(), Toast.LENGTH_SHORT).show();
                 input.setText(old >= min ? String.valueOf(old) : "");
@@ -1268,7 +1463,8 @@ public class MainActivity extends Activity {
             boolean landToast = false;
             boolean portToast = false;
             try {
-                for (int i = 0; i < 200; i++) {
+                // 最多等 3 分钟：横竖屏切换、等面板展开可能超过原来的 60 秒，超时太短会中途放弃检测。
+                for (int i = 0; i < 600; i++) {
                     Thread.sleep(300);
                     JSONObject c = ConfigStore.load(MainActivity.this);
                     if (!landToast && c.optLong(ConfigStore.KEY_MARGIN_LANDSCAPE_AT, 0L) >= detectStartAt) {
@@ -1295,13 +1491,10 @@ public class MainActivity extends Activity {
                     detectionRestartScheduled = true;
                     autoStatus = "检测完成，边距已保存；3s 后重启 SystemUI…";
                     if (page == PAGE_GUIDE) buildGuidePage();
-                    handler.postDelayed(() -> Toast.makeText(MainActivity.this,
-                            "检测完成，3s 后重启 SystemUI", Toast.LENGTH_SHORT).show(), 700);
-                    handler.postDelayed(() -> {
-                        detectionRestartScheduled = false;
-                        sendSystemUiRestartBroadcast();
-                    }, 3000);
+                    scheduleDetectCompleteRestart(false);
                 } else {
+                    // 超时后必须撤回请求；否则残留的 detect_requested 会在以后某次展开时突然重新检测并改掉手填的值。
+                    cancelPendingDetectRequest();
                     autoStatus = "等待超时，请点击「开始检测边距」后按提示完成横屏、竖屏各一次展开。";
                     if (page == PAGE_GUIDE) buildGuidePage();
                     Toast.makeText(MainActivity.this, autoStatus, Toast.LENGTH_SHORT).show();
@@ -1348,6 +1541,7 @@ public class MainActivity extends Activity {
             }
             cfg.put(ConfigStore.KEY_DETECT_REQUESTED, false);
             ConfigStore.save(this, cfg);
+            cancelPendingDetectRequest();
             autoStatus = "已导入配置文件：" + uri.getLastPathSegment();
             if (page == PAGE_GUIDE) buildGuidePage();
             else if (page == PAGE_MAIN) buildMainPage();
@@ -1382,21 +1576,46 @@ public class MainActivity extends Activity {
         // ---- 控制中心与边距
         content.addView(UiKit.sectionLabel(this, "控制中心与边距"));
         LinearLayout marginCard = UiKit.card(this);
+        marginInputs.clear();
+        marginLockedActionRows.clear();
+        final HyperSwitch lockSw = new HyperSwitch(this);
+        marginLockSwitch = lockSw;
+        lockSw.setChecked(marginLocked);
+        lockSw.setOnCheckedChangeListener(checked -> {
+            marginLocked = checked;
+            applyMarginLock(checked, marginInputs, marginLockedActionRows);
+            // 检测进行中即使关掉锁定，也不能放开输入框/两个入口，直到检测结束。
+            if (marginDetectRunning) syncMarginDetectUi(ConfigStore.load(this));
+        });
+        LinearLayout lockRow = UiKit.row(this, null, "锁定边距修改项",
+                "防止因误触导致边距修改", lockSw, false);
+        marginCard.addView(lockRow, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        UiKit.addDivider(marginCard, this);
+        marginLandscapeFields = new EditText[3];
+        marginPortraitFields = new EditText[3];
         addMarginEditors(marginCard, cfg, "横屏", ConfigStore.KEY_LANDSCAPE,
-                ConfigStore.KEY_TOP_LANDSCAPE, ConfigStore.KEY_LIST_INSET_LANDSCAPE);
+                ConfigStore.KEY_TOP_LANDSCAPE, ConfigStore.KEY_LIST_INSET_LANDSCAPE,
+                marginInputs, marginLandscapeFields);
+        UiKit.addDivider(marginCard, this);
         addMarginEditors(marginCard, cfg, "竖屏", ConfigStore.KEY_PORTRAIT,
-                ConfigStore.KEY_TOP_PORTRAIT, ConfigStore.KEY_LIST_INSET_PORTRAIT);
+                ConfigStore.KEY_TOP_PORTRAIT, ConfigStore.KEY_LIST_INSET_PORTRAIT,
+                marginInputs, marginPortraitFields);
 
-        TextView manualTrail = UiKit.tv(this, "开始", 14f, UiKit.SUB, true);
-        LinearLayout manualRow = UiKit.row(this, null, "手动检测边距",
+        View manualTrail = makeReplySendButton("运行检测程序");
+        LinearLayout manualRow = UiKit.row(this, null, "运行检测程序",
                 "在横屏、竖屏各展开一次控制中心，测量六项边距并重启 SystemUI", manualTrail, true);
-        manualRow.setOnClickListener(v -> startManualDetect());
+        manualRow.setOnClickListener(v -> {
+            if (marginLocked) return;
+            startManualDetect();
+        });
         marginCard.addView(manualRow);
 
-        TextView guideTrail = UiKit.tv(this, "进入", 14f, UiKit.SUB, true);
+        View guideTrail = makeReplySendButton("重新运行引导");
         LinearLayout guideRow = UiKit.row(this, null, "重新运行引导",
                 "权限检测 → 获取边距 → 开始使用", guideTrail, true);
         guideRow.setOnClickListener(v -> {
+            if (marginLocked) return;
             try {
                 JSONObject c = ConfigStore.load(this);
                 c.put(ConfigStore.KEY_GUIDE_COMPLETED, false);
@@ -1410,6 +1629,10 @@ public class MainActivity extends Activity {
             runPermissionChecks();
         });
         marginCard.addView(guideRow);
+        marginLockedActionRows.add(manualRow);
+        marginLockedActionRows.add(guideRow);
+        applyMarginLock(marginLocked, marginInputs, marginLockedActionRows);
+        syncMarginDetectUi(cfg);
         content.addView(marginCard);
 
         // ---- 交互与外观
@@ -1510,11 +1733,17 @@ public class MainActivity extends Activity {
 
     private void addSwitchRow(LinearLayout card, String title, String subtitle, String key,
                               boolean defaultValue) {
-        addSwitchRow(card, title, subtitle, key, defaultValue, true);
+        addSwitchRow(card, title, subtitle, key, defaultValue, true, null);
     }
 
     private void addSwitchRow(LinearLayout card, String title, String subtitle, String key,
                               boolean defaultValue, boolean enabled) {
+        addSwitchRow(card, title, subtitle, key, defaultValue, enabled, null);
+    }
+
+    private void addSwitchRow(LinearLayout card, String title, String subtitle, String key,
+                              boolean defaultValue, boolean enabled,
+                              HyperSwitch.OnCheckedChangeListener afterChange) {
         JSONObject cfg = ConfigStore.load(this);
         HyperSwitch sw = new HyperSwitch(this);
         String shownTitle = title;
@@ -1531,6 +1760,7 @@ public class MainActivity extends Activity {
                     ConfigStore.save(this, c);
                 } catch (Throwable ignored) {
                 }
+                if (afterChange != null) afterChange.onCheckedChanged(checked);
             });
         }
         LinearLayout row = UiKit.row(this, null, shownTitle, subtitle, sw, false);
@@ -1636,8 +1866,9 @@ public class MainActivity extends Activity {
         seg.setPadding(UiKit.dp(this, 4), UiKit.dp(this, 4), UiKit.dp(this, 4), UiKit.dp(this, 4));
         final int[] modes = {
                 ConfigStore.MEDIA_STYLE_MIUI, ConfigStore.MEDIA_STYLE_ANDROID,
-                ConfigStore.MEDIA_STYLE_MINIMAL, ConfigStore.MEDIA_STYLE_NONE };
-        final String[] labels = { "小米原生", "安卓原生", "基本功能", "无元素" };
+                ConfigStore.MEDIA_STYLE_MINIMAL, ConfigStore.MEDIA_STYLE_TEMPLATE,
+                ConfigStore.MEDIA_STYLE_NONE };
+        final String[] labels = { "小米原生", "安卓原生", "基本功能", "AOSP 2025", "无元素" };
         final int current = ConfigStore.normalizeMediaStyle(
                 cfg.optInt(ConfigStore.KEY_MEDIA_CONTROL_STYLE, ConfigStore.MEDIA_STYLE_MINIMAL));
         final TextView[] opts = new TextView[modes.length];
@@ -1791,6 +2022,28 @@ public class MainActivity extends Activity {
         }
     }
 
+    /**
+     * 取消尚未完成的边距检测：清掉配置里的请求标记，并通知 SystemUI 立刻停止等待。
+     * 检测请求超时或用户改为手动填值时都要调用，否则这个一直为 true 的标记会在之后某次
+     * 展开控制中心时重新启动测量，把用户已经手动设好的边距改掉。
+     */
+    private void cancelPendingDetectRequest() {
+        try {
+            JSONObject cfg = ConfigStore.load(this);
+            if (cfg.optBoolean(ConfigStore.KEY_DETECT_REQUESTED, false)) {
+                cfg.put(ConfigStore.KEY_DETECT_REQUESTED, false);
+                ConfigStore.save(this, cfg);
+            }
+        } catch (Throwable ignored) {
+        }
+        try {
+            Intent i = new Intent(ConfigBridge.ACTION_CANCEL_DETECT);
+            i.setPackage("com.android.systemui");
+            sendBroadcast(i);
+        } catch (Throwable ignored) {
+        }
+    }
+
     private void sendSystemUiRestartBroadcast() {
         try {
             Intent i = new Intent(ConfigBridge.ACTION_RESTART_SYSTEMUI);
@@ -1801,7 +2054,11 @@ public class MainActivity extends Activity {
     }
 
     private void startManualDetect() {
+        if (marginDetectRunning || detectionRestartScheduled) return;
         final long detectStartAt = System.currentTimeMillis();
+        marginDetectRunning = true;
+        marginDetectLandscapeDone = false;
+        marginDetectPortraitDone = false;
         try {
             JSONObject cfg = ConfigStore.load(this);
             // 同自动检测：保留旧边距，只写检测请求。
@@ -1811,26 +2068,33 @@ public class MainActivity extends Activity {
             i.setPackage("com.android.systemui");
             sendBroadcast(i);
             Toast.makeText(this, "已开始检测：请在横屏、竖屏各展开一次控制中心", Toast.LENGTH_LONG).show();
+            // 未测出的方向清空三格并开始绿色呼吸框，测出后逐方向填入并停止。
             buildMainPage();
             new Thread(() -> {
                 boolean ok = false;
-                boolean landToast = false;
-                boolean portToast = false;
+                boolean landDone = false;
+                boolean portDone = false;
                 try {
-                    for (int n = 0; n < 200; n++) {
+                    for (int n = 0; n < 600; n++) {
                         Thread.sleep(300);
                         JSONObject c = ConfigStore.load(MainActivity.this);
-                        if (!landToast && c.optLong(ConfigStore.KEY_MARGIN_LANDSCAPE_AT, 0L) >= detectStartAt) {
-                            landToast = true;
-                            runOnUiThread(() -> Toast.makeText(MainActivity.this,
-                                    "横屏边距识别成功", Toast.LENGTH_SHORT).show());
+                        if (!landDone && c.optLong(ConfigStore.KEY_MARGIN_LANDSCAPE_AT, 0L) >= detectStartAt) {
+                            landDone = true;
+                            runOnUiThread(() -> {
+                                marginDetectLandscapeDone = true;
+                                syncMarginDetectUi(ConfigStore.load(MainActivity.this));
+                                Toast.makeText(MainActivity.this, "横屏边距识别成功", Toast.LENGTH_SHORT).show();
+                            });
                         }
-                        if (!portToast && c.optLong(ConfigStore.KEY_MARGIN_PORTRAIT_AT, 0L) >= detectStartAt) {
-                            portToast = true;
-                            runOnUiThread(() -> Toast.makeText(MainActivity.this,
-                                    "竖屏边距识别成功", Toast.LENGTH_SHORT).show());
+                        if (!portDone && c.optLong(ConfigStore.KEY_MARGIN_PORTRAIT_AT, 0L) >= detectStartAt) {
+                            portDone = true;
+                            runOnUiThread(() -> {
+                                marginDetectPortraitDone = true;
+                                syncMarginDetectUi(ConfigStore.load(MainActivity.this));
+                                Toast.makeText(MainActivity.this, "竖屏边距识别成功", Toast.LENGTH_SHORT).show();
+                            });
                         }
-                        if (marginsComplete(c) && landToast && portToast) {
+                        if (marginsComplete(c) && landDone && portDone) {
                             ok = true;
                             break;
                         }
@@ -1839,16 +2103,71 @@ public class MainActivity extends Activity {
                 }
                 if (ok) {
                     runOnUiThread(() -> {
-                        handler.postDelayed(() -> Toast.makeText(MainActivity.this,
-                                "检测完成，3s 后重启 SystemUI", Toast.LENGTH_SHORT).show(), 700);
-                        handler.postDelayed(() -> {
-                            sendSystemUiRestartBroadcast();
-                        }, 3000);
+                        marginDetectRunning = false;
+                        detectionRestartScheduled = true;
+                        // 应用新边距后重新锁定，和成功提示“边距修改已锁定”一致；下次打开 App 仍默认锁定。
+                        marginLocked = true;
+                        if (marginLockSwitch != null) marginLockSwitch.setChecked(true);
+                        applyMarginLock(true, marginInputs, marginLockedActionRows);
+                        syncMarginDetectUi(ConfigStore.load(MainActivity.this));
+                        scheduleDetectCompleteRestart(true);
+                    });
+                } else {
+                    // 同自动检测：超时后撤回请求，避免残留的待检测状态之后突然生效。
+                    runOnUiThread(() -> {
+                        marginDetectRunning = false;
+                        cancelPendingDetectRequest();
+                        buildMainPage();
                     });
                 }
             }, "mergeshade-manual-wait").start();
-        } catch (Throwable ignored) {
+        } catch (Throwable t) {
+            marginDetectRunning = false;
+            buildMainPage();
         }
+    }
+
+    /**
+     * 检测完成后的最后一个 toast 与重启时序：先等 3 秒避开上一条“识别成功”toast，
+     * 再显示“检测完成，3s 后重启 SystemUI”；从它真正显示（onShown）起再等 3 秒才重启。
+     * 这样不会出现 toast 被前一条挤着排队、显示不到一秒就被重启的情况。
+     */
+    private void scheduleDetectCompleteRestart(final boolean manual) {
+        handler.postDelayed(() -> {
+            final Toast t = Toast.makeText(this,
+                    "检测完成，3s 后重启 SystemUI", Toast.LENGTH_SHORT);
+            if (Build.VERSION.SDK_INT >= 30) {
+                t.addCallback(new Toast.Callback() {
+                    @Override
+                    public void onToastShown() {
+                        handler.postDelayed(() -> finishDetectRestart(manual), 3000);
+                    }
+                });
+            }
+            t.show();
+            if (Build.VERSION.SDK_INT < 30) {
+                handler.postDelayed(() -> finishDetectRestart(manual), 3000);
+            }
+        }, 3000);
+    }
+
+    private void finishDetectRestart(boolean manual) {
+        // 旋转动画/横竖屏切换期间不要杀 SystemUI：曾在旋转刚开始 0.3 秒时被我们重启，
+        // 系统模糊用的截图停留在旋转中间态，表现为模糊背景整体歪斜。等旋转后静置 1.5 秒再重启。
+        long now = SystemClock.uptimeMillis();
+        if (lastConfigChangeAt != 0 && now - lastConfigChangeAt < 1500L) {
+            android.util.Log.i("MergeShade", "defer SystemUI restart: rotation settling, "
+                    + (now - lastConfigChangeAt) + "ms since config change");
+            handler.postDelayed(() -> finishDetectRestart(manual), 300L);
+            return;
+        }
+        if (manual) {
+            // 重启 SystemUI 后用户解锁回到 App 时显示一次成功 toast；SharedPreferences，不写用户 JSON。
+            getSharedPreferences("mergeshade_ui", MODE_PRIVATE).edit()
+                    .putBoolean("pending_margin_applied_toast", true).commit();
+        }
+        detectionRestartScheduled = false;
+        sendSystemUiRestartBroadcast();
     }
 
     private void restartSystemUi() {
