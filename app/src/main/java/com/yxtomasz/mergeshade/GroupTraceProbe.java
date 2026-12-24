@@ -83,6 +83,9 @@ final class GroupTraceProbe {
         focusView = row instanceof View ? (View) row : null;
         awaitingManagerEvent = true;
         log("k=MANAGER expanded=" + expanded + " view=" + viewTag(focusView));
+        // Capture the fully collapsed header and every single-line preview
+        // before the native manager updates its state.
+        if (focusView != null) sampleFrame(0);
     }
 
     /** Entry of StackStateAnimatorInjector.startAnimationForEvents. */
@@ -200,14 +203,20 @@ final class GroupTraceProbe {
 
     static void onTransformFrom(Object ownState, Object otherState, float amount) {
         if (!active()) return;
-        log("k=TXFROM amount=" + amount + " own=" + viewTag(field(ownState, "mTransformedView"))
-                + " other=" + viewTag(field(otherState, "mTransformedView")));
+        Object own = field(ownState, "mTransformedView");
+        Object other = field(otherState, "mTransformedView");
+        log("k=TXFROM amount=" + amount + " own=" + viewTag(own)
+                + " other=" + viewTag(other)
+                + " ownChain=" + viewChain(own) + " otherChain=" + viewChain(other));
     }
 
     static void onTransformTo(Object ownState, Object otherState, float amount, Object result) {
         if (!active()) return;
-        log("k=TXTO amount=" + amount + " own=" + viewTag(field(ownState, "mTransformedView"))
-                + " other=" + viewTag(field(otherState, "mTransformedView"))
+        Object own = field(ownState, "mTransformedView");
+        Object other = field(otherState, "mTransformedView");
+        log("k=TXTO amount=" + amount + " own=" + viewTag(own)
+                + " other=" + viewTag(other)
+                + " ownChain=" + viewChain(own) + " otherChain=" + viewChain(other)
                 + " result=" + result);
     }
 
@@ -220,7 +229,7 @@ final class GroupTraceProbe {
         if (container == null) return;
         Object containerInjector = field(container, "mInjector");
         Object header = field(containerInjector, "mMiuiGroupHeader");
-        if (header instanceof View) sampleHeader("header", (View) header);
+        if (header instanceof View) sampleHeader("header", (View) header, container);
         Object attached = invokeNoArg(container, "getAttachedChildren");
         if (!(attached instanceof List)) return;
         List<?> children = (List<?>) attached;
@@ -257,6 +266,7 @@ final class GroupTraceProbe {
             appendGeometry(s, cv, "cv");
             s.append(" vt=").append(intField(cv, "mVisibleType", -1))
                     .append(" tv=").append(intField(cv, "mTransformationStartVisibleType", -2));
+            logPreviewState(slot, cv);
         }
         if (root) {
             Object container = invokeNoArg(view, "getChildrenContainer");
@@ -269,11 +279,89 @@ final class GroupTraceProbe {
         log(s.toString());
     }
 
-    private static void sampleHeader(String slot, View header) {
-        StringBuilder s = new StringBuilder(150);
+    private static void sampleHeader(String slot, View header, Object container) {
+        StringBuilder s = new StringBuilder(340);
         s.append("k=HEADER slot=").append(slot).append(" view=").append(viewTag(header));
         appendGeometry(s, header, "h");
+        s.append(" top=").append(header.getTop()).append(" left=").append(header.getLeft())
+                .append(" w=").append(header.getWidth())
+                .append(" tx=").append(header.getTranslationX())
+                .append(" tz=").append(header.getTranslationZ());
+        s.append(" stacking=").append(floatField(header, "stackingDistance"));
+        Object containerInjector = field(container, "mInjector");
+        Object headerState = field(containerInjector, "mGroupHeaderViewState");
+        s.append(" state=").append(stateString(headerState));
+        s.append(" childrenExpanded=").append(boolInt(field(container, "mChildrenExpanded")))
+                .append(" curTrans=").append(intField(container, "mCurrentHeaderTranslation", -1))
+                .append(" visAmt=").append(floatField(container, "mHeaderVisibleAmount"));
         log(s.toString());
+    }
+
+    /**
+     * Compact-preview state read from NotificationContentView. This separates
+     * the single-line HybridNotificationView from contracted/expanded wrappers
+     * and records actual geometry/visibility rather than guessing from pixels.
+     */
+    private static void logPreviewState(String slot, Object content) {
+        if (!(content instanceof View)) return;
+        View cv = (View) content;
+        StringBuilder s = new StringBuilder(420);
+        s.append("k=PREVIEW slot=").append(slot).append(" cv=").append(viewTag(cv));
+        s.append(" vt=").append(intField(content, "mVisibleType", -1))
+                .append(" tv=").append(intField(content, "mTransformationStartVisibleType", -2))
+                .append(" avt=").append(intField(content, "mAnimationStartVisibleType", -2))
+                .append(" user=").append(boolInt(field(content, "mUserExpanding")))
+                .append(" child=").append(boolInt(field(content, "mIsChildInGroup")))
+                .append(" ch=").append(intField(content, "mContentHeight", -1))
+                .append(" ach=").append(intField(content, "mContentHeightAtAnimationStart", -1));
+        appendViewStateSummary(s, "sl", field(content, "mSingleLineView"));
+        appendViewStateSummary(s, "ct", field(content, "mContractedChild"));
+        appendViewStateSummary(s, "ex", field(content, "mExpandedChild"));
+        appendViewStateSummary(s, "hu", field(content, "mHeadsUpChild"));
+        Object shown = field(content, "mShownWrapper");
+        if (shown != null) s.append(" wrapper=").append(simpleName(shown));
+        log(s.toString());
+    }
+
+    private static void appendViewStateSummary(StringBuilder s, String prefix, Object value) {
+        if (!(value instanceof View)) return;
+        View v = (View) value;
+        s.append(' ').append(prefix).append('=').append(viewTag(v))
+                .append(":vis=").append(v.getVisibility())
+                .append(",a=").append(v.getAlpha())
+                .append(",ty=").append(v.getTranslationY())
+                .append(",sx=").append(v.getScaleX())
+                .append(",sy=").append(v.getScaleY())
+                .append(",t=").append(v.getTop())
+                .append(",l=").append(v.getLeft())
+                .append(",w=").append(v.getWidth())
+                .append(",h=").append(v.getHeight())
+                .append(",mh=").append(v.getMeasuredHeight());
+        if (simpleName(v).contains("Hybrid")) {
+            appendPreviewTextView(s, "ttl", field(v, "mTitleView"));
+            appendPreviewTextView(s, "txt", field(v, "mTextView"));
+            if (simpleName(v).contains("Conversation")) {
+                appendPreviewTextView(s, "sender", field(v, "mConversationSenderName"));
+                appendPreviewTextView(s, "icon", field(v, "mConversationIconView"));
+                appendPreviewTextView(s, "pile", field(v, "mConversationFacePile"));
+            }
+        }
+    }
+
+    private static void appendPreviewTextView(StringBuilder s, String prefix, Object value) {
+        if (!(value instanceof View)) return;
+        View v = (View) value;
+        s.append(' ').append(prefix).append('=').append(viewTag(v))
+                .append(":vis=").append(v.getVisibility())
+                .append(",a=").append(v.getAlpha())
+                .append(",ty=").append(v.getTranslationY())
+                .append(",sx=").append(v.getScaleX())
+                .append(",sy=").append(v.getScaleY())
+                .append(",t=").append(v.getTop())
+                .append(",l=").append(v.getLeft())
+                .append(",w=").append(v.getWidth())
+                .append(",h=").append(v.getHeight())
+                .append(",mh=").append(v.getMeasuredHeight());
     }
 
     private static void appendGeometry(StringBuilder s, View view, String prefix) {
@@ -416,6 +504,19 @@ final class GroupTraceProbe {
         if (!(value instanceof View)) return value == null ? "null" : simpleName(value);
         View v = (View) value;
         return simpleName(v) + "@" + Integer.toHexString(System.identityHashCode(v));
+    }
+
+    /** Short view ancestry used to identify which preview/wrapper owns a TransformState. */
+    private static String viewChain(Object value) {
+        StringBuilder chain = new StringBuilder();
+        Object current = value;
+        for (int depth = 0; depth < 5 && current instanceof View; depth++) {
+            if (chain.length() > 0) chain.append('<');
+            chain.append(viewTag(current));
+            Object parent = ((View) current).getParent();
+            current = parent instanceof View ? parent : null;
+        }
+        return chain.length() == 0 ? "none" : chain.toString();
     }
 
     private static String simpleName(Object value) {
