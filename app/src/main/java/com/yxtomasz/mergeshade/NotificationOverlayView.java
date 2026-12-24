@@ -998,16 +998,9 @@ public final class NotificationOverlayView extends FrameLayout {
             }
 
             @Override public View createMinimalMediaBody(DataStore.Item item) {
-                // Reuse the old minimal layout's inner content, but let the
-                // TreeRow container own background/rounding/touch.
-                View body = createMinimalMediaCard(item);
-                if (body == null) return null;
-                rowTouchMap.remove(body);
-                body.setOnTouchListener(null);
-                body.setBackground(null);
-                body.setClickable(false);
-                body.setFocusable(false);
-                return body;
+                // The new card owns background/rounding/touch; this class only
+                // lays out the minimal media content.
+                return buildMinimalMediaContentView(item);
             }
 
             @Override public int style() { return mediaControlStyle; }
@@ -4041,7 +4034,7 @@ public final class NotificationOverlayView extends FrameLayout {
         String raw = actionTitle(ai).toLowerCase(Locale.ROOT);
         String t = raw.replaceAll("\\s+", "");
         if (t.equals("上一首") || t.equals("上一曲") || t.equals("上一首歌曲")
-                || t.equals("previous") || t.equals("prev") || t.equals("previoustrack")
+                || t.equals("previous") || t.equals("prev") || t.equals("pre") || t.equals("previoustrack")
                 || t.equals("skipprevious") || t.equals("skiptoprevious")) {
             return MEDIA_ROLE_PREVIOUS;
         }
@@ -4051,7 +4044,8 @@ public final class NotificationOverlayView extends FrameLayout {
         }
         if (t.equals("播放") || t.equals("暂停") || t.equals("播放音乐") || t.equals("暂停音乐")
                 || t.equals("播放/暂停") || t.equals("暂停/播放") || t.equals("play") || t.equals("pause")
-                || t.equals("play/pause") || t.equals("pause/play") || t.equals("playpause")) {
+                || t.equals("play/pause") || t.equals("pause/play") || t.equals("playpause")
+                || t.equals("toggle")) {
             return MEDIA_ROLE_PLAY_PAUSE;
         }
         return MEDIA_ROLE_CUSTOM;
@@ -4867,63 +4861,21 @@ public final class NotificationOverlayView extends FrameLayout {
 
     /** 最简媒体通知：普通通知的两行布局与高度，无时间、无传输按钮，只保留自定义操作键。 */
     private View createMinimalMediaCard(final DataStore.Item item) {
-        final Context ctx = getContext();
-        final LinearLayout row = new LinearLayout(ctx);
-        row.setOrientation(LinearLayout.HORIZONTAL);
-        row.setGravity(Gravity.CENTER_VERTICAL);
+        final MinimalMediaContentView row = buildMinimalMediaContentView(item);
         row.setBackground(cardBackground());
         row.setClickable(true);
         row.setFocusable(true);
-        row.setClipChildren(false);
-        row.setClipToPadding(false);
-        // 右侧给自定义按键让出更多空间，使两个图标整体左移；上下改为 8dp 配合放大后的按键，行高仍约 64dp。
-        row.setPadding(dp(14), dp(8), dp(18), dp(8));
-
-        row.addView(createLeadingIcon(item), new LinearLayout.LayoutParams(dp(40), dp(40)));
-        LinearLayout texts = new LinearLayout(ctx);
-        texts.setOrientation(LinearLayout.VERTICAL);
-        texts.setPadding(dp(13), 0, 0, 0);
-        TextView title = new TextView(ctx);
-        title.setText(item.title == null ? "" : item.title);
-        title.setTextColor(0xFFFFFFFF);
-        title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f);
-        title.setTypeface(Typeface.DEFAULT_BOLD);
-        title.setSingleLine(true);
-        title.setEllipsize(TextUtils.TruncateAt.END);
-        texts.addView(title, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
-        TextView body = new TextView(ctx);
-        body.setText(item.text == null ? "" : item.text);
-        body.setTextColor(0xE6FFFFFF);
-        body.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14.5f);
-        body.setMaxLines(2);
-        body.setEllipsize(TextUtils.TruncateAt.END);
-        LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        blp.topMargin = dp(2);
-        texts.addView(body, blp);
-        row.addView(texts, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-
-        List<DataStore.Item.ActionInfo> customs = mediaCustomActions(item);
-        if (!customs.isEmpty()) {
-            LinearLayout actions = new LinearLayout(ctx);
-            actions.setOrientation(LinearLayout.HORIZONTAL);
-            actions.setGravity(Gravity.CENTER_VERTICAL);
-            actions.setPadding(dp(4), 0, 0, 0);
-            for (DataStore.Item.ActionInfo ai : customs) {
-                View btn = makeMinimalMediaAction(item, ai);
-                if (btn == null) continue;
-                LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(dp(48), dp(48));
-                if (actions.getChildCount() > 0) lp.leftMargin = dp(4);
-                actions.addView(btn, lp);
-            }
-            if (actions.getChildCount() > 0) row.addView(actions);
-        }
-
         final RowTouch touch = new RowTouch(row, item, true);
         rowTouchMap.put(row, touch);
         row.setOnTouchListener(touch);
         return row;
+    }
+
+    private MinimalMediaContentView buildMinimalMediaContentView(final DataStore.Item item) {
+        MinimalMediaContentView body = new MinimalMediaContentView(getContext());
+        body.bind(item, createLeadingIcon(item), mediaCustomActions(item),
+                ai -> makeMinimalMediaAction(item, ai));
+        return body;
     }
 
     private View makeMinimalMediaAction(final DataStore.Item item, final DataStore.Item.ActionInfo ai) {
