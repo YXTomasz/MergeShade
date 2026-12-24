@@ -884,3 +884,9 @@ P1 本轮部署：Gradle assembleDebug 成功，ADB install -r Success，SystemU
 - **根因与最终路径**：实验列表来源的 `TreeRow` 模态（`NotificationStackHostPort.nativeStateForSourceRow(sourceRow) != null`）不再走独立 `ModalHost`（新 WindowManager 窗口自带 backdrop，叠在已模糊的控制中心窗口上会二次模糊并变暗），改走 `NotificationOverlayView` 同一窗口内的 `ManageLayer + ModalWindowViewPort` 路径；模态卡的 `ModalNotificationRow` 仍保留从源行原生状态克隆、应用 MiGlass 的 `NotificationBackgroundView` 子层。玻璃因此直接复用列表窗口已有的 backdrop，和列表/原生模态是同一套混色。旧列表入口仍走原 `ModalHost`，未改动其路径。
 - 其他随同修正：`ModalNotificationRow.setGlassBackground` 把原生背景子 View 加到 `ModalContentView` 之前；`setActualHeight`/`onLayout` 同步原生背景 actualHeight 与 MiGlass SDF；进入/退出动画期间通过 `MiGlassCardPort.setOutlineAnimating` 设置 `outlineIsAnimating=true`（原生展开参数），结束恢复 false。全屏 `shade_background`、窗口级 `applyContainerViewBlur`/复制 blur 环境等实验调用已从实验列表模态路径移除。
 - **验证**：用户真机确认“玻璃一致，模态功能正常”（PID `19988`）；普通模态、展开组内子模态、菜单、展开/收起、退出均无回归。`:app:testDebugUnitTest`、`:app:assembleDebug` 通过；`../work/round84_*` 保留参数/采样日志证据。
+
+### 第91轮：Android 系统通知 app 图标方形修复
+
+- 设备上 3 条 Android 系统通知（id 62/32/26，BigTextStyle）`miui.appIcon = 0x010805b8 (ic_miui_usb)`；`NotifImageUtil.getCustomAppIcon` 经 `AppIconsManager.getIconStyleDrawable` 出来的应是圆角样式。原生 `MiuiNotificationViewWrapper.handleViews$1` 会无条件执行 `applyAppIconAllowCustom`，覆盖内容绑定阶段已写入的图标。
+- 根因：我们 `NativeViewWrapperLite.fillMissingAppIcon` 在 `appIcon.getDrawable() != null` 时提前 return，导致这三条通知保留了模板/内容绑定阶段的未圆角方形 app_icon，没有像原生 wrapper 那样再用 AppIconsManager 的样式化结果覆盖。
+- 修复：去掉该早退（仍保留 IM `appImIcon` 已有 drawable 时不覆盖），按原生顺序重新 custom → AppIconsManager → item icon → smallIcon 取图。用户真机确认三个 Android 系统通知 app 图标已为圆角矩形，其他通知正常；PID `24015`。`:app:testDebugUnitTest`、`:app:assembleDebug` 通过。

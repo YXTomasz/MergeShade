@@ -101,7 +101,6 @@ final class NativeViewWrapperLite implements TransformableViewLite {
     private void fillMissingAppIcon(DataStore.Item item) {
         if (item == null || appIcon == null) return;
         try {
-            if (appIcon.getDrawable() != null) return;
             if (appImIcon != null && appImIcon.getDrawable() != null) return;
             Drawable icon = nativeCustomAppIcon();
             if (icon == null) icon = appIconsManagerIcon(item);
@@ -116,7 +115,7 @@ final class NativeViewWrapperLite implements TransformableViewLite {
             appIcon.setImageDrawable(icon);
             appIcon.setVisibility(View.VISIBLE);
             if (item.appLabel != null) appIcon.setContentDescription(item.appLabel);
-            android.util.Log.i(TAG, "filled native app icon pkg=" + item.pkg);
+            android.util.Log.i(TAG, "applied native app icon pkg=" + item.pkg);
         } catch (Throwable t) {
             android.util.Log.w(TAG, "fill native app icon failed pkg=" + item.pkg, t);
         }
