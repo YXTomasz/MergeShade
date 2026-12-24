@@ -12,7 +12,8 @@ import java.lang.reflect.Method;
  * interpolators; it never applies an animation or writes notification state.
  */
 final class GroupCurveProbe {
-    private static final boolean ENABLED = true;
+    /** Matrix captured in round69; flip to true only when regenerating the fixture. */
+    private static final boolean ENABLED = false;
     private static boolean ran;
     private static final int[] SAMPLE_T_BITS = new int[17];
 

@@ -112,7 +112,188 @@ public class MergeShadeModule extends XposedModule {
             Log.w(TAG, "status-bar control-center hot-zone hook not available", t);
         }
         installMiGlassProbe(cl);
+        installGroupMotionTraceProbe(cl);
         GroupCurveProbe.runOnce(cl);
+    }
+
+    /**
+     * Temporary read-only research trace. Every callback gates itself on a real
+     * native group animation event; callbacks only observe or log metadata.
+     */
+    private void installGroupMotionTraceProbe(ClassLoader cl) {
+        try {
+            Class<?> entryAdapter = Class.forName(
+                    "com.android.systemui.statusbar.notification.collection.EntryAdapter",
+                    false, cl);
+            Class<?> groupManager = Class.forName(
+                    "com.android.systemui.statusbar.notification.collection.render.GroupExpansionManagerImpl",
+                    false, cl);
+            Method setExpanded = groupManager.getDeclaredMethod("setGroupExpanded",
+                    entryAdapter, boolean.class);
+            hook(setExpanded).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                    .intercept(chain -> {
+                        try {
+                            GroupTraceProbe.onGroupExpansionRequest(chain.getArgs().get(0),
+                                    Boolean.TRUE.equals(chain.getArgs().get(1)));
+                        } catch (Throwable t) { Log.w(TAG, "GT manager hook failed", t); }
+                        return chain.proceed();
+                    });
+
+            Class<?> injector = Class.forName(
+                    "com.android.systemui.statusbar.notification.stack.StackStateAnimatorInjector",
+                    false, cl);
+            Method start = injector.getDeclaredMethod("startAnimationForEvents",
+                    java.util.ArrayList.class, long.class);
+            hook(start).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                    .intercept(chain -> {
+                        try {
+                            GroupTraceProbe.onEvents(chain.getArgs().get(0),
+                                    ((Number) chain.getArgs().get(1)).longValue());
+                        }
+                        catch (Throwable t) { Log.w(TAG, "GT events hook failed", t); }
+                        return chain.proceed();
+                    });
+
+            Class<?> contentView = Class.forName(
+                    "com.android.systemui.statusbar.notification.row.NotificationContentView",
+                    false, cl);
+            Method selectLayout = contentView.getDeclaredMethod("selectLayout",
+                    boolean.class, boolean.class);
+            hook(selectLayout).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                    .intercept(chain -> {
+                        try {
+                            GroupTraceProbe.onSelectLayoutEnter(chain.getThisObject(),
+                                    Boolean.TRUE.equals(chain.getArgs().get(0)),
+                                    Boolean.TRUE.equals(chain.getArgs().get(1)));
+                        } catch (Throwable t) { Log.w(TAG, "GT select enter hook failed", t); }
+                        Object result = chain.proceed();
+                        try {
+                            GroupTraceProbe.onSelectLayoutExit(chain.getThisObject(),
+                                    Boolean.TRUE.equals(chain.getArgs().get(0)),
+                                    Boolean.TRUE.equals(chain.getArgs().get(1)));
+                        } catch (Throwable t) { Log.w(TAG, "GT select exit hook failed", t); }
+                        return result;
+                    });
+
+            Class<?> animatorProperties = Class.forName(
+                    "com.android.systemui.statusbar.notification.stack.StackStateAnimator$1",
+                    false, cl);
+            Method custom = animatorProperties.getDeclaredMethod("getCustomInterpolator",
+                    View.class, android.util.Property.class);
+            hook(custom).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                    .intercept(chain -> {
+                        Object result = chain.proceed();
+                        try {
+                            GroupTraceProbe.onCustomInterpolator(chain.getThisObject(),
+                                    (View) chain.getArgs().get(0),
+                                    chain.getArgs().get(1), result);
+                        } catch (Throwable t) { Log.w(TAG, "GT interp hook failed", t); }
+                        return result;
+                    });
+
+            Class<?> stackAnimator = Class.forName(
+                    "com.android.systemui.statusbar.notification.stack.StackStateAnimator",
+                    false, cl);
+            Class<?> expandable = Class.forName(
+                    "com.android.systemui.statusbar.notification.row.ExpandableView", false, cl);
+            Class<?> viewState = Class.forName(
+                    "com.android.systemui.statusbar.notification.stack.ViewState", false, cl);
+            Class<?> expandableState = Class.forName(
+                    "com.android.systemui.statusbar.notification.stack.ExpandableViewState",
+                    false, cl);
+            Class<?> animationProperties = Class.forName(
+                    "com.android.systemui.statusbar.notification.stack.AnimationProperties",
+                    false, cl);
+            Method init = stackAnimator.getDeclaredMethod("initAnimationProperties",
+                    expandable, expandableState, int.class);
+            hook(init).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                    .intercept(chain -> {
+                        Object result = chain.proceed();
+                        try {
+                            GroupTraceProbe.onInitProperties(chain.getThisObject(),
+                                    (View) chain.getArgs().get(0),
+                                    chain.getArgs().get(1),
+                                    ((Number) chain.getArgs().get(2)).intValue());
+                        } catch (Throwable t) { Log.w(TAG, "GT init hook failed", t); }
+                        return result;
+                    });
+
+            Method animateTo = expandableState.getDeclaredMethod("animateTo",
+                    View.class, animationProperties);
+            hook(animateTo).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                    .intercept(chain -> {
+                        try {
+                            GroupTraceProbe.onAnimateTo(chain.getThisObject(),
+                                    (View) chain.getArgs().get(0), chain.getArgs().get(1));
+                        } catch (Throwable t) { Log.w(TAG, "GT animateTo hook failed", t); }
+                        return chain.proceed();
+                    });
+
+            Class<?> propertyAnimator = Class.forName(
+                    "com.android.systemui.statusbar.notification.PropertyAnimator", false, cl);
+            Class<?> animProperty = Class.forName(
+                    "com.android.systemui.statusbar.notification.AnimatableProperty", false, cl);
+            Method propertyStart = propertyAnimator.getDeclaredMethod("startAnimation",
+                    View.class, animProperty, float.class, animationProperties);
+            hook(propertyStart).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                    .intercept(chain -> {
+                        try {
+                            GroupTraceProbe.onPropertyStart(chain.getArgs().get(0),
+                                    chain.getArgs().get(1),
+                                    ((Number) chain.getArgs().get(2)).floatValue(),
+                                    chain.getArgs().get(3));
+                        } catch (Throwable t) { Log.w(TAG, "GT property hook failed", t); }
+                        return chain.proceed();
+                    });
+
+            String[][] viewStateMethods = {
+                    {"startAlphaAnimation", "alpha"},
+                    {"startXTranslationAnimation", "translationX"},
+                    {"startYTranslationAnimation", "translationY"},
+                    {"startZTranslationAnimation", "translationZ"}
+            };
+            for (String[] entry : viewStateMethods) {
+                Method m = viewState.getDeclaredMethod(entry[0], View.class, animationProperties);
+                final String property = entry[1];
+                hook(m).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                        .intercept(chain -> {
+                            Object result = chain.proceed();
+                            try {
+                                GroupTraceProbe.onViewStateAnimation(property,
+                                        chain.getThisObject(), (View) chain.getArgs().get(0),
+                                        chain.getArgs().get(1));
+                            } catch (Throwable t) { Log.w(TAG, "GT ViewState hook failed", t); }
+                            return result;
+                        });
+            }
+
+            Class<?> transform = Class.forName(
+                    "com.android.systemui.statusbar.notification.TransformState", false, cl);
+            Method from = transform.getDeclaredMethod("transformViewFrom", transform, float.class);
+            hook(from).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                    .intercept(chain -> {
+                        try {
+                            GroupTraceProbe.onTransformFrom(chain.getThisObject(),
+                                    chain.getArgs().get(0),
+                                    ((Number) chain.getArgs().get(1)).floatValue());
+                        } catch (Throwable t) { Log.w(TAG, "GT TXFROM hook failed", t); }
+                        return chain.proceed();
+                    });
+            Method to = transform.getDeclaredMethod("transformViewTo", transform, float.class);
+            hook(to).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                    .intercept(chain -> {
+                        Object result = chain.proceed();
+                        try {
+                            GroupTraceProbe.onTransformTo(chain.getThisObject(),
+                                    chain.getArgs().get(0),
+                                    ((Number) chain.getArgs().get(1)).floatValue(), result);
+                        } catch (Throwable t) { Log.w(TAG, "GT TXTO hook failed", t); }
+                        return result;
+                    });
+            Log.i(TAG, "group motion trace probe installed");
+        } catch (Throwable t) {
+            Log.w(TAG, "group motion trace probe unavailable", t);
+        }
     }
 
     private void installMiGlassProbe(ClassLoader cl) {
