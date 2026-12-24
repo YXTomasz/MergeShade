@@ -15,6 +15,11 @@ final class ExpandableViewStatePort extends StackViewStatePort {
     }
 
     int height;
+    /** Target/animated inter-notification clipping; independent of the viewport. */
+    int stackClipTopAmount;
+    /** Top of the physical viewport relative to this row for the current frame. */
+    int viewportClipTopAmount;
+    /** Final effective clipping (max of stack and viewport); never fed back as input. */
     int clipTopAmount;
     int clipBottomAmount;
     int notGoneIndex = -1;
@@ -40,6 +45,8 @@ final class ExpandableViewStatePort extends StackViewStatePort {
     void resetViewState(View view, int intrinsicHeight) {
         reset(view);
         height = Math.max(0, intrinsicHeight);
+        stackClipTopAmount = 0;
+        viewportClipTopAmount = 0;
         clipTopAmount = 0;
         clipBottomAmount = 0;
         notGoneIndex = -1;
@@ -71,6 +78,8 @@ final class ExpandableViewStatePort extends StackViewStatePort {
         result.gone = gone;
         result.hidden = hidden;
         result.height = height;
+        result.stackClipTopAmount = stackClipTopAmount;
+        result.viewportClipTopAmount = viewportClipTopAmount;
         result.clipTopAmount = clipTopAmount;
         result.clipBottomAmount = clipBottomAmount;
         result.notGoneIndex = notGoneIndex;
@@ -92,11 +101,18 @@ final class ExpandableViewStatePort extends StackViewStatePort {
     }
 
     @Override void applyToView(View view) {
+        updateEffectiveClipTop();
         super.applyToView(view);
         if (view instanceof StateTarget) ((StateTarget) view).applyStackState(this);
         int top = Math.max(0, Math.min(height, clipTopAmount));
         view.setClipBounds(top > 0 || clipBottomAmount > 0 || view.getHeight() > height
                 ? new Rect(0, top, view.getWidth(),
                         Math.max(top, height - Math.max(0, clipBottomAmount))) : null);
+    }
+
+    /** Merge kind: stack and viewport top clips take their maximum, never sum. */
+    void updateEffectiveClipTop() {
+        int effective = Math.max(stackClipTopAmount, viewportClipTopAmount);
+        clipTopAmount = Math.max(0, Math.min(Math.max(0, height), effective));
     }
 }

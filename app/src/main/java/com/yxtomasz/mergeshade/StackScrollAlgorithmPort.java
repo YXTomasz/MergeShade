@@ -78,29 +78,51 @@ final class StackScrollAlgorithmPort {
                 && ((Row) node.view).isGroupExpandedForStack();
     }
 
-    /** Stable, non-pinned clipping branch. Mutates a display-state copy only. */
-    void updateClipping(List<ExpandableViewStatePort> states, StackAmbientStatePort ambient) {
-        // ScrollView already clips to the physical viewport; the existing overlay header
-        // clipping remains separate. No extra header inset is applied a second time.
-        float clipStart = 0f;
+    /**
+     * Target notification-to-notification clipping. This uses only the target
+     * layout (target y/height), never a transient animated rectangle, and it
+     * does not include the physical viewport boundary.
+     */
+    void calculateTargetClipping(List<StackNodePort> nodes, StackAmbientStatePort ambient) {
+        boolean clippingEnabled = ambient.clipNotificationScrollToTop;
+        float precedingEnd = Float.NEGATIVE_INFINITY;
+        for (StackNodePort node : nodes) {
+            ExpandableViewStatePort target = node.state;
+            target.stackClipTopAmount = 0;
+            if (target.gone) continue;
+            float start = target.yTranslation;
+            float end = start + target.height;
+            if (clippingEnabled) {
+                target.stackClipTopAmount = Math.max(0, Math.min(target.height,
+                        (int) Math.max(0f, precedingEnd - start)));
+            }
+            if (!target.transparent) precedingEnd = Math.max(precedingEnd, end);
+        }
+    }
+
+    /**
+     * Viewport part of clipping for the current displayed frame. It only
+     * computes how much of this row is above the viewport, and feeds the
+     * effective clip as max(stack, viewport). It must not accumulate current
+     * frame heights across rows and must not overwrite stackClipTopAmount.
+     */
+    void updateViewportClipping(List<ExpandableViewStatePort> states,
+                                StackAmbientStatePort ambient) {
         for (ExpandableViewStatePort state : states) {
             if (state.gone) continue;
-            // Clipping is derived from the displayed geometry and the current
-            // viewport every pass, not from a target computed at another y.
             state.hidden = false;
-            state.clipTopAmount = 0;
+            state.viewportClipTopAmount = 0;
             state.clipBottomAmount = 0;
             float start = ambient.contentToViewport(state.yTranslation);
             float end = start + state.height;
             state.location = end <= 0f ? ExpandableViewStatePort.LOCATION_HIDDEN_TOP
                     : ExpandableViewStatePort.LOCATION_MAIN_AREA;
-            if (ambient.clipNotificationScrollToTop && start < clipStart) {
-                state.clipTopAmount = Math.max(state.clipTopAmount,
-                        Math.min(state.height, Math.max(0, (int) (clipStart - start))));
+            if (ambient.clipNotificationScrollToTop && start < 0f) {
+                state.viewportClipTopAmount = Math.max(0, Math.min(state.height,
+                        (int) -start));
             }
             state.hidden = state.location == ExpandableViewStatePort.LOCATION_HIDDEN_TOP;
-            // No bottom/shelf cut-off yet: external viewport owns the bottom clip.
-            if (!state.transparent) clipStart = Math.max(clipStart, end);
+            state.updateEffectiveClipTop();
         }
     }
 }

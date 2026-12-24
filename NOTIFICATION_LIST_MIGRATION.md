@@ -890,3 +890,43 @@ P1 本轮部署：Gradle assembleDebug 成功，ADB install -r Success，SystemU
 - 设备上 3 条 Android 系统通知（id 62/32/26，BigTextStyle）`miui.appIcon = 0x010805b8 (ic_miui_usb)`；`NotifImageUtil.getCustomAppIcon` 经 `AppIconsManager.getIconStyleDrawable` 出来的应是圆角样式。原生 `MiuiNotificationViewWrapper.handleViews$1` 会无条件执行 `applyAppIconAllowCustom`，覆盖内容绑定阶段已写入的图标。
 - 根因：我们 `NativeViewWrapperLite.fillMissingAppIcon` 在 `appIcon.getDrawable() != null` 时提前 return，导致这三条通知保留了模板/内容绑定阶段的未圆角方形 app_icon，没有像原生 wrapper 那样再用 AppIconsManager 的样式化结果覆盖。
 - 修复：去掉该早退（仍保留 IM `appImIcon` 已有 drawable 时不覆盖），按原生顺序重新 custom → AppIconsManager → item icon → smallIcon 取图。用户真机确认三个 Android 系统通知 app 图标已为圆角矩形，其他通知正常；PID `24015`。`:app:testDebugUnitTest`、`:app:assembleDebug` 通过。
+
+### 第92轮：堆叠组大背景迁移尝试与完整回退
+
+- 按“每个子卡独立拥有原生背景”方向试验：删除 `groupSurface` 包装/独立高度位移动画，给折叠 compactPreview 补各子卡自己的 MiGlass。真机反馈：挡住了下方独立通知的层级仍在，反而把折叠预览的玻璃删掉。用户要求回退到修改初版。
+- 已还原 `NotificationStackHostPort` 到 `b81ec40`，未提交任何失败改动；随后用不同颜色水平线（根/包装/背景 actual/childContainer/各 child/下一行 top）做了边界对照，确认可见截断线与 `TreeRow`（组根）和 childContainer 的下边界重合，`G.bgActual`/子卡下边界不重合。该轮结论：先撤销大背景结构试验，转查顶层裁剪。
+
+### 第93轮：方案 B 阶段 1（裁剪控制变量实验）与正式裁剪拆分
+
+- 依 `../work/../MergeShade-Group-Clipping-Plan.md`（用户提供的方案 B）先做最小实验：在 `StackScrollAlgorithmPort.updateClipping` 临时忽略正在收起的组根的临时显示矩形对后续行 `clipStart` 的贡献，并记录 `originalClipTop/experimentClipTop`、组根/下一行 Y/H、bounds。
+- 第一次用户反馈“不变”，已回退实验；随后用户提供的中间帧截图显示白 `next.top` 在截断线上方、截断线对齐 root 下边界，证明该段下一行顶部确实被 clipTop 裁掉。重新启用实验并加亮绿色 `next.clipTop` 线后用户确认“截断现象消失了（正常了）”。日志：`f=0.045/# originalClipTop=8→0`、`f=0.15/144→0`，应用后下一行 bounds 为完整高度。
+- 正式拆分（本地状态职责拆分，不是完整原生 StackStateAnimator 搬运）：
+  - `ExpandableViewStatePort` 新增 `stackClipTopAmount`（通知间目标/动画裁剪）与 `viewportClipTopAmount`（当帧视口顶部裁剪）；`clipTopAmount` 只作为 `max(stack, viewport)` 后 clamp 到 `[0,height]` 的输出，reset/copy/apply 全覆盖。
+  - `StackScrollAlgorithmPort.calculateTargetClipping(nodes, ambient)` 只在 `resetViewStates` 后按目标 Y/height 求 precedingEnd-start，传播给 `stackClipTopAmount`；`updateViewportClipping(states, ambient)` 只按当帧显示的 `contentToViewport(y)<0` 求 viewport 量，不再跨行动画累积高度、也不覆盖 stack 量。`NotificationStackHostPort.onMeasure` 增加目标裁剪调用，`layoutAndApply` 改用视口阶段。
+  - `StackMotionPort`：组过渡/补位把 `stackClipTopAmount` 作为独立属性插值（组用 FOSI，补位按 `AnimationFilterPort.animateTopInset` + 已有事件时长/delay）；`resolveReflow` 的 `changed` 判断加入裁剪变化，早退/中断从 `from` 当前显示值开始。未改组内子行的 bottom clip、visible-limit、组几何曲线、玻璃。
+  - 新增 `StackClippingModelTest` 7 项：无重叠目标=0；动画当前高度临时重叠不传播；目标真实重叠仍裁；stack/viewport 取最大并 clamp；视口独立；clip 起止/中断；copy 携带字段。`testDebugUnitTest` 通过。
+- 用户真机确认正式方案 B 核心场景：“截断消失，绿线靠近白 next.top”。`testDebugUnitTest`、`assembleDebug` 通过。
+
+### 第94–96轮：组标题栏/折叠预览的触控与按压缩放回归
+
+- 回归中用户连续反馈：折叠预览短按后缩放卡住不回、展开标题栏短按要等待后才收起/异常缓慢缩小；静态看 smali 曾误判“标题文字没有 click、长按菜单”，随后以用户实测为准纠正。最终实测原生契约：
+  - 折叠预览短按：短暂缩小，恢复同时展开；长按：按住随按压进度缩到 0.9，或提前抬手；最终恢复同时展开。一直按着到按满 0.9 会不等抬手自动触发恢复+展开。
+  - 展开标题栏短按整组短暂缩放后收起；长按同样按住缩到 0.9/提前抬手后，恢复同时收起。
+  - 收起箭头短按/长按：直接收起，无缩放；展开后子卡片滑动/长按/点击与独立卡片一致。
+  - 原生 smali 核对：`ExpandableNotificationRowInjector` 的 touchDown/touchUp ease 配置为 {1.0,1.0}/{.95,.35}；`ExpandableNotificationRow.onTouchEvent` DOWN/UP 调 `startTouchScaleAnimateIfNeed(0.9f/1f)`；MIUI `NotificationGroupHeader` 由 injector 给 `mCollapsedButton` 绑 click；`ExpandableNotificationRow$1.onClick → toggleExpansionState`。用户实测表明标题区同样触发组切换，实际行为以用户观察为准。
+- 修复：
+  - `TreeRow` 回到“组根独立 press 状态”：`groupPressAnimator/groupPressScale/groupPressArmed` 与 `StackMotionPort` 的 550ms 几何分离，不再 `captureLiveScale`、不再把按压缩放并入 group from 快照；`applyStackState` 对组根重新应用独立 pressScale。
+  - 按下：`groupPressArmed=true`，1→0.9 用原 `MiuixSpringEase.pressDown` 参数；不启动组长按任务。
+  - 提前抬手：`onInterceptTouchEvent` UP/CANCEL 先 `resetPressScale()`（取消向下动画→pressUp），正常 click 触发 `onGroupHeaderClick()`；按满 0.9 由 `groupPressAnimator.onAnimationEnd` 自动 `resetPressScale()+onGroupHeaderClick()`，并置 `swipeLongPressed` 吞掉后续事件，防二次切换。取消/替换动画不触发切换。
+  - 展开态标题 `nativeGroupHeader` 本体设置 `OnClickListener → onGroupHeaderClick()`，让标题文字短按即时触发；`nativeGroupButton` 保留自己的 click。
+  - 仅对 `nativeGroupButton` 的触摸跳过整组 press-scale；收起箭头列的命中 y 拓展到整条 header 带。
+  - 折叠态子行 `!group && groupPreview` 在 `onInterceptTouchEvent` 直接 return false，不再启动子行自己的 press/longpress，避免抢在父组长按之前进入普通管理；短按仍由 compactPreview 的 click 回 `collapsedGroupAction`。展开后 `groupPreview=false`，子行恢复独立触摸。
+  - 用户标记图反馈：橙色 header 与蓝色按钮已正常，但二者上下的绿色空隙仍走旧路径。新增 `isInsideExpandedHeaderBand`：`[TreeRow top, 第一条 child top)` 整宽为 header 触摸带；左/中（含绿色空隙）走标题语义，右端与 `nativeGroupButton` 同列延伸整条带仍走按钮语义（无缩放直收）。绿色区无子 click，在 `TreeRow.onTouchEvent` 补 UP→reset+onGroupHeaderClick、CANCEL→只 reset；DOWN 消费、MOVE 留给 ScrollView 拦截。
+  - 临时用于对比的边界彩线、`LS clip experiment`/`LS group press`/`LS group click` 日志及 `GROUP_BOUNDARY_DEBUG` 在最终前已全部移除；之前的临时 `captureLiveScale` 调用/方法已删除。
+- 真机验证（用户操作）：
+  - PID `15054`：方案 B 核心“截断消失，绿色 next.clipTop 靠近白 next.top”。
+  - 过程中发现“短按标题栏仍像长按继续缩”，日志确认 850ms pressDown + 450ms `swipeLongPressTimeout` 的 `LS group click`；根因是我们以长按超时触发组切换且标题无即时 click（还曾错误地只对整条 header 跳过 press-scale，已按最终契约修正）。
+  - PID `8462`：六项基础触摸按模型修正；用户反馈绿色 header 带仍走旧路径。
+  - PID `20067`：header 触摸带扩展后，用户确认“绿色上下空隙及右侧箭头列、橙色标题、蓝色按钮、子卡片全部正常”。
+  - 回归时用户发现“组收起/展开后任一卡片无法上下滑”。首次查日志时只剩 5–6 项，viewport height=2136、组展开 contentHeight=1424、折叠=919，均小于视口，无滚动范围；`cmd notification post` 临时加通知未进入实验列表（refresh 不增长）。随后用可恢复的 `adb shell wm size 1200x3200` 临时把视口压到 1200（应用代码未改）：诊断日志先出现一次收起后的 range=0（此时 content=710，自然不可滚）及 BSV intercept=false；用户按“保持组展开、从子卡片文字区域起手”重测后确认“这次能滚动”（展开时 range=363，ScrollView intercepted 正常），说明不是触摸拦截回归，之前的失败是收起后内容不足/起手落在了别处。临时 BSV intercept 与 TreeRow DOWN 日志已删除，显示尺寸已恢复 2136x3200。
+- 本轮状态：裁剪修复与组触控状态机均为本地实现；未宣称已搬完整原生 `StackStateAnimator` 裁剪动画/完整原生触控类。测试需 `wm size` 时已恢复；未使用 adb/模拟触摸代替用户操作。

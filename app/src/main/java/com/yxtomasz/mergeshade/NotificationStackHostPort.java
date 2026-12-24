@@ -314,6 +314,7 @@ final class NotificationStackHostPort extends ViewGroup {
         for (StackNodePort node : nodes) node.view.measure(childWidth, childHeight);
         readViewport();
         algorithm.resetViewStates(nodes, ambient);
+        algorithm.calculateTargetClipping(nodes, ambient);
         for (StackNodePort node : nodes) {
             if (node.view instanceof TreeRow) ((TreeRow) node.view).prepareGroupLayerTargets(node.state);
         }
@@ -369,7 +370,7 @@ final class NotificationStackHostPort extends ViewGroup {
         }
         // Project the displayed geometry through the current viewport after
         // interpolation; target-position clipping would hide a row too early.
-        algorithm.updateClipping(states, ambient);
+        algorithm.updateViewportClipping(states, ambient);
         for (int i = 0; i < nodes.size(); i++) {
             StackNodePort node = nodes.get(i);
             ExpandableViewStatePort displayed = states.get(i);
@@ -500,18 +501,20 @@ final class NotificationStackHostPort extends ViewGroup {
         private boolean swipeDragging;
         private boolean swipeSettling;
         private boolean swipeLongPressed;
+        private android.animation.ValueAnimator groupPressAnimator;
+        private float groupPressScale = 1f;
+        private boolean groupPressArmed;
         private final int swipeLongPressTimeout;
         private final Runnable swipeLongPressTask = () -> {
             if (!swipeTracking || swipeDragging || swipeLongPressed || motion.isBusy()) return;
+            // Groups switch on press completion / release through the press
+            // state machine, never on ViewConfiguration's long-press timeout.
+            if (group) return;
             swipeLongPressed = true;
             swipeTracking = false;
             DataStore.Item item = currentItem;
-            if (group && !children.isEmpty()) {
-                onGroupHeaderClick();
-            } else {
-                resetPressScale();
-                if (item != null) actions.manage(item, TreeRow.this);
-            }
+            resetPressScale();
+            if (item != null) actions.manage(item, TreeRow.this);
         };
 
         TreeRow(Context context) {
@@ -546,6 +549,11 @@ final class NotificationStackHostPort extends ViewGroup {
                 }
                 return true;
             }
+            // Collapsed-preview children are visual rows inside the group
+            // preview, not independent touch targets: the parent group owns
+            // press/long-press before it expands. Their compactPreview click
+            // still routes back to collapsedGroupAction on short release.
+            if (!group && groupPreview) return false;
             boolean topLevelRow = getParent() == NotificationStackHostPort.this;
             boolean groupChildRow = getParent() instanceof NotificationChildrenContainerPort;
             if (motion.isBusy() || (!topLevelRow && !groupChildRow)
@@ -573,9 +581,21 @@ final class NotificationStackHostPort extends ViewGroup {
                     swipeTracking = true;
                     swipeDragging = false;
                     swipeLongPressed = false;
-                    animatePressDown();
                     removeCallbacks(swipeLongPressTask);
-                    postDelayed(swipeLongPressTask, swipeLongPressTimeout);
+                    if (group && isTouchInsideGroupCollapseButton(ev)) {
+                        // The collapse arrow is a button: it must collapse
+                        // without scaling the group and without swipe gestures.
+                        swipeTracking = false;
+                        cancelGroupPressScale();
+                        return false;
+                    }
+                    if (group) {
+                        groupPressArmed = true;
+                        animatePressDown();
+                    } else {
+                        animatePressDown();
+                        postDelayed(swipeLongPressTask, swipeLongPressTimeout);
+                    }
                     return false;
                 case MotionEvent.ACTION_MOVE: {
                     if (!swipeTracking) return false;
@@ -592,9 +612,13 @@ final class NotificationStackHostPort extends ViewGroup {
                         }
                         swipeTracking = false;
                         swipeDragging = true;
-                        animate().cancel();
-                        setScaleX(1f);
-                        setScaleY(1f);
+                        if (group) {
+                            cancelGroupPressScale();
+                        } else {
+                            animate().cancel();
+                            setScaleX(1f);
+                            setScaleY(1f);
+                        }
                         if (getParent() != null) getParent().requestDisallowInterceptTouchEvent(true);
                         return true;
                     }
@@ -629,12 +653,69 @@ final class NotificationStackHostPort extends ViewGroup {
             return false;
         }
 
+        private boolean isTouchInsideGroupCollapseButton(MotionEvent ev) {
+            View button = nativeGroupButton;
+            if (!group || button == null || button.getVisibility() != VISIBLE
+                    || button.getWidth() == 0 || button.getHeight() == 0) return false;
+            int[] loc = new int[2];
+            button.getLocationOnScreen(loc);
+            float rawX = ev.getRawX();
+            float rawY = ev.getRawY();
+            if (rawX < loc[0] || rawX >= loc[0] + button.getWidth()) return false;
+            if (expanded && isInsideExpandedHeaderBand(ev)) return true;
+            return rawY >= loc[1] && rawY < loc[1] + button.getHeight();
+        }
+
+        /**
+         * The expanded header lane spans the full gap from the group top
+         * (including its top margin) to the first child notification top:
+         * title, margins and the spaces above/below the native header view.
+         */
+        private boolean isInsideExpandedHeaderBand(MotionEvent ev) {
+            if (!group || !expanded || children.isEmpty()) return false;
+            int[] location = new int[2];
+            getLocationOnScreen(location);
+            float rawX = ev.getRawX();
+            float rawY = ev.getRawY();
+            if (rawX < location[0] || rawX >= location[0] + getWidth()) return false;
+            float bottom = Float.MAX_VALUE;
+            for (TreeRow child : children.values()) {
+                if (child == null || child.getVisibility() == GONE) continue;
+                child.getLocationOnScreen(location);
+                bottom = Math.min(bottom, location[1]);
+            }
+            if (bottom == Float.MAX_VALUE) return false;
+            int[] groupLocation = new int[2];
+            getLocationOnScreen(groupLocation);
+            return rawY >= groupLocation[1] && rawY < bottom;
+        }
+
         @Override public boolean onTouchEvent(MotionEvent ev) {
             if (swipeLongPressed) {
                 if (ev.getActionMasked() == MotionEvent.ACTION_UP
                         || ev.getActionMasked() == MotionEvent.ACTION_CANCEL) {
                     swipeLongPressed = false;
                     resetPressScale();
+                }
+                return true;
+            }
+            if (!swipeDragging && group && groupPressArmed) {
+                int action = ev.getActionMasked();
+                if (action == MotionEvent.ACTION_DOWN) return true;
+                if (action == MotionEvent.ACTION_UP) {
+                    removeCallbacks(swipeLongPressTask);
+                    swipeTracking = false;
+                    swipeLastVx = 0f;
+                    resetPressScale();
+                    onGroupHeaderClick();
+                    return true;
+                }
+                if (action == MotionEvent.ACTION_CANCEL) {
+                    removeCallbacks(swipeLongPressTask);
+                    swipeTracking = false;
+                    swipeLastVx = 0f;
+                    resetPressScale();
+                    return true;
                 }
                 return true;
             }
@@ -691,6 +772,14 @@ final class NotificationStackHostPort extends ViewGroup {
         }
 
         private void animatePressDown() {
+            if (group) {
+                float amplitude = Math.abs(groupPressScale - 0.9f);
+                MiuixSpringEase.Spring ease = MiuixSpringEase.pressDown(
+                        amplitude, MiuixSpringEase.MIN_VISIBLE_SCALE);
+                cancelGroupPressAnimator();
+                startGroupPressAnimator(0.9f, ease, true);
+                return;
+            }
             float amplitude = Math.max(Math.abs(getScaleX() - 0.9f),
                     Math.abs(getScaleY() - 0.9f));
             MiuixSpringEase.Spring ease = MiuixSpringEase.pressDown(
@@ -703,15 +792,84 @@ final class NotificationStackHostPort extends ViewGroup {
         }
 
         private void resetPressScale() {
+            if (group) {
+                groupPressArmed = false;
+                cancelGroupPressAnimator();
+                float amplitude = Math.abs(groupPressScale - 1f);
+                if (amplitude < 0.001f) {
+                    groupPressScale = 1f;
+                    setScaleX(1f);
+                    setScaleY(1f);
+                    return;
+                }
+                MiuixSpringEase.Spring ease = MiuixSpringEase.pressUp(
+                        amplitude, MiuixSpringEase.MIN_VISIBLE_SCALE);
+                startGroupPressAnimator(1f, ease, false);
+                return;
+            }
+            animate().cancel();
             float amplitude = Math.max(Math.abs(getScaleX() - 1f),
                     Math.abs(getScaleY() - 1f));
-            if (amplitude < 0.001f) return;
+            if (amplitude < 0.001f) {
+                setScaleX(1f);
+                setScaleY(1f);
+                return;
+            }
             MiuixSpringEase.Spring ease = MiuixSpringEase.pressUp(
                     amplitude, MiuixSpringEase.MIN_VISIBLE_SCALE);
             animate().scaleX(1f).scaleY(1f)
                     .setDuration(ease.durationMs())
                     .setInterpolator(ease)
                     .start();
+        }
+
+        private void cancelGroupPressAnimator() {
+            android.animation.ValueAnimator animator = groupPressAnimator;
+            if (animator == null) return;
+            groupPressAnimator = null;
+            animator.cancel();
+        }
+
+        private void cancelGroupPressScale() {
+            groupPressArmed = false;
+            cancelGroupPressAnimator();
+            groupPressScale = 1f;
+            setScaleX(1f);
+            setScaleY(1f);
+        }
+
+        /**
+         * Press feedback is independent from the 550ms group geometry motion.
+         * A group toggle happens either on early release (the normal click
+         * path) or automatically when the down animation reaches its 0.9 end
+         * while the gesture is still armed. Cancellation never toggles.
+         */
+        private void startGroupPressAnimator(float target, MiuixSpringEase.Spring ease,
+                                             boolean downAnimation) {
+            android.animation.ValueAnimator animator =
+                    android.animation.ValueAnimator.ofFloat(groupPressScale, target);
+            animator.setDuration(ease.durationMs());
+            animator.setInterpolator(ease);
+            groupPressAnimator = animator;
+            animator.addUpdateListener(a -> {
+                if (groupPressAnimator != a) return;
+                groupPressScale = (Float) a.getAnimatedValue();
+                setScaleX(groupPressScale);
+                setScaleY(groupPressScale);
+            });
+            animator.addListener(new android.animation.AnimatorListenerAdapter() {
+                @Override public void onAnimationEnd(android.animation.Animator a) {
+                    if (groupPressAnimator != a) return;
+                    groupPressAnimator = null;
+                    if (!downAnimation || !groupPressArmed) return;
+                    groupPressArmed = false;
+                    swipeTracking = false;
+                    swipeLongPressed = true;
+                    resetPressScale();
+                    onGroupHeaderClick();
+                }
+            });
+            animator.start();
         }
 
         private void trackSwipeSample(MotionEvent ev) {
@@ -815,11 +973,9 @@ final class NotificationStackHostPort extends ViewGroup {
         private void onGroupHeaderClick() {
             if (!group) return;
             boolean requested = !expanded;
-            // Fold a press/click scale into the from snapshot: the native
-            // pressed 0.9 should continue into the expansion instead of
-            // snapping back to 1 before the group transition starts.
-            animate().cancel();
-            motion.captureLiveScale(this);
+            // Recovery and the geometry transition start together. Press
+            // scale is never folded into the StackMotion from snapshot.
+            resetPressScale();
             if (isLaidOut() && !children.isEmpty()) {
                 if (groupSurface instanceof NativeRowBackgroundPort) {
                     NativeRowBackgroundPort surface = (NativeRowBackgroundPort) groupSurface;
@@ -865,6 +1021,10 @@ final class NotificationStackHostPort extends ViewGroup {
             View header = nativeState.createNativeGroupHeader();
             if (header == null) return;
             nativeGroupHeader = header;
+            // MIUI's group header text is also a group toggle area: a short
+            // tap must fire immediately on release, not after a long-press
+            // timeout. The collapse arrow keeps its own child click.
+            header.setOnClickListener(v -> onGroupHeaderClick());
             int infoId = header.getResources().getIdentifier(
                     "group_info", "id", "com.android.systemui");
             if (infoId == 0) infoId = 0x7f0b04f0;
@@ -971,6 +1131,10 @@ final class NotificationStackHostPort extends ViewGroup {
 
         @Override public void applyStackState(ExpandableViewStatePort state) {
             if (group) {
+                // StackMotion owns geometry only for the group root. The
+                // independent press animation owns this scale.
+                setScaleX(groupPressScale);
+                setScaleY(groupPressScale);
                 childContainer.setParentState(state, childContainer.getTop());
                 applyGroupLayerState(state);
                 if (groupSurface instanceof NativeRowBackgroundPort) {

@@ -81,18 +81,6 @@ final class StackMotionPort {
         from.remove(view);
     }
 
-    /**
-     * A pressed row changes View scale outside the stack-state path. Fold that
-     * live scale into the next snapshot so a group expansion starts from the
-     * pressed 0.9 instead of snapping back to 1 before the transition.
-     */
-    void captureLiveScale(View view) {
-        ExpandableViewStatePort state = presented.get(view);
-        if (state == null) return;
-        state.scaleX = view.getScaleX();
-        state.scaleY = view.getScaleY();
-    }
-
     boolean isTransitioning() {
         return animation != null;
     }
@@ -286,7 +274,8 @@ final class StackMotionPort {
         if (filter == null) return result;
         boolean yChanged = Math.abs(start.yTranslation - target.yTranslation) > 0.5f;
         boolean heightChanged = start.height != target.height;
-        boolean changed = yChanged || heightChanged;
+        boolean clipChanged = start.stackClipTopAmount != target.stackClipTopAmount;
+        boolean changed = yChanged || heightChanged || clipChanged;
         if (changed) {
             reflowNeeded = true;
         }
@@ -320,10 +309,15 @@ final class StackMotionPort {
             result.height = Math.max(0,
                     Math.round(lerp(start.height, target.height, progress)));
         }
-        result.clipTopAmount = 0;
+        if (filter.animateTopInset) {
+            result.stackClipTopAmount = resolveStackClipTop(
+                    start.stackClipTopAmount, target.stackClipTopAmount, true, progress);
+        }
+        result.viewportClipTopAmount = 0;
         result.clipBottomAmount = 0;
         result.hidden = false;
         result.gone = target.gone;
+        result.updateEffectiveClipTop();
         return result;
     }
 
@@ -402,11 +396,20 @@ final class StackMotionPort {
         }
         // Callers compute viewport/geometry clipping after this interpolation
         // from the displayed y/height and the current scroll environment.
-        result.clipTopAmount = 0;
+        result.stackClipTopAmount = resolveStackClipTop(
+                start.stackClipTopAmount, target.stackClipTopAmount, true, fallbackF);
+        result.viewportClipTopAmount = 0;
         result.clipBottomAmount = 0;
         result.hidden = false;
         result.gone = target.gone;
+        result.updateEffectiveClipTop();
         return result;
+    }
+
+    /** Clip target animation; FOSI progress is supplied by the caller. */
+    static int resolveStackClipTop(int start, int target, boolean animate, float progress) {
+        if (!animate) return target;
+        return Math.max(0, Math.round(lerp(start, target, progress)));
     }
 
     private float fractionFor(boolean expanding, GroupMotionRolePort.Scope scope,
