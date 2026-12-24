@@ -930,3 +930,14 @@ P1 本轮部署：Gradle assembleDebug 成功，ADB install -r Success，SystemU
   - PID `20067`：header 触摸带扩展后，用户确认“绿色上下空隙及右侧箭头列、橙色标题、蓝色按钮、子卡片全部正常”。
   - 回归时用户发现“组收起/展开后任一卡片无法上下滑”。首次查日志时只剩 5–6 项，viewport height=2136、组展开 contentHeight=1424、折叠=919，均小于视口，无滚动范围；`cmd notification post` 临时加通知未进入实验列表（refresh 不增长）。随后用可恢复的 `adb shell wm size 1200x3200` 临时把视口压到 1200（应用代码未改）：诊断日志先出现一次收起后的 range=0（此时 content=710，自然不可滚）及 BSV intercept=false；用户按“保持组展开、从子卡片文字区域起手”重测后确认“这次能滚动”（展开时 range=363，ScrollView intercepted 正常），说明不是触摸拦截回归，之前的失败是收起后内容不足/起手落在了别处。临时 BSV intercept 与 TreeRow DOWN 日志已删除，显示尺寸已恢复 2136x3200。
 - 本轮状态：裁剪修复与组触控状态机均为本地实现；未宣称已搬完整原生 `StackStateAnimator` 裁剪动画/完整原生触控类。测试需 `wm size` 时已恢复；未使用 adb/模拟触摸代替用户操作。
+
+### 第97轮：无滚动范围时的上下越界拉伸——最小纵向手势转交
+
+- 用户实测：长度够滚动时无异常；长度不足一屏时，展开/收起组后在卡片内起手上下拖只有按压缩放/回弹，不能触发列表整体越界拉伸。
+- 根因：新 `TreeRow` 的纵向过 slop 分支只 `swipeTracking=false; swipeLastVx=0; resetPressScale(); return false`，随后依赖 Android `ScrollView` 自行 intercept；内容不足一屏时 `range=0`，ScrollView 不 intercept，`BounceScrollView.onTouchEvent/handleMove()` 收不到 MOVE，已有的 self-managed overscroll（overTop/overBottom/overAccum→setContentTranslationY→springBack）不会启动。旧列表的 RowTouch 有显式 `scrollView.handleRowDragDown(); scrollView.handleRowDragEvent(ev)` 转交（“无论列表能否滚动、是否在边界”），新 TreeRow 没接。
+- 最小修复（仅 `NotificationStackHostPort.TreeRow`，不改 ScrollView 越界物理）：
+  - 新增 `rowDragHandoff` 状态及 `startRowDragHandoff`/`findBounceScrollView`；纵向拖动超过 slop 时立即取消按压缩放（组根 `cancelGroupPressScale()`，普通行 `animate().cancel()+setScale1`），调用 `BounceScrollView.handleRowDragDown()` / `handleRowDragEvent(ev)`，并让 TreeRow intercept 本次手势。
+  - 此后 TreeRow.onTouchEvent 的 MOVE/UP/CANCEL 全部转发给 `handleRowDragEvent(ev)`，UP/CANCEL 清 `rowDragHandoff`；新手势 ACTION_DOWN 也重置该状态。
+  - header 空隙带（无子 click 消费、走 `TreeRow.onTouchEvent` 的 `groupPressArmed` 分支）也补 MOVE 超 slop 的方向判定：纵向执行同样 handoff，横向恢复原有 `swipeDragging` 横滑逻辑并请求父级不拦截。
+- 真机验证：原尺寸 `2136x3200`、内容不足一屏（range=0）下，用户确认展开组子卡片内起手上下拖“有越界拉伸，正常”；临时 `wm size 1200x3200` 使内容超过一屏后，用户确认滚动、越界拉伸和其他触摸“全部正常”；随后已恢复 `wm size` 为 `2136x3200`。`:app:testDebugUnitTest`、`:app:assembleDebug` 通过。
+- 结构边界：这只是把新 TreeRow 接回已有的本地 BounceScrollView self-managed overscroll，是用户要求的最小修复；尚未搬原生 `NotificationStackScrollLayout`/`TouchHandler`/`NotificationSwipeHelper` 的完整 gesture ownership 与 `customOverScrollBy`，不能称为完整原生触控结构复刻。

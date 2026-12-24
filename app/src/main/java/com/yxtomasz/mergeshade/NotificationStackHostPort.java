@@ -500,6 +500,7 @@ final class NotificationStackHostPort extends ViewGroup {
         private boolean swipeTracking;
         private boolean swipeDragging;
         private boolean swipeSettling;
+        private boolean rowDragHandoff;
         private boolean swipeLongPressed;
         private android.animation.ValueAnimator groupPressAnimator;
         private float groupPressScale = 1f;
@@ -581,6 +582,7 @@ final class NotificationStackHostPort extends ViewGroup {
                     swipeTracking = true;
                     swipeDragging = false;
                     swipeLongPressed = false;
+                    rowDragHandoff = false;
                     removeCallbacks(swipeLongPressTask);
                     if (group && isTouchInsideGroupCollapseButton(ev)) {
                         // The collapse arrow is a button: it must collapse
@@ -607,8 +609,14 @@ final class NotificationStackHostPort extends ViewGroup {
                         if (Math.abs(dy) >= Math.abs(dx)) {
                             swipeTracking = false;
                             swipeLastVx = 0f;
-                            resetPressScale();
-                            return false;
+                            if (group) {
+                                cancelGroupPressScale();
+                            } else {
+                                animate().cancel();
+                                setScaleX(1f);
+                                setScaleY(1f);
+                            }
+                            return startRowDragHandoff(ev);
                         }
                         swipeTracking = false;
                         swipeDragging = true;
@@ -690,12 +698,44 @@ final class NotificationStackHostPort extends ViewGroup {
             return rawY >= groupLocation[1] && rawY < bottom;
         }
 
+        /** The existing self-managed overscroll must receive vertical drags
+         * even when the ScrollView has no scroll range and would not
+         * intercept on its own. */
+        private boolean startRowDragHandoff(MotionEvent ev) {
+            BounceScrollView scroll = findBounceScrollView();
+            if (scroll == null) return false;
+            scroll.handleRowDragDown();
+            scroll.handleRowDragEvent(ev);
+            rowDragHandoff = true;
+            return true;
+        }
+
+        private BounceScrollView findBounceScrollView() {
+            android.view.ViewParent parent = getParent();
+            while (parent instanceof View) {
+                if (parent instanceof BounceScrollView) return (BounceScrollView) parent;
+                parent = ((View) parent).getParent();
+            }
+            return null;
+        }
+
         @Override public boolean onTouchEvent(MotionEvent ev) {
             if (swipeLongPressed) {
                 if (ev.getActionMasked() == MotionEvent.ACTION_UP
                         || ev.getActionMasked() == MotionEvent.ACTION_CANCEL) {
                     swipeLongPressed = false;
                     resetPressScale();
+                }
+                return true;
+            }
+            if (rowDragHandoff) {
+                BounceScrollView scroll = findBounceScrollView();
+                if (scroll != null) scroll.handleRowDragEvent(ev);
+                int action = ev.getActionMasked();
+                if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
+                    rowDragHandoff = false;
+                    swipeTracking = false;
+                    swipeLastVx = 0f;
                 }
                 return true;
             }
@@ -716,6 +756,28 @@ final class NotificationStackHostPort extends ViewGroup {
                     swipeLastVx = 0f;
                     resetPressScale();
                     return true;
+                }
+                if (action == MotionEvent.ACTION_MOVE) {
+                    trackSwipeSample(ev);
+                    float dx = ev.getRawX() - swipeDownX;
+                    float dy = ev.getRawY() - swipeDownY;
+                    if (Math.abs(dx) > swipeSlop || Math.abs(dy) > swipeSlop) {
+                        removeCallbacks(swipeLongPressTask);
+                        if (Math.abs(dy) >= Math.abs(dx)) {
+                            swipeTracking = false;
+                            swipeLastVx = 0f;
+                            cancelGroupPressScale();
+                            return startRowDragHandoff(ev);
+                        }
+                        swipeTracking = false;
+                        swipeDragging = true;
+                        swipeLongPressed = false;
+                        cancelGroupPressScale();
+                        if (getParent() != null) {
+                            getParent().requestDisallowInterceptTouchEvent(true);
+                        }
+                        return true;
+                    }
                 }
                 return true;
             }
