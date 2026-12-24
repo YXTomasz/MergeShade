@@ -1199,6 +1199,7 @@ final class NotificationStackHostPort extends ViewGroup {
                 View nativeContent = NativeCardFactory.buildContent(getContext(), item);
                 if (nativeContent != null) {
                     if (mediaCards != null) mediaCards.decorateNativeContent(nativeContent, item);
+                    attachExpandButtonToManage(nativeContent);
                     NativeViewWrapperLite wrapper = NativeViewWrapperLite.wrap(nativeContent, item);
                     if (nativeRow == null) {
                         nativeRow = new ListNotificationRow(getContext());
@@ -1220,6 +1221,18 @@ final class NotificationStackHostPort extends ViewGroup {
             fullContent = fallbackRow;
             legacyFullContent = false;
             showFullContent();
+        }
+
+        /** 2025 messaging 折叠模板自带的展开按钮：列表行不原位展开，沿用旧列表映射进模态。 */
+        private void attachExpandButtonToManage(View nativeContent) {
+            View button = nativeContent.findViewById(0x102032e); // android:id/expand_button
+            if (button == null) return;
+            button.setOnClickListener(v -> {
+                DataStore.Item item = currentItem;
+                if (!group && item != null && !motion.isBusy()) {
+                    actions.manage(item, TreeRow.this);
+                }
+            });
         }
 
         private void showFullContent() {

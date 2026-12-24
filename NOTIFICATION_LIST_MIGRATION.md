@@ -859,3 +859,9 @@ P1 本轮部署：Gradle assembleDebug 成功，ADB install -r Success，SystemU
 - **展开态组根长按收起**：上一轮长按分支只处理 `group && !expanded`，展开态组头/收起按钮长按会走普通通知的 `actions.manage` 进入模态。现改为带子项的组根不论展开/折叠，长按都走同一个 `onGroupHeaderClick()`（折叠→展开、展开→收起）；普通通知仍走管理。
 - **组内子通知触摸归属**：父组根 `onInterceptTouchEvent` 原本对整块区域都安排按压和长按计时器，子行虽可视，父计时器仍会触发并收起整组；同时父级也可能把子行横滑误当成整组滑动。现在在组根 `ACTION_DOWN` 时检测落点：若 `expanded` 且触摸落在任一 attached child 的屏幕矩形内，父组根不缩放、不排长按、不拦截，交给子行。另将 `TreeRow` 的适用条件从“仅父=宿主”放宽为“顶层行或 `NotificationChildrenContainerPort` 的子行”，子行自己的长按管理/横滑删除才真正执行。
 - **验证**：用户真机确认长按收起按钮直接收起、组内子通知长按进入管理、横滑只删该子通知、折叠组长按展开和普通通知长按管理均正常；PID `12338`。`:app:testDebugUnitTest`、`:app:assembleDebug` 通过；未改原生事件/曲线。
+
+### 第83轮：messaging 通知右侧展开按钮映射到既有管理模态
+
+- **问题**：新 `TreeRow` 绑定原生 contracted 模板后未给 2025 messaging 模板自带的 `android:id/expand_button`（0x102032e）设置 listener，所以点击右侧箭头无反应。用户明确选择“映射到模态就行，不用重新做原位展开”。
+- **修复**：`attachExpandButtonToManage(nativeContent)` 对该按钮设置点击，非分组行且当前有 Item、动画空闲时调用既有 `actions.manage(currentItem, TreeRow.this)`（与旧列表 `attachNativeExpandButtonClick` 的进入 `beginManagePress` 映射一致）。其余按钮/父级手势不改变。
+- **验证**：用户真机确认点击 messaging 展开按钮进入既有通知管理模态，其他点击/长按/滑动正常；PID `14487`。`:app:testDebugUnitTest`、`:app:assembleDebug` 通过。原位展开未做（按用户要求）。
