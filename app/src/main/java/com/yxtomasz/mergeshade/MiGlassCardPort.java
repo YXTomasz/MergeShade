@@ -27,9 +27,20 @@ final class MiGlassCardPort {
     private static final WeakHashMap<View, Boolean> MODAL_ACTIVE = new WeakHashMap<>();
     private static final WeakHashMap<View, Drawable> MODAL_ORIGINAL = new WeakHashMap<>();
     private static final WeakHashMap<View, int[]> MODAL_LAST_SDF = new WeakHashMap<>();
+    private static final WeakHashMap<View, Boolean> FIXED_ACTIVE = new WeakHashMap<>();
+    private static final WeakHashMap<View, Drawable> FIXED_ORIGINAL = new WeakHashMap<>();
+    private static final WeakHashMap<View, int[]> FIXED_LAST_SDF = new WeakHashMap<>();
+    /** Exact GroupCollapseButtonGlassEffect.apply() array from SystemUI. */
+    private static final float[] COLLAPSE_GLASS_PARAMS = new float[]{
+            0.67f, 0.16f, 0.09f, 0f, 0.24f, 1.4f, -0.02f, 0.3f,
+            0.6f, 1f, 0.03f, 1f, 1f, 1f, 0.1f, 0.2f, 0.3f, 1f, 1f,
+            72f, 3.8f, 80f, 800f, 1.2f, 1f, -0.4f, 0.6f, -0.8f,
+            1.4f, 0.7f, 0.8f, 1.15f, 4f, 2f, 0f, 0f, 0f, 0f, 0f, 0f, 0f, 0f
+    };
     private static boolean loggedUnavailable;
     private static volatile ClassLoader sysuiLoader;
     private static volatile Context sysuiContext;
+    private static volatile Context fixedGlassContext;
     private static final java.util.HashMap<View, ModalShadeState> MODAL_SHADES =
             new java.util.HashMap<>();
 
@@ -125,7 +136,9 @@ final class MiGlassCardPort {
         if (root == null) return false;
         Context context = sysuiContext != null ? sysuiContext : root.getContext();
         try {
-            ClassLoader loader = sysuiLoader != null ? sysuiLoader : context.getClassLoader();
+            ClassLoader loader = sysuiLoader != null ? sysuiLoader
+                    : MergeShadeModule.systemUiLoader();
+            if (loader == null) loader = context.getClassLoader();
             Class<?> blurUtil = Class.forName(
                     "com.miui.systemui.notification.MiuiBaseNotifUtil", false, loader);
             boolean enabled = Boolean.TRUE.equals(blurUtil.getMethod(
@@ -378,6 +391,89 @@ final class MiGlassCardPort {
         }
     }
 
+    /**
+     * The native group-collapse button has its own glass effect
+     * (GroupCollapseButtonGlassEffect), not the notification-card recipe.
+     * Replay that exact sequence on a module-owned fixed button.
+     */
+    static boolean applyToCollapseButton(View button) {
+        if (button == null || FIXED_ACTIVE.containsKey(button)) return button != null;
+        Context context = button.getContext();
+        Context nativeContext = sysuiContext != null ? sysuiContext : fixedGlassContext(context);
+        try {
+            ClassLoader loader = sysuiLoader != null ? sysuiLoader
+                    : MergeShadeModule.systemUiLoader();
+            if (loader == null) loader = context.getClassLoader();
+            Class<?> glass = Class.forName("com.miui.systemui.util.MiGlassCompat", false, loader);
+            rememberSystemUiLoader(loader);
+            FIXED_ORIGINAL.put(button, button.getBackground());
+            invokeStatic(glass, "setMiViewMaterialTypeCompat",
+                    new Class<?>[]{int.class, View.class}, 0, button);
+            int transparentId = resource(nativeContext, "notification_heads_up_transparent_bg",
+                    "drawable", 0x7f08184c);
+            Drawable transparent = nativeContext.getResources().getDrawable(
+                    transparentId, nativeContext.getTheme());
+            button.setBackground(transparent);
+
+            int color1 = resourceId(nativeContext,
+                    "collapse_group_notification_button_notification_center_color_1", "color", 0x7f0600a5);
+            int color2 = resourceId(nativeContext,
+                    "collapse_group_notification_button_notification_center_color_2", "color", 0x7f0600a6);
+            int mode1 = resourceId(nativeContext,
+                    "collapse_group_notification_button_mode_1", "integer", 0x7f0c002d);
+            int mode2 = resourceId(nativeContext,
+                    "collapse_group_notification_button_mode_2", "integer", 0x7f0c002e);
+            Class<?> util = Class.forName(
+                    "com.android.systemui.statusbar.notification.utils.NotificationUtil", false, loader);
+            Method blend = util.getMethod("applyElementViewBlend", Context.class, View.class,
+                    boolean.class, int.class, int.class, int.class, int.class, boolean.class);
+            blend.invoke(null, nativeContext, button, false,
+                    nativeContext.getColor(color1), nativeContext.getResources().getInteger(mode1),
+                    nativeContext.getColor(color2), nativeContext.getResources().getInteger(mode2), false);
+
+            invokeStatic(glass, "setMiViewMaterialTypeCompat",
+                    new Class<?>[]{int.class, View.class}, 1, button);
+            invokeStatic(glass, "setMiGlassCompat", new Class<?>[]{View.class, float[].class},
+                    button, COLLAPSE_GLASS_PARAMS);
+            FIXED_ACTIVE.put(button, Boolean.TRUE);
+            updateFixedGlassSize(button, button.getWidth(), button.getHeight());
+            button.addOnLayoutChangeListener((v, left, top, right, bottom,
+                                             oldLeft, oldTop, oldRight, oldBottom) ->
+                    updateFixedGlassSize(v, right - left, bottom - top));
+            Log.i(TAG, "MiGlass collapse-button style apply: view="
+                    + button.getClass().getSimpleName() + " width=" + button.getWidth()
+                    + " height=" + button.getHeight());
+            return true;
+        } catch (Throwable t) {
+            FIXED_ACTIVE.remove(button);
+            Drawable original = FIXED_ORIGINAL.remove(button);
+            if (original != null) {
+                try { button.setBackground(original); } catch (Throwable ignored) { }
+            }
+            Log.w(TAG, "MiGlass collapse-button style apply unavailable", t);
+            return false;
+        }
+    }
+
+    private static void updateFixedGlassSize(View button, int width, int height) {
+        if (button == null || !FIXED_ACTIVE.containsKey(button) || width <= 0 || height <= 0) return;
+        int[] previous = FIXED_LAST_SDF.get(button);
+        if (previous != null && previous[0] == width && previous[1] == height) return;
+        try {
+            ClassLoader loader = sysuiLoader != null ? sysuiLoader
+                    : MergeShadeModule.systemUiLoader();
+            if (loader == null) loader = button.getClass().getClassLoader();
+            Class<?> glass = Class.forName("com.miui.systemui.util.MiGlassCompat", false, loader);
+            invokeStatic(glass, "setMiGlassSdfMaxSizeCompat",
+                    new Class<?>[]{View.class, float.class, float.class},
+                    button, (float) width, (float) height);
+            FIXED_LAST_SDF.put(button, new int[]{width, height});
+            Log.i(TAG, "MiGlass collapse-button SDF w=" + width + " h=" + height);
+        } catch (Throwable t) {
+            Log.w(TAG, "MiGlass collapse-button SDF update unavailable", t);
+        }
+    }
+
     static void updateModalHeight(View row, int width, int height) {
         if (row == null || !MODAL_ACTIVE.containsKey(row) || width <= 0 || height <= 0) return;
         int[] previous = MODAL_LAST_SDF.get(row);
@@ -452,6 +548,25 @@ final class MiGlassCardPort {
 
     private static void rememberSystemUiContext(Context context) {
         if (sysuiContext == null && context != null) sysuiContext = context;
+    }
+
+    /** Plugin Context cannot resolve SystemUI resource IDs; use its package context here. */
+    private static Context fixedGlassContext(Context pluginContext) {
+        if (fixedGlassContext != null) return fixedGlassContext;
+        try {
+            Context c = pluginContext.createPackageContext("com.android.systemui",
+                    Context.CONTEXT_INCLUDE_CODE | Context.CONTEXT_IGNORE_SECURITY);
+            fixedGlassContext = c;
+            return c;
+        } catch (Throwable t) {
+            Log.w(TAG, "collapse-button SystemUI resource context unavailable", t);
+            return pluginContext;
+        }
+    }
+
+    /** The collapse-button glass installs a native outline provider that reads SystemUI resources. */
+    static Context collapseButtonContext(Context pluginContext) {
+        return fixedGlassContext(pluginContext);
     }
 
     private static float[] normalGlassParams(Context context, ClassLoader loader) throws Exception {

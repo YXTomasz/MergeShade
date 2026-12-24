@@ -40,6 +40,12 @@ public class MergeShadeModule extends XposedModule {
         return pluginLoaderRef;
     }
     private static volatile ClassLoader pluginLoaderRef;
+    private static volatile ClassLoader systemUiLoaderRef;
+
+    /** SystemUI 本体 ClassLoader（MiGlassCompat 等系统类在这里，不是插件 loader）。 */
+    static ClassLoader systemUiLoader() {
+        return systemUiLoaderRef;
+    }
     private volatile boolean systemHooksInstalled;
     private volatile boolean pluginHooksInstalled;
     private volatile boolean fullStatusBarHotZoneLogged;
@@ -64,6 +70,7 @@ public class MergeShadeModule extends XposedModule {
     private void installSystemHooks(ClassLoader cl) {
         if (systemHooksInstalled) return;
         systemHooksInstalled = true;
+        systemUiLoaderRef = cl;
         installNativeListHook(cl);
         installNativeGroupHooks(cl);
         try {

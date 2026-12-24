@@ -484,8 +484,9 @@ public final class NotificationOverlayView extends FrameLayout {
         countView.setShadowLayer(Math.max(1f, dpF(3)), 0, dpF(1), 0x66000000);
         header.addView(countView, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
+        Context topGlassContext = MiGlassCardPort.collapseButtonContext(context);
         // 历史通知入口：全部清除左边的小圆图标（系统保留原生历史通知页面）
-        FrameLayout historyBtn = new FrameLayout(context);
+        FrameLayout historyBtn = new FrameLayout(topGlassContext);
         historyBtn.setClickable(true);
         historyBtn.setFocusable(true);
         historyBtn.setContentDescription("历史通知");
@@ -494,17 +495,18 @@ public final class NotificationOverlayView extends FrameLayout {
         histBg.setColor(0x1FFFFFFF);
         histBg.setStroke(Math.max(1, dp(1)), 0x40FFFFFF);
         historyBtn.setBackground(histBg);
-        HistoryIconView histIcon = new HistoryIconView(context);
+        HistoryIconView histIcon = new HistoryIconView(topGlassContext);
         FrameLayout.LayoutParams histIconLp = new FrameLayout.LayoutParams(dp(20), dp(20));
         histIconLp.gravity = Gravity.CENTER;
         historyBtn.addView(histIcon, histIconLp);
         historyBtn.setOnClickListener(v -> listener.onOpenNotificationHistory());
+        historyBtn.setOnTouchListener(new MediaPressFeedback());
         LinearLayout.LayoutParams histBtnLp = new LinearLayout.LayoutParams(dp(32), dp(32));
         histBtnLp.rightMargin = dp(5);
         header.addView(historyBtn, histBtnLp);
 
         // 全部清除：始终显示；没有可清除通知时置灰（偏淡、无点击效果）
-        clearAllBtn = new TextView(context);
+        clearAllBtn = new TextView(topGlassContext);
         clearAllBtn.setText("全部清除");
         clearAllBtn.setTextColor(0xE6FFFFFF);
         clearAllBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
@@ -518,7 +520,12 @@ public final class NotificationOverlayView extends FrameLayout {
         clearAllBtn.setOnClickListener(v -> {
             if (clearAllEnabled) listener.onDismissAll();
         });
+        clearAllBtn.setOnTouchListener(new MediaPressFeedback());
         header.addView(clearAllBtn, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        // 与分组标题栏的原生收起按钮使用同一套 GroupCollapseButtonGlassEffect 材质。
+        MiGlassCardPort.applyToCollapseButton(historyBtn);
+        MiGlassCardPort.applyToCollapseButton(clearAllBtn);
 
         // 列表
         scrollView = new BounceScrollView(context);
