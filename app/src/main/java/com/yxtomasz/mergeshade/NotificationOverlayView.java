@@ -1037,10 +1037,11 @@ public final class NotificationOverlayView extends FrameLayout {
             data = applyMediaPin(data);
             lastItems = data;
             List<StackEntryModel> tree = NativeListBridge.models();
-            boolean nativeSource = tree != null;
-            if (!nativeSource) tree = StackEntryModel.flat(data);
-            tree = StackEntryModel.withModuleMedia(tree, data);
-            experimentalStack.submitTree(tree);
+        boolean nativeSource = tree != null;
+        if (!nativeSource) tree = StackEntryModel.flat(data);
+        tree = StackEntryModel.withModuleMedia(tree, data);
+        tree = StackEntryModel.sortForDisplay(tree);
+        experimentalStack.submitTree(tree);
             if (mediaRefs.isEmpty()) stopMediaTicker(); else startMediaTicker();
             int count = 0;
             boolean clearable = false;

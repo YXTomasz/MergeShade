@@ -7,6 +7,8 @@ import java.util.HashMap;
 import java.util.Map;
 import java.util.Set;
 import java.util.HashSet;
+import java.text.Collator;
+import java.util.Locale;
 
 /** Module-side render model; group summary is the group's own content, not another root. */
 final class StackEntryModel {
@@ -47,6 +49,50 @@ final class StackEntryModel {
     }
 
     boolean isModuleMedia() { return "module-media".equals(kind); }
+
+    /**
+     * Top-level display order: media controls (by app name), ongoing
+     * notifications, live-progress notifications, then the existing native
+     * order. Sorting is stable, so unclassified rows keep their relative
+     * order and equal media app names keep theirs.
+     */
+    static List<StackEntryModel> sortForDisplay(List<StackEntryModel> nodes) {
+        if (nodes == null || nodes.size() < 2) return nodes;
+        final Collator names = Collator.getInstance(Locale.CHINA);
+        names.setStrength(Collator.SECONDARY);
+        List<StackEntryModel> out = new ArrayList<>(nodes);
+        Collections.sort(out, (a, b) -> {
+            int ta = displayTier(a);
+            int tb = displayTier(b);
+            if (ta != tb) return Integer.compare(ta, tb);
+            if (ta == 0) return names.compare(mediaAppSortName(a), mediaAppSortName(b));
+            return 0;
+        });
+        return out;
+    }
+
+    private static int displayTier(StackEntryModel node) {
+        if (node == null) return 3;
+        DataStore.Item item = node.item;
+        if (node.isModuleMedia() || isMediaItem(item)) return 0;
+        if (item != null && item.ongoing) return 1;
+        if (item != null && item.progress >= 0
+                && (item.progressMax > 0 || item.progressIndeterminate)) return 2;
+        return 3;
+    }
+
+    private static boolean isMediaItem(DataStore.Item item) {
+        return item != null && (item.isMedia
+                || (item.template != null && item.template.contains("MediaStyle")));
+    }
+
+    private static String mediaAppSortName(StackEntryModel node) {
+        DataStore.Item item = node == null ? null : node.item;
+        if (item == null) return "";
+        String name = item.appLabel;
+        if (name == null || name.trim().isEmpty()) name = item.pkg;
+        return name == null ? "" : name.trim();
+    }
 
     /**
      * Media remains a module-owned item from the existing listener snapshot/ranking.
