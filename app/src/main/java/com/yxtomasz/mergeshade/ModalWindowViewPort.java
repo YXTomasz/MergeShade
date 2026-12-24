@@ -862,6 +862,7 @@ final class ModalWindowViewPort {
             mModalContentView.selectLayout(true, false);
         }
         row.setAlpha(1f);
+        row.setGlassOutlineAnimating(true);
 
         ViewGroup.LayoutParams rawLp = row.getLayoutParams();
         // 第1项：MODAL_ROW_ACTUAL_HEIGHT 语义。高度走 row.setActualHeight()，不再写 LayoutParams.height。
@@ -919,6 +920,7 @@ final class ModalWindowViewPort {
                 mModalRow.setScaleX(1f);
                 mModalRow.setScaleY(1f);
                 if (fEndHeight > 0) mModalRow.setActualHeight(fEndHeight);
+                mModalRow.setGlassOutlineAnimating(false);
                 mModalRow.requestLayout();
             }
         });
@@ -1033,6 +1035,7 @@ final class ModalWindowViewPort {
         mIsExitAnimating = true;
 
         final ModalNotificationRow row = mModalRow;
+        row.setGlassOutlineAnimating(true);
         cancelAnimator(mRowAnimator);
         ViewGroup.LayoutParams rawLp = row.getLayoutParams();
         int startHeight = row.getActualHeight();
@@ -1102,6 +1105,7 @@ final class ModalWindowViewPort {
                 if (mRowAnimator == animation) mRowAnimator = null;
                 if (mCancelled || mDestroyed) return;
                 if (mLayer != null) mLayer.setAlpha(1f);
+                row.setGlassOutlineAnimating(false);
                 android.util.Log.i(MergeShadeModule.TAG, "modalPort.exit.end rowH="
                         + row.getHeight() + " actual=" + row.getActualHeight()
                         + " lp=" + (row.getLayoutParams() != null ? row.getLayoutParams().height : -99));

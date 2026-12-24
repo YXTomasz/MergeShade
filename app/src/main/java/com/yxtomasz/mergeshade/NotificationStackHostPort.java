@@ -55,6 +55,11 @@ final class NotificationStackHostPort extends ViewGroup {
     private View pendingSwipeDismissView;
     private final List<View> exitingViews = new ArrayList<>();
 
+    /** Modal copies rebuild from the Item, but need the native source state for the real glass background. */
+    static NativeRowStatePort nativeStateForSourceRow(View row) {
+        return row instanceof TreeRow ? ((TreeRow) row).nativeState : null;
+    }
+
     NotificationStackHostPort(Context context, Actions actions, MediaCards mediaCards) {
         super(context);
         this.actions = actions;

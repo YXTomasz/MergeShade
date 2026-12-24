@@ -19,6 +19,9 @@ class ModalNotificationRow extends FrameLayout {
     private int mCollapsedHeight;
     private int mExpandedHeight;
     private boolean mIsRowInModalState;
+    private NativeRowBackgroundPort mGlassBackground;
+    private int mGlassLogW;
+    private int mGlassLogH;
     /** 原生 miniBar 子 view（heads_up_mini_window_bar 的 R.id.mini_window_bar）及其 marginBottom。 */
     private View mMiniBar;
     private int mMiniBarMarginBottom;
@@ -55,6 +58,10 @@ class ModalNotificationRow extends FrameLayout {
         if (mActualHeight == h) return;
         mActualHeight = h;
         mPrivateLayout.setActualHeight(h);
+        if (mGlassBackground != null) {
+            mGlassBackground.setNativeActualHeight(h);
+            MiGlassCardPort.updateHeight(mGlassBackground, h);
+        }
         // 本工程的行是 FrameLayout（非原生 ExpandableNotificationRow 的完整 onMeasure/onLayout 链）。
         // 只靠子 View mActualHeight 时 row 的 WRAP_CONTENT 高度在部分布局轮次没有跟着缩；
         // 这里同步行自身的显式高度，保证 MODAL_ROW_ACTUAL_HEIGHT 的视觉结果等于 actualHeight。
@@ -88,6 +95,22 @@ class ModalNotificationRow extends FrameLayout {
     @Override
     protected void onLayout(boolean changed, int left, int top, int right, int bottom) {
         super.onLayout(changed, left, top, right, bottom);
+        if (mGlassBackground != null) {
+            int h = getActualHeight() > 0 ? getActualHeight() : getHeight();
+            mGlassBackground.setNativeActualHeight(h);
+            MiGlassCardPort.updateHeight(mGlassBackground, h);
+            if (getWidth() > 0 && h > 0
+                    && (mGlassLogW != getWidth() || mGlassLogH != h)) {
+                mGlassLogW = getWidth();
+                mGlassLogH = h;
+                View bg = mGlassBackground.background;
+                android.util.Log.i(MergeShadeModule.TAG, "modal glass bg state w=" + getWidth()
+                        + " h=" + getHeight() + " actualH=" + h + " bg=" + bg.getWidth()
+                        + "x" + bg.getHeight() + " bgActual=" + mGlassBackground.nativeActualHeight()
+                        + " vis=" + bg.getVisibility() + " alpha=" + bg.getAlpha()
+                        + " attached=" + bg.isAttachedToWindow() + " bgParent=" + bg.getParent());
+            }
+        }
         if (mMiniBar != null) {
             // FrameLayout 布局会把 miniBar 的 top 重新摆到一个奇怪的位置（实测 top=474，row 高 503，
             // 导致 getY=946 落在卡片外）。布局完再按原生的 updateMiniBarTranslation 公式把 Y 定回来。
@@ -172,6 +195,24 @@ class ModalNotificationRow extends FrameLayout {
     }
 
     int getActualHeight() { return mActualHeight; }
+
+    /** Native glass background must live inside the modal row, behind ModalContentView. */
+    void setGlassBackground(NativeRowBackgroundPort holder) {
+        if (holder == null || holder.background == null) return;
+        View background = holder.background;
+        if (background.getParent() instanceof ViewGroup) {
+            ((ViewGroup) background.getParent()).removeView(background);
+        }
+        mGlassBackground = holder;
+        addView(background, 0, new FrameLayout.LayoutParams(
+                LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT));
+    }
+
+    void setGlassOutlineAnimating(boolean animating) {
+        if (mGlassBackground != null) {
+            MiGlassCardPort.setOutlineAnimating(mGlassBackground, animating);
+        }
+    }
 
     void setIsRowInModalState(boolean v) { mIsRowInModalState = v; }
     boolean isRowInModalState() { return mIsRowInModalState; }

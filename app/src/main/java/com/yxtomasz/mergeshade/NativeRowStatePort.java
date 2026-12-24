@@ -516,6 +516,30 @@ final class NativeRowStatePort {
         }
     }
 
+    /**
+     * Clone a background that is already attached to one of this host's cloned
+     * rows. Used by the modal row: it needs its own NotificationBackgroundView
+     * child, but cannot steal the list row's background.
+     */
+    static View cloneNativeBackgroundView(View source) {
+        try {
+            Drawable original = (Drawable) field(source, "mBackground");
+            if (original == null || original.getConstantState() == null) return null;
+            Class<?> type = source.getClass();
+            Object clone = type.getConstructor(Context.class, AttributeSet.class)
+                    .newInstance(source.getContext(), null);
+            Drawable copied = original.getConstantState()
+                    .newDrawable(source.getContext().getResources()).mutate();
+            type.getMethod("setCustomBackground", Drawable.class).invoke(clone, copied);
+            View background = (View) clone;
+            syncNativeBackgroundView(background, source);
+            return background;
+        } catch (ReflectiveOperationException | RuntimeException e) {
+            Log.w(MergeShadeModule.TAG, "modal native background clone unavailable", e);
+            return null;
+        }
+    }
+
     /** Keep the cloned background's state tied to the original row during refreshes. */
     boolean syncNativeBackground(View wrapper) {
         return syncNativeBackground(wrapper, false);

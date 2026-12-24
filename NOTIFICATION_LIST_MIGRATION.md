@@ -865,3 +865,22 @@ P1 本轮部署：Gradle assembleDebug 成功，ADB install -r Success，SystemU
 - **问题**：新 `TreeRow` 绑定原生 contracted 模板后未给 2025 messaging 模板自带的 `android:id/expand_button`（0x102032e）设置 listener，所以点击右侧箭头无反应。用户明确选择“映射到模态就行，不用重新做原位展开”。
 - **修复**：`attachExpandButtonToManage(nativeContent)` 对该按钮设置点击，非分组行且当前有 Item、动画空闲时调用既有 `actions.manage(currentItem, TreeRow.this)`（与旧列表 `attachNativeExpandButtonClick` 的进入 `beginManagePress` 映射一致）。其余按钮/父级手势不改变。
 - **验证**：用户真机确认点击 messaging 展开按钮进入既有通知管理模态，其他点击/长按/滑动正常；PID `14487`。`:app:testDebugUnitTest`、`:app:assembleDebug` 通过。原位展开未做（按用户要求）。
+
+### 第85–86轮：独立模态玻璃偏暗，控制变量实机验证（2026-12-24）
+
+- 将模态宿主双玻璃半径从额外覆盖的 40/500 恢复为容器参数 110/110；构建、ADB 安装、重启 SystemUI 后，卡片仍偏暗。半径不等于亮度；该差异不能解释当前现象。
+- 加入仅由 `debug.mergeshade.modalglass` 属性控制的临时实验入口，使用静态 Settings 背景、同一通知、固定取样点。`round85_static_{baseline,shade,contain,exclude,passoff}.png` 和 `round85_ab_static.log`：基线三个卡片内部 RGB 为 (52,52,52)/(54,54,53)/(63,63,63)；shade/contain/exclude 完全相同。shade 将卡片外部 (23,62,115) 改为 (23,32,59)，但不改变玻璃内部，故不采用全屏遮罩。passoff 内部降至 (44,44,44)/(44,44,44)/(51,51,51)，说明 pass-window 采样正在起作用，禁用更暗。
+- `round86_{baseline,wide,raw,noradius}.png`、`round86_ab.log`：同一静态背景下，基线内部 (51,57,65)/(57,57,57)/(63,63,63)；wide= (52,56,62)/(57,57,57)/(63,63,63)，改变半径效果极小；raw= (31,41,56)/(38,38,38)/(35,36,36)，设置宿主背景模式 0 更暗；noradius 与基线相同。三轮 assembleDebug、安装、SystemUI 重启均通过，测试后清空实验属性。未发现采样日志对应的崩溃。尚未修复偏暗；下一轮优先隔离卡片玻璃所在窗口与材质初始化时序，不用额外颜色补偿掩盖问题。
+### 第87–89轮：同窗口采样实验及回退
+
+- 第87轮在静态背景下验证材质重新同步无改善；700ms 延迟将玻璃背景移动到列表窗口的实验（`../work/round88_samewindow.png`）由用户明确确认：模态展开稳定后玻璃亮度与列表一致，但展开过程中仍偏暗。该延迟是实验实现，说明窗口采样路径显著影响亮度；不能仅凭这一结果断言具体 GPU 重复混色次数。
+- 第89轮尝试自第一帧将玻璃背景放在列表窗口，结合行位置、缩放、透明度、实际高度同步。构建及安装成功，用户实测玻璃背景发生明显位置偏移，拒绝该方案。
+- 按用户要求回退到第85轮前的初始实现：移除同窗口背景搬移、几何监听、延迟实验、属性分支和混色实验调用；恢复宿主双半径覆盖 40/500，保留此前已有的模态背景子 View、玻璃材质和列表逻辑。不再继续试验。研究结论保留；初版玻璃偏暗问题仍存在。
+- 回退版本 `:app:assembleDebug` 成功，ADB install -r 成功，SystemUI PID 14321 → 17251。未再次执行触屏实验，等待用户确认位置恢复。
+
+### 第90轮（收口）：实验列表模态改为同窗口渲染，玻璃与列表一致
+
+- 用户提供的结论：模态玻璃偏暗是“二次模糊”的结果；原生模态不会在已经模糊的界面上再叠一次窗口级模糊。前几轮把玻璃背景搬到列表窗口/调 radius 都是在采样结果上试参数，未触及根因。
+- **根因与最终路径**：实验列表来源的 `TreeRow` 模态（`NotificationStackHostPort.nativeStateForSourceRow(sourceRow) != null`）不再走独立 `ModalHost`（新 WindowManager 窗口自带 backdrop，叠在已模糊的控制中心窗口上会二次模糊并变暗），改走 `NotificationOverlayView` 同一窗口内的 `ManageLayer + ModalWindowViewPort` 路径；模态卡的 `ModalNotificationRow` 仍保留从源行原生状态克隆、应用 MiGlass 的 `NotificationBackgroundView` 子层。玻璃因此直接复用列表窗口已有的 backdrop，和列表/原生模态是同一套混色。旧列表入口仍走原 `ModalHost`，未改动其路径。
+- 其他随同修正：`ModalNotificationRow.setGlassBackground` 把原生背景子 View 加到 `ModalContentView` 之前；`setActualHeight`/`onLayout` 同步原生背景 actualHeight 与 MiGlass SDF；进入/退出动画期间通过 `MiGlassCardPort.setOutlineAnimating` 设置 `outlineIsAnimating=true`（原生展开参数），结束恢复 false。全屏 `shade_background`、窗口级 `applyContainerViewBlur`/复制 blur 环境等实验调用已从实验列表模态路径移除。
+- **验证**：用户真机确认“玻璃一致，模态功能正常”（PID `19988`）；普通模态、展开组内子模态、菜单、展开/收起、退出均无回归。`:app:testDebugUnitTest`、`:app:assembleDebug` 通过；`../work/round84_*` 保留参数/采样日志证据。

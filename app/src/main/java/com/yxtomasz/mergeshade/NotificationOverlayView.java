@@ -5740,6 +5740,40 @@ public final class NotificationOverlayView extends FrameLayout {
         return copy;
     }
 
+    /**
+     * The experimental list's glass lives on a cloned native
+     * NotificationBackgroundView. A modal is a rebuilt row, so it needs its own
+     * clone as a background child (behind ModalContentView) rather than the old
+     * gradient drawable. This only engages when the source list row actually
+     * has such a native background; legacy rows keep cardBackground().
+     */
+    private void attachModalGlassBackground(ModalNotificationRow row, View sourceRow) {
+        try {
+            NativeRowStatePort source = NotificationStackHostPort.nativeStateForSourceRow(sourceRow);
+            if (source == null) return;
+            // Clone from the original native background, exactly like an experimental list row:
+            // cloning the already-glassed list clone loses the original gradient/state on re-apply.
+            View wrapped = source.wrapWithNativeBackground(new View(sourceRow.getContext()));
+            if (!(wrapped instanceof NativeRowBackgroundPort)) return;
+            NativeRowBackgroundPort holder = (NativeRowBackgroundPort) wrapped;
+            if (holder.background == null) return;
+            View background = holder.background;
+            // Group children's native source background is GONE while the local
+            // group is expanded; the list path forces it visible for that case.
+            source.syncNativeBackground(holder, true);
+            if (!MiGlassCardPort.apply(holder)) {
+                Log.w(MergeShadeModule.TAG, "modal glass background apply failed; keeping gradient");
+                return;
+            }
+            row.setBackground(null);
+            row.setGlassBackground(holder);
+            Log.i(MergeShadeModule.TAG, "modal glass background attached class="
+                    + background.getClass().getSimpleName());
+        } catch (Throwable t) {
+            Log.w(MergeShadeModule.TAG, "modal glass background attach failed; keeping gradient", t);
+        }
+    }
+
     private void appendManageAppSuffix(View row, DataStore.Item item) {
         try {
             TextView tv = rowTitleViews.get(row);
@@ -7128,10 +7162,19 @@ public final class NotificationOverlayView extends FrameLayout {
         // 模态副本（对应原生 ModalRowInflater 的 modalRow）：重新构建一份同样的行，原列表行原封不动。
         // 原列表行留着不删、不占位、不搬走 -> 退出时不需要 addView 回去 -> 不会「完成后下跳」。
         final View row = createModalCopy(item, group);
+        if (!group && row instanceof ModalNotificationRow) {
+            attachModalGlassBackground((ModalNotificationRow) row, source);
+        }
         final RowAction action = (!group && expandAction) ? rowActions.get(row) : null;
         final boolean doExpand = action != null;
-        // 第3步续：新模态（原生模板 ModalNotificationRow）走独立 ModalHost；旧 ManageLayer 只留给 fallback。
-        if (!group && row instanceof ModalNotificationRow) {
+        // Experimental-list modals reuse the list window's existing glass backdrop:
+        // a new WindowManager window applies its own blur and darkness on top of
+        // the already-blurred control-center window. Use the same-window
+        // ManageLayer/ModalWindowViewPort path for rows coming from the
+        // experimental TreeRow; legacy entry points keep the ModalHost path.
+        boolean experimentalGlassSource =
+                NotificationStackHostPort.nativeStateForSourceRow(sourceRow) != null;
+        if (!group && row instanceof ModalNotificationRow && !experimentalGlassSource) {
             enterModalHostMode(sourceRow, item, (ModalNotificationRow) row, autoKeyboard);
             return;
         }
