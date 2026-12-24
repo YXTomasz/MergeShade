@@ -468,8 +468,8 @@ final class NativeViewWrapperLite implements TransformableViewLite {
     /**
      * 对应两个 wrapper 的 onContentUpdated：
      *  - BigText：title 可换行最多 3 行、big_text 最多 8 行、END ellipsize；
-     *  - 文字颜色走 updateTransparentBgAndTextColor(entry, true) 的 dark-bg 分支
-     *    （标题 #e6ffffff、正文 #80ffffff、时间 #33ffffff）。
+     *  - 文字颜色走 dark-bg 分支，但按本工程统一配色：
+     *    标题 #e6ffffff、正文 #e6ffffff、时间 #b3ffffff、进度说明 #ccffffff。
      * 原生只在非 colorized 通知上覆盖这些颜色；colorized 通知由 binder 自己设置。
      */
     void onContentUpdated(boolean darkBackground) {
@@ -560,7 +560,7 @@ final class NativeViewWrapperLite implements TransformableViewLite {
     /** InboxStyle 模板的 inbox_text0..6 没被 applyDarkTextColors 覆盖（原生走 Miui.Notification.Text 浅色样式）。 */
     private void applyInboxLineColors(boolean darkBackground) {
         try {
-            int cText = darkBackground ? color("notification_text_color_with_bg_dark", 0x80ffffff)
+            int cText = darkBackground ? 0xE6FFFFFF
                     : color("notification_secondary_text_color_light", Color.BLACK);
             for (int i = 0; i < 7; i++) {
                 View v = find("inbox_text" + i);
@@ -1169,14 +1169,16 @@ final class NativeViewWrapperLite implements TransformableViewLite {
             if (colorized) return;
             int cTitle = darkBackground ? color("notification_title_color_with_bg_dark", 0xe6ffffff)
                     : color("notification_primary_text_color_light", Color.BLACK);
-            int cText = darkBackground ? color("notification_text_color_with_bg_dark", 0x80ffffff)
+            int cText = darkBackground ? 0xE6FFFFFF
                     : color("notification_secondary_text_color_light", Color.BLACK);
-            int cTime = darkBackground ? color("notification_time_color_with_bg_dark", 0x33ffffff)
+            int cTime = darkBackground ? 0xB3FFFFFF
                     : color("notification_time_color", Color.BLACK);
+            int cProgress = darkBackground ? 0xCCFFFFFF : cText;
             if (title != null) title.setTextColor(cTitle);
             if (text != null) text.setTextColor(cText);
             if (bigText != null) bigText.setTextColor(cText);
-            if (subText != null) subText.setTextColor(cTime);
+            if (subText != null) subText.setTextColor(
+                    hasProgressbar(notification) ? cProgress : cTime);
             if (time != null) time.setTextColor(cTime);
             if (hasActions && actionsContainer != null) {
                 View actions = find("actions");
