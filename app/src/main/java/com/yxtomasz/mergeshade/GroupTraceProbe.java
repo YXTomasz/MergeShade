@@ -16,7 +16,7 @@ import java.util.List;
  */
 final class GroupTraceProbe {
     private static final long WINDOW_MS = 1200L;
-    private static final int MAX_LINES = 14000;
+    private static final int MAX_LINES = 20000;
     private static long session;
     private static long sequence;
     private static long startedAt;
@@ -224,10 +224,22 @@ final class GroupTraceProbe {
         Object attached = invokeNoArg(container, "getAttachedChildren");
         if (!(attached instanceof List)) return;
         List<?> children = (List<?>) attached;
-        int count = Math.min(children.size(), 8);
-        for (int i = 0; i < count; i++) {
+        int count = children.size();
+        int head = Math.min(count, 8);
+        for (int i = 0; i < head; i++) {
             Object child = children.get(i);
             if (child instanceof View) sampleRow("c" + i, (View) child, false);
+        }
+        if (count > head) {
+            log("k=FRAME_GROUP_CHILDREN count=" + count + " head=" + head);
+            // The user-observed sink/shrink happens on the final one or two
+            // children of the expanded group. Keep those rows even when a
+            // large group exceeds the regular head sampling window.
+            int tail = Math.max(head, count - 2);
+            for (int i = tail; i < count; i++) {
+                Object child = children.get(i);
+                if (child instanceof View) sampleRow("c" + i, (View) child, false);
+            }
         }
     }
 
