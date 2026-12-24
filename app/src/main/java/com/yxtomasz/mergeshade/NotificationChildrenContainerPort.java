@@ -37,6 +37,7 @@ final class NotificationChildrenContainerPort extends ViewGroup {
         this.motion = motion;
         addView(header, new LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT));
         setClipChildren(true);
+        setChildrenDrawingOrderEnabled(true);
     }
 
     void setHeader(View next) {
@@ -253,6 +254,24 @@ final class NotificationChildrenContainerPort extends ViewGroup {
     @Override protected void onLayout(boolean changed, int l, int t, int r, int b) {
         header.layout(0, headerTopInset, r - l, headerTopInset + header.getMeasuredHeight());
         updateChildrenClipping();
+    }
+
+    /**
+     * Native visual stacking puts the bottom child behind the cards above it.
+     * ViewGroup's default order paints later indices last (on top), so draw
+     * attached children from bottom to top and keep the header in front.
+     */
+    @Override protected int getChildDrawingOrder(int childCount, int drawingPosition) {
+        if (attachedChildren.isEmpty()) {
+            return drawingPosition;
+        }
+        int headerIndex = header == null ? -1 : indexOfChild(header);
+        int[] attachedViewIndexes = new int[attachedChildren.size()];
+        for (int i = 0; i < attachedViewIndexes.length; i++) {
+            attachedViewIndexes[i] = indexOfChild(attachedChildren.get(i));
+        }
+        return ChildDrawingOrderPort.order(childCount, headerIndex,
+                attachedViewIndexes, drawingPosition);
     }
 
     /** Final geometry: visible limit, actual height and child bottom clipping. */

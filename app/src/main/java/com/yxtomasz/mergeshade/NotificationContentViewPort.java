@@ -34,13 +34,17 @@ final class NotificationContentViewPort extends FrameLayout {
             }
         } else {
             // The old visual content remains alive for the whole transition.
-            // Stage 1 only holds it invisible; later stages can transform it.
+            // On expansion the old compact preview is hidden behind the full
+            // card. On collapse the old full card stays above the new compact
+            // preview so its shrink/fade remains visible for the whole window.
             if (outgoing != null && outgoing != next) {
                 removeView(outgoing);
                 outgoing = null;
             }
             if (previous != null && previous != next && previous.getParent() == this) {
-                previous.setVisibility(INVISIBLE);
+                // Both sides of the content change remain painted during the
+                // transition. The direction decides which one is above.
+                previous.setVisibility(VISIBLE);
                 previous.setAlpha(1f);
                 outgoing = previous;
             }
@@ -52,6 +56,13 @@ final class NotificationContentViewPort extends FrameLayout {
             }
             next.setAlpha(1f);
             next.setVisibility(VISIBLE);
+        }
+        if (motion.isBusy()) {
+            if (motion.isTargetExpanded()) {
+                if (selected != null) bringChildToFront(selected);
+            } else if (outgoing != null && outgoing.getParent() == this) {
+                bringChildToFront(outgoing);
+            }
         }
         requestLayout();
     }

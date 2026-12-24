@@ -63,6 +63,10 @@ final class StackMotionPort {
         return pending;
     }
 
+    boolean isTargetExpanded() {
+        return targetExpanded;
+    }
+
     float fraction() {
         return fraction;
     }
@@ -256,9 +260,11 @@ final class StackMotionPort {
             view.layout(0, 0, width, display.height);
         }
         apply(view, display);
-        if (targetHeight > display.height) {
-            // A target-sized child tree must stay painted inside the smaller
-            // displayed bounds even though the row layout itself is exact.
+        if (isBusy() || targetHeight > display.height) {
+            // During a transition a row may carry content measured for its
+            // target height (for example the compact preview while the old
+            // full card is fading above it). Clip drawing to the displayed
+            // row bounds; at rest these bounds are cleared by state apply.
             int top = Math.max(0, Math.min(display.height, display.clipTopAmount));
             view.setClipBounds(new Rect(0, top, width,
                     Math.max(top, display.height - Math.max(0, display.clipBottomAmount))));
