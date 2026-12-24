@@ -85,6 +85,11 @@ final class StackScrollAlgorithmPort {
         float clipStart = 0f;
         for (ExpandableViewStatePort state : states) {
             if (state.gone) continue;
+            // Clipping is derived from the displayed geometry and the current
+            // viewport every pass, not from a target computed at another y.
+            state.hidden = false;
+            state.clipTopAmount = 0;
+            state.clipBottomAmount = 0;
             float start = ambient.contentToViewport(state.yTranslation);
             float end = start + state.height;
             state.location = end <= 0f ? ExpandableViewStatePort.LOCATION_HIDDEN_TOP
@@ -93,7 +98,7 @@ final class StackScrollAlgorithmPort {
                 state.clipTopAmount = Math.max(state.clipTopAmount,
                         Math.min(state.height, Math.max(0, (int) (clipStart - start))));
             }
-            state.hidden |= state.location == ExpandableViewStatePort.LOCATION_HIDDEN_TOP;
+            state.hidden = state.location == ExpandableViewStatePort.LOCATION_HIDDEN_TOP;
             // No bottom/shelf cut-off yet: external viewport owns the bottom clip.
             if (!state.transparent) clipStart = Math.max(clipStart, end);
         }

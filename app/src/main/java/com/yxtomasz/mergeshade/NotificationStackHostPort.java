@@ -32,10 +32,12 @@ final class NotificationStackHostPort extends ViewGroup {
     private final MediaCards mediaCards;
     private final StackAmbientStatePort ambient = new StackAmbientStatePort();
     private final StackScrollAlgorithmPort algorithm = new StackScrollAlgorithmPort();
+    private final StackMotionPort motion;
     private final List<StackNodePort> nodes = new ArrayList<>();
     private final Map<String, StackNodePort> byKey = new LinkedHashMap<>();
     private final TextView empty;
     private boolean loggedViewport;
+    private int lastContentHeight;
     private int lastTreeRoots = -1;
     private int lastTreeNodes = -1;
     private int lastTreeBranches = -1;
@@ -46,6 +48,8 @@ final class NotificationStackHostPort extends ViewGroup {
         super(context);
         this.actions = actions;
         this.mediaCards = mediaCards;
+        motion = new StackMotionPort(this::requestLayout);
+        motion.setOnSettled(this::onMotionSettled);
         setClipChildren(false);
         ambient.paddingBetweenElements = ListMetrics.paddingBetweenElements(context);
         ambient.bundleGapHeight = ListMetrics.bundleGapHeight(context);
@@ -60,6 +64,9 @@ final class NotificationStackHostPort extends ViewGroup {
     }
 
     void submitTree(List<StackEntryModel> entries) {
+        // Never retain presentation snapshots (or an active animator) across a
+        // tree replacement; removed local rows must be collectible immediately.
+        motion.cancelImmediate();
         Map<String, StackNodePort> next = new LinkedHashMap<>();
         for (StackEntryModel entry : entries) {
             if (entry == null || entry.key == null || next.containsKey(entry.key)) continue;
@@ -149,19 +156,19 @@ final class NotificationStackHostPort extends ViewGroup {
         for (StackNodePort node : nodes) node.view.measure(childWidth, childHeight);
         readViewport();
         algorithm.resetViewStates(nodes, ambient);
+        if (motion.isBusy()) motion.setTargetContentHeight(ambient.contentHeight);
         if (nodes.isEmpty()) empty.measure(childWidth, childHeight);
-        int desired = nodes.isEmpty() ? empty.getMeasuredHeight() : ambient.contentHeight;
+        int desired = nodes.isEmpty() ? empty.getMeasuredHeight()
+                : motion.displayContentHeight(ambient.contentHeight);
+        lastContentHeight = desired;
         setMeasuredDimension(resolveSize(width, widthSpec), resolveSize(desired, heightSpec));
     }
 
     @Override protected void onLayout(boolean changed, int l, int t, int r, int b) {
         if (nodes.isEmpty()) empty.layout(0, 0, r - l, empty.getMeasuredHeight());
         readViewport();
-        for (StackNodePort node : nodes) {
-            View row = node.view;
-            row.layout(0, 0, r - l, node.state.height);
-        }
-        applyViewportStates();
+        layoutAndApply(r - l, true);
+        motion.startIfPending();
     }
 
     /** Observe the already-existing ScrollView, without applying its translation again. */
@@ -184,15 +191,45 @@ final class NotificationStackHostPort extends ViewGroup {
     }
 
     void onViewportChanged() {
-        if (readViewport() && !nodes.isEmpty()) applyViewportStates();
+        if (readViewport() && !nodes.isEmpty()) {
+            layoutAndApply(getWidth(), false);
+        }
     }
 
-    private void applyViewportStates() {
+    /**
+     * The sole presentation pass for local stack rows. Target calculation stays
+     * above this boundary; StackMotionPort writes the resulting display values.
+     */
+    private void layoutAndApply(int width, boolean layoutRows) {
         List<ExpandableViewStatePort> states = new ArrayList<>(nodes.size());
-        for (StackNodePort node : nodes) states.add(node.state);
+        for (StackNodePort node : nodes) {
+            states.add(motion.resolve(node.view, node.state));
+        }
+        // Project the displayed geometry through the current viewport after
+        // interpolation; target-position clipping would hide a row too early.
         algorithm.updateClipping(states, ambient);
-        int index = 0;
-        for (StackNodePort node : nodes) states.get(index++).applyToView(node.view);
+        for (int i = 0; i < nodes.size(); i++) {
+            StackNodePort node = nodes.get(i);
+            ExpandableViewStatePort displayed = states.get(i);
+            if (layoutRows) {
+                motion.layoutAndApply(node.view, displayed, width, node.state.height);
+            } else {
+                motion.apply(node.view, displayed);
+            }
+        }
+    }
+
+    @Override protected void onDetachedFromWindow() {
+        motion.cancelImmediate();
+        super.onDetachedFromWindow();
+    }
+
+    private void onMotionSettled() {
+        for (StackNodePort node : nodes) {
+            if (node.view instanceof TreeRow) {
+                ((TreeRow) node.view).settleTransitionViews();
+            }
+        }
     }
 
     private int dp(int n) { return Math.round(n * getResources().getDisplayMetrics().density); }
@@ -294,9 +331,9 @@ final class NotificationStackHostPort extends ViewGroup {
             groupHeader.setBackgroundColor(0xff26323d);
             groupHeader.setOnClickListener(v -> onGroupHeaderClick());
 
-            content = new NotificationContentViewPort(context);
+            content = new NotificationContentViewPort(context, motion);
             addView(content, new LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT));
-            childContainer = new NotificationChildrenContainerPort(context, groupHeader);
+            childContainer = new NotificationChildrenContainerPort(context, groupHeader, motion);
             addView(childContainer, new LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT));
             groupSurface = childContainer;
         }
@@ -344,12 +381,20 @@ final class NotificationStackHostPort extends ViewGroup {
         private void onGroupHeaderClick() {
             if (!group) return;
             boolean requested = !expanded;
+            if (isLaidOut() && !children.isEmpty()) {
+                motion.begin(requested, lastContentHeight);
+            }
             setExpanded(requested);
             updateGroupVisibility();
             requestLayout();
             Boolean original = nativeState == null ? null : nativeState.isGroupExpanded();
             Log.i(MergeShadeModule.TAG, "local group expansion: requested=" + requested
                     + " actual=" + expanded + " original=" + original);
+        }
+
+        private void settleTransitionViews() {
+            content.settleTransition();
+            for (TreeRow child : children.values()) child.settleTransitionViews();
         }
 
         private void onGroupPreviewClick(DataStore.Item item) {

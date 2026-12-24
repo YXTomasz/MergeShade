@@ -23,6 +23,8 @@ final class ExpandableViewStatePort extends StackViewStatePort {
     boolean hideSensitive;
     boolean inShelf;
     boolean transparent;
+    /** Group membership limit, separate from viewport/geometry visibility. */
+    boolean excludedByLimit;
 
     void resetViewState(View view, int intrinsicHeight) {
         reset(view);
@@ -35,6 +37,31 @@ final class ExpandableViewStatePort extends StackViewStatePort {
         hideSensitive = false;
         inShelf = false;
         transparent = false;
+        excludedByLimit = false;
+    }
+
+    /** Immutable snapshot boundary; a transition never keeps mutable target objects. */
+    ExpandableViewStatePort copy() {
+        ExpandableViewStatePort result = new ExpandableViewStatePort();
+        result.xTranslation = xTranslation;
+        result.yTranslation = yTranslation;
+        result.zTranslation = zTranslation;
+        result.scaleX = scaleX;
+        result.scaleY = scaleY;
+        result.alpha = alpha;
+        result.gone = gone;
+        result.hidden = hidden;
+        result.height = height;
+        result.clipTopAmount = clipTopAmount;
+        result.clipBottomAmount = clipBottomAmount;
+        result.notGoneIndex = notGoneIndex;
+        result.location = location;
+        result.headsUpIsVisible = headsUpIsVisible;
+        result.hideSensitive = hideSensitive;
+        result.inShelf = inShelf;
+        result.transparent = transparent;
+        result.excludedByLimit = excludedByLimit;
+        return result;
     }
 
     @Override void applyToView(View view) {

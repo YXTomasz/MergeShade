@@ -759,3 +759,15 @@ P1 本轮部署：Gradle assembleDebug 成功，ADB install -r Success，SystemU
 - **可暂不搬的部分（新目标下的最小取舍）**：完整 NSSL 状态机、其它动画事件、HUN/bundle/shelf、手势跟手展开、多组并发、跨滚动/添加删除动画、所有通知类型的 wrapper 变换。首版可限定为“静止列表中点击组头/预览 → 展开/收起，动画中再次点击可反向”。这些不是隐藏缺失：与原生在不同触发路径上的行为差异必须写明。
 - **边界**：继续复用原生模板、资源、字体、尺寸快照、实际 content binder 产出的静态内容属于模板渲染复用，不等于转移控制权；不得让原生 row/manager 接管本地 View 的 parent、测量、点击回调或动画调度。若发现某项内容 binder 必须依赖原生 row 身份，应改为绑定阶段适配/拷贝成模块拥有的 View，而不是把真实 Row 放回宿主。
 - **分阶段可行性**：第一阶段“本地分组状态 + saved-start/target 快照 + 单组本地调度 + row/background/header 角色轨道”复杂度中低、现有静态布局可复用，最适合先验证；第二阶段资源指标纯本地化、背景/header 精确角色与反向修正复杂度中；第三阶段本地 wrapper/content 高度与 TransformState 变换复杂度最高，但逻辑不依赖原生实例，仍可实现。不能把第三阶段之前的结果称为完整动画复刻；本轮的判断是架构与依赖上可行，不是已经实现或已验证视觉等价。
+
+### 第68轮：独立本地化阶段一——快照、统一坐标约定、唯一写入者与 View 生命周期（代码已安装，待真机触摸验证）
+
+- 先保存阶段前工作树基线提交 `6a9c44b`（不包含未跟踪的临时 `mergeshade.zip`）。本轮 Stage 1 独立成一次提交，不混入后续分层/物理曲线。
+- 新增 `StackMotionPort`：阶段一只用 `ValueAnimator + LinearInterpolator`，临时长度 `240ms`，不代表原生 550ms 或最终物理插值。`begin(expanded, visibleContentHeight)` 在逻辑组状态改变前把最后一次实际写入的 `presented` 状态逐一 `copy()` 成 `from` 快照；之后每帧由 `resolve(view,target)` 从快照到新本地目标做线性几何计算，不修改 target 对象。
+- **统一坐标约定**：动画几何统一使用所属容器内容区顶部向下的局部布局坐标（顶层的 y 为 host 内容坐标，组子行为 `NotificationChildrenContainerPort` 内容坐标）；动画、快照和裁剪都使用这一约定，不混入窗口绝对坐标/屏幕坐标。后续 header/背景分层也必须从本地布局坐标推导。
+- **唯一属性写入者**：顶层 host 和组子行都在 `NotificationStackHostPort.layoutAndApply()` 取得显示状态后，仅通过 `StackMotionPort.layoutAndApply()/apply()` 写 `layout`、translation、alpha/scale、visibility 和 clip；`ExpandableViewStatePort/StackViewStatePort` 不再被调用者直接应用。`reset()` 不再继承 View 上残留的动画 x/scale，避免目标值反向污染。
+- **几何连续性**：顶层行和组内子行都沿同一过渡量更新 y/height；`layoutAndApply` 先按目标几何安排内部子内容，再把实际 layout bounds（同时是触摸命中/无障碍边界）设为当前显示高度；展开时目标高于显示高度，额外设置 clip bounds 限制绘制。不要用“目标高度布局 + 只做绘制裁剪”冒充完整布局。
+- **视口与过渡分离**：`clipTop/Bottom` 和视口隐藏不参与 240ms 插值。静态审查先指出“不能直接取目标位置的视口裁剪”，最终实现为：先由 `StackMotionPort.resolve` 算出当前显示的 y/height，再由 `StackScrollAlgorithmPort.updateClipping` 用当前 `ambient` 重投影到显示几何，立即得到裁剪/视口隐藏；每一遍先清空旧裁剪，避免滚动后保留旧 hidden。`excludedByLimit` 与视口/几何 hidden 分离：超过折叠可见数量只是目标 alpha=0 并继续线性几何，过渡期间仅当当前显示 y 超出可见边界才立即隐藏，结束后再按 excludedByLimit 设 INVISIBLE。组过渡只负责 y/height（基础 alpha/scale 随线性量同步，尚未分层）。
+- **View 生命周期**：`NotificationContentViewPort` 在过渡中保留 outgoing View（阶段一保持 attached+INVISIBLE），selected 切换为目标的现成 View，不立即 remove；`settleTransition()` 只在运动结束时释放 outgoing，selected 恢复最终可见性。`StackMotionPort` 在 `submitTree` 前无条件清空 presented/animator/from（即使未在动画，也防止数据刷新删除行后强引旧 View 树），`onDetachedFromWindow` 同样取消并清理；重建后下一静态 layout 重新记录显示快照。`onMotionSettled` 递归收尾所有本地行内容。
+- **编译/安装**：Stage 1 代码 `assembleDebug` 成功；工程 adb `install -r` 成功并重启 SystemUI，当前 PID `28292`。只读静态审查先发现 presented 泄漏、假高度命中区、视口裁剪被插值/套用目标位置、limit 隐藏与视口隐藏混用，以及 host 误保留第二次 `resolve()` 导致 `f²` 与清掉 clip 等问题，均已修正：重建无条件清理 presented、实际 bounds=display.height、每帧仅 resolve 显示几何一次后用当前显示几何重投影视口、拆分 `excludedByLimit`。修正后的最终 Stage 1 内容合并回本阶段提交；随后等待用户真机触摸验证。
+- **当前未实现/仍近似**：只有整行线性几何，未移植原生 GroupExpanding/Collapse 物理曲线、事件 filter/delay、背景/header/内容分层、本地 wrapper P3 变换；header 显隐/内容从 compact 到 full 的切换仍有阶段一的即时跳变；只支持静止列表点击触发和动画中再次点击重定向，数据刷新/滚动会立即落最终状态。尚未由用户真机触摸确认，不能称为验收通过。

@@ -14,6 +14,7 @@ import java.util.Map;
  */
 final class NotificationChildrenContainerPort extends ViewGroup {
     private View header;
+    private final StackMotionPort motion;
     private final List<View> attachedChildren = new ArrayList<>();
     private final Map<View, ExpandableViewStatePort> states = new IdentityHashMap<>();
     private NativeRowStatePort.GroupLayout nativeLayout;
@@ -29,9 +30,10 @@ final class NotificationChildrenContainerPort extends ViewGroup {
     private boolean parentInShelf;
     private float parentZTranslation;
 
-    NotificationChildrenContainerPort(Context context, View header) {
+    NotificationChildrenContainerPort(Context context, View header, StackMotionPort motion) {
         super(context);
         this.header = header;
+        this.motion = motion;
         addView(header, new LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT));
         setClipChildren(true);
     }
@@ -191,8 +193,9 @@ final class NotificationChildrenContainerPort extends ViewGroup {
             child.measure(childWidth, childHeight);
             ExpandableViewStatePort state = states.get(child);
             state.resetViewState(child, child.getMeasuredHeight());
-            state.hidden = i >= limit;
-            state.alpha = state.hidden ? 0f : 1f;
+            state.excludedByLimit = i >= limit;
+            state.hidden = false;
+            state.alpha = state.excludedByLimit ? 0f : 1f;
             if (i == 0) {
                 if (childrenExpanded) {
                     // MIUI updateState adds only divider after the group header;
@@ -246,12 +249,16 @@ final class NotificationChildrenContainerPort extends ViewGroup {
             target.hideSensitive = parentHideSensitive;
             target.inShelf = parentInShelf;
             target.zTranslation = childrenExpanded ? parentZTranslation : 0f;
-            child.layout(0, 0, getWidth(), target.height);
-            target.hidden |= target.yTranslation >= visibleBottom;
-            if (target.hidden) target.alpha = 0f;
-            target.clipBottomAmount = target.hidden ? 0 : Math.max(0, Math.min(target.height,
-                    Math.round(target.yTranslation + target.height - visibleBottom)));
-            target.applyToView(child);
+            ExpandableViewStatePort state = motion.resolve(child, target);
+            boolean outsideVisibleBounds = state.yTranslation >= visibleBottom;
+            // Viewport/actual geometry hides immediately. The group visible-limit
+            // fade stays on its linear alpha track until the transition ends.
+            state.hidden = outsideVisibleBounds
+                    || (!motion.isBusy() && target.excludedByLimit);
+            if (state.hidden) state.alpha = 0f;
+            state.clipBottomAmount = state.hidden ? 0 : Math.max(0, Math.min(state.height,
+                    Math.round(state.yTranslation + state.height - visibleBottom)));
+            motion.layoutAndApply(child, state, getWidth(), target.height);
         }
     }
 }

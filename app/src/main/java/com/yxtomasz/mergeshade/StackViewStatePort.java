@@ -17,11 +17,12 @@ class StackViewStatePort {
         gone = view.getVisibility() == View.GONE;
         hidden = false;
         alpha = 1f;
-        xTranslation = view.getTranslationX();
+        // Targets must not inherit values written by a transition on the same View.
+        xTranslation = 0f;
         yTranslation = 0f;
         zTranslation = 0f;
-        scaleX = view.getScaleX();
-        scaleY = view.getScaleY();
+        scaleX = 1f;
+        scaleY = 1f;
     }
 
     void applyToView(View view) {
