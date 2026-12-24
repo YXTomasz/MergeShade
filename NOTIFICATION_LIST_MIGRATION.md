@@ -853,3 +853,9 @@ P1 本轮部署：Gradle assembleDebug 成功，ADB install -r Success，SystemU
 - **被删行 transient 退场**：`submitTree` 不再立刻移除被删 `TreeRow`。先从 `motion.reflowStartState()` 取旧显示 y/height，把旧 View 从原节点位置摘出后添加到宿主末尾，按对应 `AnimationEventPort.length` 和 filter 动画：`animateHeight` 时逐帧缩小 view layout/clip height；`animateAlpha` 时淡出；`REMOVE_SWIPED_OUT` 保持 alpha0（滑出已到0）；完成后 `removeView` 并 `motion.forgetView`。补位仍同时进行；`empty` 在有 transient 时不显示，最后一个退出后才恢复。特殊行（Section 等）仍立即移除。退场曲线的本地实现使用 `FAST_OUT_SLOW_IN` 等价 PathInterpolator，是按事件语义的近似，不是调用原生 `performRemoveAnimation` / transient container。
 - **P1 已核实（`../work/round81_native_height_trace.log`）**：用 UID2000 的 `cmd notification post -S messaging` 发可展开测试通知，在原生通知中心展开→收起后，S17/S18 的 `EVENTS` 都是 `AnimationEvent type=9 VIEW_RESIZE length=360 filter=A0H1T1X0Y1Z1S0DS0D0G0GE0 delay=0`；所有受影响行 `INIT/ANIMATE dur=360 delay=0`，translationY 自定义插值器为 `null` → 默认 FAST_OUT_SLOW_IN。于是本地无删除变化时生成 `VIEW_RESIZE`（type=9, 360ms，同 filter）不再是假设，已与原生实测对齐；删除后的补位（`REMOVE_SWIPED_OUT` / `REMOVE`）另有 round79 trace 证据。
 - **验证与状态**：`:app:testDebugUnitTest`、`:app:assembleDebug` 通过；安装真机验证的中间 PID 有28115/30864/1095。用户确认按压缩放/滑动删除/回弹/滚动/长按逻辑正常，最终确认点击或长按组预览衔接自然。`GroupTraceProbe` 仍仅作 debug 只读采集；触摸测试均由用户完成。
+
+### 第82轮：组根与组内子通知的长按/横滑归属修正
+
+- **展开态组根长按收起**：上一轮长按分支只处理 `group && !expanded`，展开态组头/收起按钮长按会走普通通知的 `actions.manage` 进入模态。现改为带子项的组根不论展开/折叠，长按都走同一个 `onGroupHeaderClick()`（折叠→展开、展开→收起）；普通通知仍走管理。
+- **组内子通知触摸归属**：父组根 `onInterceptTouchEvent` 原本对整块区域都安排按压和长按计时器，子行虽可视，父计时器仍会触发并收起整组；同时父级也可能把子行横滑误当成整组滑动。现在在组根 `ACTION_DOWN` 时检测落点：若 `expanded` 且触摸落在任一 attached child 的屏幕矩形内，父组根不缩放、不排长按、不拦截，交给子行。另将 `TreeRow` 的适用条件从“仅父=宿主”放宽为“顶层行或 `NotificationChildrenContainerPort` 的子行”，子行自己的长按管理/横滑删除才真正执行。
+- **验证**：用户真机确认长按收起按钮直接收起、组内子通知长按进入管理、横滑只删该子通知、折叠组长按展开和普通通知长按管理均正常；PID `12338`。`:app:testDebugUnitTest`、`:app:assembleDebug` 通过；未改原生事件/曲线。

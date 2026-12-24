@@ -501,7 +501,7 @@ final class NotificationStackHostPort extends ViewGroup {
             swipeLongPressed = true;
             swipeTracking = false;
             DataStore.Item item = currentItem;
-            if (group && !expanded && !children.isEmpty()) {
+            if (group && !children.isEmpty()) {
                 onGroupHeaderClick();
             } else {
                 resetPressScale();
@@ -541,8 +541,20 @@ final class NotificationStackHostPort extends ViewGroup {
                 }
                 return true;
             }
-            if (motion.isBusy() || getParent() != NotificationStackHostPort.this
+            boolean topLevelRow = getParent() == NotificationStackHostPort.this;
+            boolean groupChildRow = getParent() instanceof NotificationChildrenContainerPort;
+            if (motion.isBusy() || (!topLevelRow && !groupChildRow)
                     || currentItem == null || swipeSettling) {
+                return false;
+            }
+            if (ev.getActionMasked() == MotionEvent.ACTION_DOWN
+                    && isTouchInsideExpandedChild(ev)) {
+                // Expanded group children own their touch entirely: parent must
+                // not press-scale the whole group, start its long-press timer,
+                // or intercept a horizontal swipe as a group swipe.
+                removeCallbacks(swipeLongPressTask);
+                swipeTracking = false;
+                swipeDragging = false;
                 return false;
             }
             switch (ev.getActionMasked()) {
@@ -593,6 +605,23 @@ final class NotificationStackHostPort extends ViewGroup {
                 default:
                     return false;
             }
+        }
+
+        private boolean isTouchInsideExpandedChild(MotionEvent ev) {
+            if (!group || !expanded || children.isEmpty()) return false;
+            float rawX = ev.getRawX();
+            float rawY = ev.getRawY();
+            int[] loc = new int[2];
+            for (TreeRow child : children.values()) {
+                if (child == null || child.getParent() != childContainer
+                        || child.getVisibility() == GONE) continue;
+                child.getLocationOnScreen(loc);
+                if (rawX >= loc[0] && rawX < loc[0] + child.getWidth()
+                        && rawY >= loc[1] && rawY < loc[1] + child.getHeight()) {
+                    return true;
+                }
+            }
+            return false;
         }
 
         @Override public boolean onTouchEvent(MotionEvent ev) {
