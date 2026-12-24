@@ -58,13 +58,26 @@ final class NotificationContentViewPort extends FrameLayout {
             next.setVisibility(VISIBLE);
         }
         if (motion.isBusy()) {
-            if (motion.isTargetExpanded()) {
-                if (selected != null) bringChildToFront(selected);
-            } else if (outgoing != null && outgoing.getParent() == this) {
-                bringChildToFront(outgoing);
-            }
+            // The native row has one background and every content wrapper is
+            // painted above it. Locally the full and compact surfaces each
+            // carry a cloned background, so keeping the compact preview on top
+            // is required: the expanding full background then fades in below
+            // its still-visible old text instead of obscuring it.
+            View preview = GroupPreviewMotionPort.isPreviewSurface(selected) ? selected
+                    : GroupPreviewMotionPort.isPreviewSurface(outgoing) ? outgoing : null;
+            if (preview != null) bringChildToFront(preview);
+            applyGroupPreviewMotion(motion.fraction(), motion.isTargetExpanded());
+        } else if (next != null) {
+            GroupPreviewMotionPort.reset(next);
         }
         requestLayout();
+    }
+
+    /** Drive the native HybridNotificationView title/text fade in the shared frame. */
+    void applyGroupPreviewMotion(float fraction, boolean expanding) {
+        if (!motion.isBusy()) return;
+        GroupPreviewMotionPort.apply(expanding,
+                GroupPreviewMotionPort.transformationAmount(fraction), selected, outgoing);
     }
 
     void resetSelection() {
@@ -83,6 +96,7 @@ final class NotificationContentViewPort extends FrameLayout {
             if (outgoing != selected && outgoing.getParent() == this) removeView(outgoing);
             outgoing = null;
         }
+        GroupPreviewMotionPort.reset(selected);
         if (selected != null) {
             selected.setAlpha(1f);
             selected.setVisibility(VISIBLE);

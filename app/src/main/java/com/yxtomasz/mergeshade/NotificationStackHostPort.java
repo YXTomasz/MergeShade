@@ -323,6 +323,13 @@ final class NotificationStackHostPort extends ViewGroup {
         boolean showSummaryContent;
         int childCount;
         String groupLabel;
+        String lastHeaderLayoutLog;
+        String lastGroupBackgroundLog;
+        int collapsedGroupBackgroundHeight;
+        int groupBackgroundFromHeight = -1;
+        int groupBackgroundToHeight = -1;
+        float groupBackgroundFromTranslation;
+        float groupBackgroundToTranslation = Float.NaN;
 
         TreeRow(Context context) {
             super(context);
@@ -386,6 +393,25 @@ final class NotificationStackHostPort extends ViewGroup {
             if (!group) return;
             boolean requested = !expanded;
             if (isLaidOut() && !children.isEmpty()) {
+                if (groupSurface instanceof NativeRowBackgroundPort) {
+                    NativeRowBackgroundPort surface = (NativeRowBackgroundPort) groupSurface;
+                    int current = surface.nativeActualHeight();
+                    if (current <= 0) current = surface.getHeight();
+                    float currentTranslation = surface.background.getY();
+                    if (requested) {
+                        if (current > 0) collapsedGroupBackgroundHeight = current;
+                        groupBackgroundFromHeight = current;
+                        groupBackgroundToHeight = -1;
+                        groupBackgroundFromTranslation = currentTranslation;
+                        groupBackgroundToTranslation = Float.NaN;
+                    } else {
+                        groupBackgroundFromHeight = current;
+                        groupBackgroundToHeight = collapsedGroupBackgroundHeight > 0
+                                ? collapsedGroupBackgroundHeight : current;
+                        groupBackgroundFromTranslation = currentTranslation;
+                        groupBackgroundToTranslation = 0f;
+                    }
+                }
                 motion.begin(requested, lastContentHeight);
             }
             setExpanded(requested);
@@ -399,6 +425,7 @@ final class NotificationStackHostPort extends ViewGroup {
         private void settleTransitionViews() {
             content.settleTransition();
             for (TreeRow child : children.values()) child.settleTransitionViews();
+            if (group) updateGroupBackground();
         }
 
         private void onGroupPreviewClick(DataStore.Item item) {
@@ -480,16 +507,31 @@ final class NotificationStackHostPort extends ViewGroup {
                 nativeState.syncNativeBackground(groupSurface);
                 NativeRowBackgroundPort glassSurface = (NativeRowBackgroundPort) groupSurface;
                 Boolean glass = nativeState.isGlassMaterial();
-                // Native expanded groups do not draw a glass surface for the whole
-                // container: only the child cards carry their own row background.
-                if (glass != null && glass && !expanded) {
+                // Round-73/75 root: visible (bga=1) at rest collapsed and through
+                // the expansion window, then GONE at settle. Its View height stays
+                // full, while mActualHeight shrinks 256 -> 199 and its visible
+                // superTranslationY moves 0 -> 160 (the first child's slot).
+                boolean keepGroupBackground = !expanded || motion.isBusy();
+                if (Boolean.TRUE.equals(glass) && keepGroupBackground) {
                     MiGlassCardPort.apply(glassSurface);
                 } else if (MiGlassCardPort.isActive(glassSurface)) {
                     MiGlassCardPort.clear(glassSurface);
                 }
                 View bg = glassSurface.background;
+                bg.setVisibility(keepGroupBackground ? VISIBLE : GONE);
+                if (keepGroupBackground) bg.setAlpha(1f);
                 boolean visible = bg.getVisibility() == VISIBLE && bg.getAlpha() > 0f;
                 groupHeader.setBackgroundColor(visible ? 0 : 0xff26323d);
+                String signature = "expanded=" + expanded + " busy=" + motion.isBusy()
+                        + " glass=" + MiGlassCardPort.isActive(glassSurface)
+                        + " bgVis=" + bg.getVisibility() + " bgA=" + bg.getAlpha()
+                        + " bgH=" + bg.getHeight()
+                        + " bgActual=" + glassSurface.nativeActualHeight()
+                        + " groupH=" + groupSurface.getHeight();
+                if (!signature.equals(lastGroupBackgroundLog)) {
+                    lastGroupBackgroundLog = signature;
+                    Log.i(MergeShadeModule.TAG, "local group background: " + signature);
+                }
             }
         }
 
@@ -504,7 +546,39 @@ final class NotificationStackHostPort extends ViewGroup {
                 childContainer.setParentState(state, childContainer.getTop());
                 applyGroupLayerState(state);
                 if (groupSurface instanceof NativeRowBackgroundPort) {
-                    MiGlassCardPort.updateHeight((NativeRowBackgroundPort) groupSurface, state.height);
+                    NativeRowBackgroundPort surface = (NativeRowBackgroundPort) groupSurface;
+                    int backgroundHeight = state.height;
+                    if (motion.isBusy() && groupBackgroundFromHeight >= 0
+                            && groupBackgroundToHeight >= 0) {
+                        float progress = GroupMotionRolePort.groupElement()
+                                .getInterpolation(motion.fraction());
+                        backgroundHeight = Math.round(groupBackgroundFromHeight
+                                + (groupBackgroundToHeight - groupBackgroundFromHeight) * progress);
+                    } else if (motion.isBusy() && groupBackgroundFromHeight >= 0) {
+                        int target = childContainer.firstChildTargetHeight();
+                        if (target > 0) {
+                            groupBackgroundToHeight = target;
+                            groupBackgroundToTranslation = childContainer.firstChildTargetY();
+                            float progress = GroupMotionRolePort.groupElement()
+                                    .getInterpolation(motion.fraction());
+                            backgroundHeight = Math.round(groupBackgroundFromHeight
+                                    + (target - groupBackgroundFromHeight) * progress);
+                        }
+                    } else if (expanded && groupBackgroundToHeight > 0) {
+                        backgroundHeight = groupBackgroundToHeight;
+                    }
+                    surface.setNativeActualHeight(backgroundHeight);
+                    MiGlassCardPort.updateHeight(surface, backgroundHeight);
+                    if (motion.isBusy() && !Float.isNaN(groupBackgroundToTranslation)) {
+                        GroupMotionCurvePort.Curve translationCurve = GroupMotionRolePort.curve(
+                                motion.isTargetExpanded(), GroupMotionRolePort.Scope.TOP_LEVEL,
+                                GroupMotionCurvePort.Property.TRANSLATION_Y, 0, 0);
+                        float progress = translationCurve == null
+                                ? motion.fraction() : translationCurve.getInterpolation(motion.fraction());
+                        float translationY = groupBackgroundFromTranslation
+                                + (groupBackgroundToTranslation - groupBackgroundFromTranslation) * progress;
+                        applySuperTranslationY(surface.background, translationY);
+                    }
                 }
             }
             else {
@@ -519,18 +593,34 @@ final class NotificationStackHostPort extends ViewGroup {
         private void prepareGroupLayerTargets(ExpandableViewStatePort state) {
             if (!group || nativeGroupHeader == null) return;
             state.layerHeaderAlpha = expanded ? 1f : 0f;
-            state.layerHeaderTranslationY = expanded ? 0f : childContainer.collapsedHeaderOffset();
+            state.layerHeaderTranslationY = expanded
+                    ? childContainer.expandedHeaderTranslationY()
+                    : childContainer.collapsedHeaderTranslationY();
         }
 
         private void applyGroupLayerState(ExpandableViewStatePort state) {
             if (nativeGroupHeader == null) return;
             nativeGroupHeader.setAlpha(clamp01(state.layerHeaderAlpha));
             nativeGroupHeader.setTranslationY(state.layerHeaderTranslationY);
+            applySuperTranslationY(nativeGroupHeader, state.layerHeaderTranslationY);
             if (motion.isBusy()) {
                 nativeGroupHeader.setVisibility(VISIBLE);
             } else {
                 nativeGroupHeader.setVisibility(expanded || !hasCollapsedPreview()
-                        ? VISIBLE : GONE);
+                        ? VISIBLE : INVISIBLE);
+            }
+            View first = children.isEmpty() ? null : children.values().iterator().next();
+            String signature = "expanded=" + expanded + " busy=" + motion.isBusy()
+                    + " top=" + getTop() + " headerTop=" + nativeGroupHeader.getTop()
+                    + " headerTranslation=" + nativeGroupHeader.getTranslationY()
+                    + " headerHeight=" + nativeGroupHeader.getMeasuredHeight()
+                    + " headerVisibility=" + nativeGroupHeader.getVisibility()
+                    + " headerAlpha=" + nativeGroupHeader.getAlpha()
+                    + " containerTop=" + childContainer.getTop()
+                    + " firstTop=" + (first == null ? -1 : first.getTop());
+            if (!signature.equals(lastHeaderLayoutLog)) {
+                lastHeaderLayoutLog = signature;
+                Log.i(MergeShadeModule.TAG, "local group header layout: " + signature);
             }
         }
 
@@ -540,6 +630,7 @@ final class NotificationStackHostPort extends ViewGroup {
          * previews remain owned by NotificationContentViewPort's lifecycle.
          */
         private void applyContentLayerState(ExpandableViewStatePort state) {
+            content.applyGroupPreviewMotion(motion.fraction(), motion.isTargetExpanded());
             if (!(fullSurface instanceof NativeRowBackgroundPort)) return;
             NativeRowBackgroundPort surface = (NativeRowBackgroundPort) fullSurface;
             surface.background.setScaleX(state.layerBackgroundScaleX);
@@ -569,12 +660,26 @@ final class NotificationStackHostPort extends ViewGroup {
             if (expanded || !hasCollapsedPreview()) {
                 nativeGroupHeader.setVisibility(VISIBLE);
                 nativeGroupHeader.setAlpha(1f);
-                nativeGroupHeader.setTranslationY(0f);
+                nativeGroupHeader.setTranslationY(childContainer.expandedHeaderTranslationY());
+                applySuperTranslationY(nativeGroupHeader, childContainer.expandedHeaderTranslationY());
             } else {
-                nativeGroupHeader.setVisibility(GONE);
+                nativeGroupHeader.setVisibility(INVISIBLE);
                 nativeGroupHeader.setAlpha(0f);
-                nativeGroupHeader.setTranslationY(childContainer.collapsedHeaderOffset());
+                nativeGroupHeader.setTranslationY(childContainer.collapsedHeaderTranslationY());
+                applySuperTranslationY(nativeGroupHeader, childContainer.collapsedHeaderTranslationY());
             }
+        }
+
+        /**
+         * PropertiesFrameLayout keeps a logical translationY for ViewState,
+         * while ExpandableViewInjector also applies the visible value through
+         * setSuperTranslationY. Plain setTranslationY alone does not move it.
+         */
+        private void applySuperTranslationY(View view, float value) {
+            try {
+                view.getClass().getMethod("setSuperTranslationY", float.class)
+                        .invoke(view, value);
+            } catch (ReflectiveOperationException | RuntimeException ignored) { }
         }
 
         private void setGroupPreview(boolean preview) {

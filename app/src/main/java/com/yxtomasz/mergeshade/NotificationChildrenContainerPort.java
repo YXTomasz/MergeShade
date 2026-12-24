@@ -24,7 +24,6 @@ final class NotificationChildrenContainerPort extends ViewGroup {
     private int intrinsicHeight;
     private int actualHeight;
     private int clipBottomAmount;
-    private int headerTopInset;
     private int expandedHeaderMargin;
     private int parentLocation = ExpandableViewStatePort.LOCATION_UNKNOWN;
     private boolean parentHideSensitive;
@@ -130,15 +129,31 @@ final class NotificationChildrenContainerPort extends ViewGroup {
 
     int getIntrinsicHeight() { return intrinsicHeight; }
 
-    /** Collapsed-header displacement in local layout coordinates. */
-    float collapsedHeaderOffset() {
-        int topPadding = ListMetrics.groupHeaderTopPadding(getContext());
-        return Math.max(0f, expandedHeaderMargin + header.getMeasuredHeight() - topPadding);
+    /** Recorded native GroupHeader ViewState translationY after expansion. */
+    float expandedHeaderTranslationY() {
+        return ListMetrics.groupHeaderTopPadding(getContext());
+    }
+
+    /** Recorded native collapsed ViewState: additional expanded margin + header height. */
+    float collapsedHeaderTranslationY() {
+        return expandedHeaderMargin + header.getMeasuredHeight();
     }
 
     int attachedChildIndex(View child) { return attachedChildren.indexOf(child); }
 
     int attachedChildCount() { return attachedChildren.size(); }
+
+    int firstChildTargetHeight() {
+        if (attachedChildren.isEmpty()) return -1;
+        ExpandableViewStatePort state = states.get(attachedChildren.get(0));
+        return state == null ? -1 : state.height;
+    }
+
+    float firstChildTargetY() {
+        if (attachedChildren.isEmpty()) return 0f;
+        ExpandableViewStatePort state = states.get(attachedChildren.get(0));
+        return state == null ? 0f : state.yTranslation;
+    }
 
     @Override protected void onMeasure(int widthSpec, int heightSpec) {
         int width = MeasureSpec.getSize(widthSpec);
@@ -238,21 +253,13 @@ final class NotificationChildrenContainerPort extends ViewGroup {
         } else {
             intrinsicHeight = heightAccumulator + bottomPadding;
         }
-        // getGroupHeaderHeight() is measured + topPadding + bottomPadding. The
-        // top padding belongs above the header (native's measured header sits
-        // inside that region, not at its top edge), leaving only bottomPadding
-        // between header and the first child. Laying the header out at y=0 put
-        // both paddings below the measured header and made the expanded group
-        // look 16dp too far from its first child.
-        headerTopInset = childrenExpanded && miui && !bundle && header.getVisibility() != GONE
-                ? ListMetrics.groupHeaderTopPadding(getContext()) : 0;
         setMeasuredDimension(resolveSize(width, widthSpec), resolveSize(intrinsicHeight, heightSpec));
         actualHeight = getMeasuredHeight();
         clipBottomAmount = 0;
     }
 
     @Override protected void onLayout(boolean changed, int l, int t, int r, int b) {
-        header.layout(0, headerTopInset, r - l, headerTopInset + header.getMeasuredHeight());
+        header.layout(0, 0, r - l, header.getMeasuredHeight());
         updateChildrenClipping();
     }
 

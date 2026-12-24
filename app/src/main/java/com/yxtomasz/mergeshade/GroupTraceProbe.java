@@ -258,7 +258,17 @@ final class GroupTraceProbe {
         appendGeometry(s, view, "r");
         Object injector = invokeNoArg(view, "getInjector");
         Object background = injector == null ? null : invokeNoArg(injector, "getAnimatedBackground");
-        if (background instanceof View) appendGeometry(s, (View) background, "bg");
+        if (background instanceof View) {
+            View bg = (View) background;
+            appendGeometry(s, bg, "bg");
+            s.append(" bgY=").append(bg.getY())
+                    .append(" bgTrueTY=").append(invokeNoArg(bg, "getSuperTranslationY"))
+                    .append(" bgTrueSX=").append(invokeNoArg(bg, "getSuperScaleX"))
+                    .append(" bgTrueSY=").append(invokeNoArg(bg, "getSuperScaleY"))
+                    .append(" bgActualW=").append(intField(bg, "mActualWidth", -1))
+                    .append(" bgExpandRun=").append(boolInt(field(bg, "mExpandAnimationRunning")))
+                    .append(" bgExpandH=").append(intField(bg, "mExpandAnimationHeight", -1));
+        }
         Object content = invokeNoArg(view, "getShowingLayout");
         if (content instanceof View) {
             View cv = (View) content;
@@ -285,6 +295,7 @@ final class GroupTraceProbe {
         appendGeometry(s, header, "h");
         s.append(" top=").append(header.getTop()).append(" left=").append(header.getLeft())
                 .append(" w=").append(header.getWidth())
+                .append(" y=").append(header.getY())
                 .append(" tx=").append(header.getTranslationX())
                 .append(" tz=").append(header.getTranslationZ());
         s.append(" stacking=").append(floatField(header, "stackingDistance"));

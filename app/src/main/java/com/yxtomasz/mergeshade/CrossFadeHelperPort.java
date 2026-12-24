@@ -5,12 +5,13 @@ import android.view.animation.PathInterpolator;
 
 /**
  * 搬自官方 CrossFadeHelper.recovered.java 的 fadeIn/fadeOut(View,float,boolean) 与 updateLayerType。
- * 原生 ALPHA_IN / ALPHA_OUT 是 PathInterpolator(0.4,0,1,1) / (0,0,0.6,1)。
+ * 设备字节码的 ALPHA_IN / ALPHA_OUT 是 PathInterpolator(0.4,0,1,1) /
+ * (0,0,0.8,1)。ALPHA_OUT 的端点取自同一份 Interpolators.smali。
  */
 final class CrossFadeHelperPort {
     private static final float END_POINT = 0.5833333f; // 210 / 360
     private static final PathInterpolator ALPHA_IN = new PathInterpolator(0.4f, 0f, 1f, 1f);
-    private static final PathInterpolator ALPHA_OUT = new PathInterpolator(0f, 0f, 0.6f, 1f);
+    private static final PathInterpolator ALPHA_OUT = new PathInterpolator(0f, 0f, 0.8f, 1f);
 
     private CrossFadeHelperPort() {
     }

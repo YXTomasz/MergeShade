@@ -23,6 +23,22 @@ final class NativeRowBackgroundPort extends FrameLayout {
         setClipChildren(true);
     }
 
+    /** Drive the same NotificationBackgroundView.mActualHeight field as the native row. */
+    void setNativeActualHeight(int height) {
+        try {
+            background.getClass().getMethod("setActualHeight", int.class)
+                    .invoke(background, Math.max(0, height));
+        } catch (ReflectiveOperationException | RuntimeException ignored) { }
+    }
+
+    int nativeActualHeight() {
+        try {
+            Object value = background.getClass().getMethod("getActualHeight").invoke(background);
+            if (value instanceof Number) return ((Number) value).intValue();
+        } catch (ReflectiveOperationException | RuntimeException ignored) { }
+        return background.getHeight();
+    }
+
     @Override protected void onMeasure(int widthSpec, int heightSpec) {
         int width = MeasureSpec.getSize(widthSpec);
         int widthMode = MeasureSpec.getMode(widthSpec);
