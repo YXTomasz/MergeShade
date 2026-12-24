@@ -112,6 +112,7 @@ public class MergeShadeModule extends XposedModule {
             Log.w(TAG, "status-bar control-center hot-zone hook not available", t);
         }
         installMiGlassProbe(cl);
+        GroupCurveProbe.runOnce(cl);
     }
 
     private void installMiGlassProbe(ClassLoader cl) {
