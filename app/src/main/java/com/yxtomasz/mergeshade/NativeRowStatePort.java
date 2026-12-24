@@ -1,6 +1,7 @@
 package com.yxtomasz.mergeshade;
 
 import android.content.Context;
+import android.content.res.Resources;
 import android.graphics.drawable.Drawable;
 import android.graphics.drawable.GradientDrawable;
 import android.util.AttributeSet;
@@ -512,6 +513,37 @@ final class NativeRowStatePort {
             return new NativeRowBackgroundPort(content.getContext(), background, content);
         } catch (ReflectiveOperationException | RuntimeException e) {
             Log.w(MergeShadeModule.TAG, "native row background unavailable", e);
+            return null;
+        }
+    }
+
+    /**
+     * Build a generic native-style new-card background without borrowing a
+     * particular notification's NativeRowStatePort (e.g. a media-only list).
+     */
+    static NativeRowBackgroundPort wrapWithFreshBackground(Context contentContext, View content) {
+        try {
+            Context sysui = MiGlassCardPort.systemUiPackageContext(contentContext);
+            ClassLoader loader = MergeShadeModule.systemUiLoader();
+            if (loader == null) loader = sysui.getClassLoader();
+            Class<?> type = Class.forName(
+                    "com.android.systemui.statusbar.notification.row.NotificationBackgroundView",
+                    false, loader);
+            View background = (View) type.getConstructor(Context.class, AttributeSet.class)
+                    .newInstance(sysui, null);
+            Resources res = sysui.getResources();
+            int bgId = res.getIdentifier("notification_material_bg", "drawable", "com.android.systemui");
+            type.getMethod("setCustomBackground", int.class).invoke(background, bgId);
+            float radius = res.getDimension(res.getIdentifier(
+                    "notification_corner_radius_small", "dimen", "com.android.systemui"));
+            type.getMethod("setRadius", float.class, float.class)
+                    .invoke(background, radius, radius);
+            background.setAlpha(1f);
+            background.setVisibility(View.VISIBLE);
+            Log.i(MergeShadeModule.TAG, "fresh media card background active radius=" + radius);
+            return new NativeRowBackgroundPort(contentContext, background, content);
+        } catch (Throwable t) {
+            Log.w(MergeShadeModule.TAG, "fresh media card background unavailable", t);
             return null;
         }
     }

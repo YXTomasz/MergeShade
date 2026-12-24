@@ -686,6 +686,11 @@ final class MiGlassCardPort {
         return fixedGlassContext(pluginContext);
     }
 
+    /** Shared SystemUI package context for resources that the plugin Context cannot resolve. */
+    static Context systemUiPackageContext(Context pluginContext) {
+        return fixedGlassContext(pluginContext);
+    }
+
     private static float[] normalGlassParams(Context context, ClassLoader loader) throws Exception {
         int id = resource(context, "notification_glass_params_normal", "array", 0x7f0300ce);
         String[] values = context.getResources().getStringArray(id);

@@ -97,8 +97,7 @@ interface MediaCards {
             StackNodePort node = byKey.get(entry.key);
             boolean moduleMediaNewCard = entry.isModuleMedia()
                     && mediaCards != null
-                    && mediaCards.style() == ConfigStore.MEDIA_STYLE_MINIMAL
-                    && (entry.nativeState != null || cardTemplate != null);
+                    && mediaCards.style() == ConfigStore.MEDIA_STYLE_MINIMAL;
             boolean wantTreeRow = entry.special == null
                     && (!entry.isModuleMedia() || moduleMediaNewCard);
             if (node != null && (node.view instanceof TreeRow) != wantTreeRow) {
@@ -1581,7 +1580,7 @@ interface MediaCards {
                 } else {
                     nativeRow.setBackgroundColor(0xff26323d);
                 }
-            } else if (!group && nativeState != null && legacyFullContent) {
+        } else if (!group && nativeState != null && legacyFullContent) {
                 Boolean glass = nativeState.isGlassMaterial();
                 if (glass != null && glass) {
                     if (fullSurfaceBase != fullContent) {
@@ -1601,9 +1600,20 @@ interface MediaCards {
                     }
                 } else if (legacyBackground != null) {
                     fullContent.setBackground(legacyBackground);
-                    legacyBackground = null;
-                }
+                legacyBackground = null;
             }
+        } else if (!group && nativeState == null && legacyFullContent) {
+            if (fullSurfaceBase != fullContent) {
+                fullSurface = NativeRowStatePort.wrapWithFreshBackground(getContext(), fullContent);
+                fullSurfaceBase = fullSurface == null ? null : fullContent;
+            }
+            if (fullSurface instanceof NativeRowBackgroundPort) {
+                if (legacyBackground == null) legacyBackground = fullContent.getBackground();
+                fullContent.setBackground(null);
+                MiGlassCardPort.apply((NativeRowBackgroundPort) fullSurface);
+                display = fullSurface;
+            }
+        }
             display.setOnClickListener(v -> actions.open(currentItem));
             showContent(display);
         }

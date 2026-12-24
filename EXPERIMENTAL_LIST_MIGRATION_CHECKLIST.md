@@ -27,7 +27,7 @@
 - [x] body 不自带 `cardBackground()`、不自设 `RowTouch`/根 clickable；背景、玻璃、圆角、裁剪、按压、横滑、长按全部交给新版 TreeRow 容器。
 - [x] 复用已验证的 `loadMediaActionIcon` 图标来源优先级/尺寸规则与 `makeMinimalMediaAction` 按钮逻辑。
 - [x] 诊断确认 `module-media` 在 native tree 中没有 NotificationEntry/nativeState（spec 中 media 是 ignored 单独模块）。因此从当前列表第一条非 module 的 GLASS 通知借用 `NativeRowStatePort` 仅作背景模板（`borrowedNativeState`），clone 的 NotificationBackgroundView 有相同圆角/玻璃；媒体正文从不读取这个模板状态。真机日志确认 `experimental legacy row selected pkg=com.netease.cloudmusic ...` 与 MiGlass apply/SDF 正常。
-- [ ] **限制**：列表里没有任何可借用的非 module GLASS 通知（例如只有媒体通知）时 `findMediaCardTemplate` 仍返回 null，module-media 仍回退 `SpecialRow`。需后续做“无 nativeState 的通用新卡背景”，不能宣称已覆盖。
+- [x] 无模板兜底：`NativeRowStatePort.wrapWithFreshBackground` 用 SystemUI 资源创建 `NotificationBackgroundView`（`notification_material_bg` + `notification_corner_radius_small` 圆角）并交给 `MiGlassCardPort`，不再依赖某条通知的 `NativeRowStatePort`。`findMediaCardTemplate` 仍优先借用现有 GLASS 通知，没有模板时 minimal module-media 也进入 TreeRow + 通用玻璃背景（不再回退 `SpecialRow`）。验证：临时强制 `findMediaCardTemplate` 返回 null 实机走通该路径，截图与借用模板结果一致、无 `fresh media card background unavailable` 日志；随后恢复模板优先并最终安装（PID `20839`）。尚未用“实际只有媒体”的数据表单独特验证。
 - [ ] 媒体更新（`styleSig`/`mediaToken`/标题正文/操作图标变化）与删除/样式切换的释放、重建正确。
 - [x] 真机确认：最简媒体在视觉上进入新版卡片容器；图标大小、颜色、圆角、玻璃、点击、长按、滑动/删除均正常（PID `27105`）。
 - [x] 最简媒体按钮筛选：网易云通知的 action 标题是 `like/pre/toggle/next/lyric`，原 `mediaActionRole` 只认 previous/prev 和 play/pause，导致 `pre`/`toggle` 被当成自定义键显示。已补 `pre`→上一曲、`toggle`→播放/暂停的别名；用户确认最简网易云只保留爱心/歌词两个自定义键（PID `4925`）。
