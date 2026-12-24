@@ -116,7 +116,7 @@ final class ConfigStore {
             o.put(KEY_BOTTOM_EXIT_ONLY_AT_BOTTOM, true);
             o.put(KEY_CONTROL_CENTER_FULL_STATUSBAR, false);
             o.put(KEY_SHOW_NOTIFICATION_COUNT, false);
-            o.put(KEY_EXPERIMENTAL_STACK, false);
+        o.put(KEY_EXPERIMENTAL_STACK, true);
             o.put(KEY_OVERSCROLL_DRAG_FACTOR, DEFAULT_OVERSCROLL_DRAG_FACTOR);
             o.put(KEY_GUIDE_COMPLETED, false);
             o.put(KEY_MODULE_PONG_AT, 0L);
@@ -196,7 +196,7 @@ final class ConfigStore {
             if (!o.has(KEY_BOTTOM_EXIT_ONLY_AT_BOTTOM)) o.put(KEY_BOTTOM_EXIT_ONLY_AT_BOTTOM, true);
             if (!o.has(KEY_CONTROL_CENTER_FULL_STATUSBAR)) o.put(KEY_CONTROL_CENTER_FULL_STATUSBAR, false);
             if (!o.has(KEY_SHOW_NOTIFICATION_COUNT)) o.put(KEY_SHOW_NOTIFICATION_COUNT, false);
-            if (!o.has(KEY_EXPERIMENTAL_STACK)) o.put(KEY_EXPERIMENTAL_STACK, false);
+        if (!o.has(KEY_EXPERIMENTAL_STACK)) o.put(KEY_EXPERIMENTAL_STACK, true);
             if (!o.has(KEY_OVERSCROLL_DRAG_FACTOR)) {
                 o.put(KEY_OVERSCROLL_DRAG_FACTOR, DEFAULT_OVERSCROLL_DRAG_FACTOR);
             }

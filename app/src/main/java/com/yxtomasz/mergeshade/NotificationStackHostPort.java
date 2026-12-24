@@ -25,9 +25,10 @@ final class NotificationStackHostPort extends ViewGroup {
         void dismiss(DataStore.Item item, boolean wholeGroup);
         void manage(DataStore.Item item, View row);
     }
-    interface MediaCards {
-        View create(DataStore.Item item);
-        void release(View card);
+interface MediaCards {
+    View create(DataStore.Item item);
+    View createMinimalMediaBody(DataStore.Item item);
+    void release(View card);
         int style();
         /** False where v1.1.5 kept its module-owned BigPicture/RemoteInput/media path. */
         boolean useLegacyRow(DataStore.Item item);
@@ -89,15 +90,38 @@ final class NotificationStackHostPort extends ViewGroup {
         if (!canReflow) motion.cancelImmediate();
         Map<String, StackNodePort> next = new LinkedHashMap<>();
         boolean reused = false;
+        NativeRowStatePort cardTemplate = findMediaCardTemplate(entries);
         for (StackEntryModel entry : entries) {
             if (entry == null || entry.key == null || next.containsKey(entry.key)) continue;
             if (entry.special != null && !entry.special.visible) continue;
             StackNodePort node = byKey.get(entry.key);
+            boolean moduleMediaNewCard = entry.isModuleMedia()
+                    && mediaCards != null
+                    && mediaCards.style() == ConfigStore.MEDIA_STYLE_MINIMAL
+                    && (entry.nativeState != null || cardTemplate != null);
+            boolean wantTreeRow = entry.special == null
+                    && (!entry.isModuleMedia() || moduleMediaNewCard);
+            if (node != null && (node.view instanceof TreeRow) != wantTreeRow) {
+                if (node.view instanceof SpecialRow) {
+                    ((SpecialRow) node.view).release();
+                } else {
+                    ((TreeRow) node.view).releaseLegacyMedia();
+                }
+                motion.forgetView(node.view);
+                removeView(node.view);
+                byKey.remove(entry.key);
+                node = null;
+            }
             if (node != null) reused = true;
-            if (node == null) node = new StackNodePort(entry.key, entry.special == null && !entry.isModuleMedia()
-                    ? new TreeRow(getContext()) : new SpecialRow(getContext()));
+            if (node == null) node = new StackNodePort(entry.key,
+                    wantTreeRow ? new TreeRow(getContext()) : new SpecialRow(getContext()));
             node.kind = entry.kind;
-            if (node.view instanceof TreeRow) ((TreeRow) node.view).bind(entry);
+            if (node.view instanceof TreeRow) {
+                TreeRow row = (TreeRow) node.view;
+                row.borrowedNativeState = entry.isModuleMedia() && entry.nativeState == null
+                        ? cardTemplate : null;
+                row.bind(entry);
+            }
             else if (!((SpecialRow) node.view).bind(entry)) continue;
             next.put(entry.key, node);
         }
@@ -153,7 +177,10 @@ final class NotificationStackHostPort extends ViewGroup {
         for (StackNodePort old : byKey.values()) {
             if (!next.containsKey(old.key)) {
                 int exitIndex = exitViews.indexOf(old.view);
-                if (exitIndex < 0 && old.view instanceof SpecialRow) ((SpecialRow) old.view).release();
+                if (exitIndex < 0) {
+                    if (old.view instanceof SpecialRow) ((SpecialRow) old.view).release();
+                    else if (old.view instanceof TreeRow) ((TreeRow) old.view).releaseLegacyMedia();
+                }
                 removeView(old.view);
             }
         }
@@ -180,6 +207,25 @@ final class NotificationStackHostPort extends ViewGroup {
         }
         empty.setVisibility(nodes.isEmpty() && exitingViews.isEmpty() ? VISIBLE : GONE);
         requestLayout();
+    }
+
+    /**
+     * Media notifications come from the standalone media module and have no
+     * NotificationEntry / NativeRowStatePort. Borrow a regular GLASS row's
+     * background state only as a geometry/background prototype for the new
+     * TreeRow card; the content itself never reads this prototype.
+     */
+    private NativeRowStatePort findMediaCardTemplate(List<StackEntryModel> entries) {
+        if (mediaCards == null || mediaCards.style() != ConfigStore.MEDIA_STYLE_MINIMAL) return null;
+        NativeRowStatePort fallback = null;
+        for (StackEntryModel entry : entries) {
+            if (entry == null || entry.special != null || entry.isModuleMedia()
+                    || entry.nativeState == null) continue;
+            if (!Boolean.TRUE.equals(entry.nativeState.isGlassMaterial())) continue;
+            if ("notification".equals(entry.kind)) return entry.nativeState;
+            if (fallback == null) fallback = entry.nativeState;
+        }
+        return fallback;
     }
 
     private static String filterFlags(List<AnimationEventPort> events) {
@@ -242,10 +288,11 @@ final class NotificationStackHostPort extends ViewGroup {
 
             @Override public void onAnimationEnd(android.animation.Animator a) {
                 if (cancelled) return;
-                if (view.getParent() == NotificationStackHostPort.this) {
-                    removeView(view);
-                }
-                exitingViews.remove(view);
+        if (view.getParent() == NotificationStackHostPort.this) {
+            removeView(view);
+        }
+        if (view instanceof TreeRow) ((TreeRow) view).releaseLegacyMedia();
+        exitingViews.remove(view);
                 motion.forgetView(view);
                 if (nodes.isEmpty() && exitingViews.isEmpty()) {
                     empty.setVisibility(VISIBLE);
@@ -463,6 +510,7 @@ final class NotificationStackHostPort extends ViewGroup {
         final Map<String, TreeRow> children = new LinkedHashMap<>();
         DataStore.Item currentItem;
         NativeRowStatePort nativeState;
+        NativeRowStatePort borrowedNativeState;
         DataStore.Item fullBoundItem;
         ListNotificationRow nativeRow;
         BasicRow fallbackRow;
@@ -477,6 +525,7 @@ final class NotificationStackHostPort extends ViewGroup {
         boolean expanded;
         boolean bound;
         boolean group;
+        boolean moduleMedia;
         boolean groupPreview;
         Runnable collapsedGroupAction;
         boolean showSummaryContent;
@@ -989,8 +1038,9 @@ final class NotificationStackHostPort extends ViewGroup {
         }
 
         void bind(StackEntryModel entry) {
-            group = !"notification".equals(entry.kind);
-            nativeState = entry.nativeState;
+            moduleMedia = entry.isModuleMedia();
+            group = !"notification".equals(entry.kind) && !moduleMedia;
+            nativeState = entry.nativeState != null ? entry.nativeState : borrowedNativeState;
             if (group && nativeState != null) {
                 // Group expansion belongs to this host. Do not copy or write the
                 // original notification center's GroupExpansionManager state.
@@ -1398,22 +1448,29 @@ final class NotificationStackHostPort extends ViewGroup {
                 return;
             }
 
-            if (fullContent != null && fullBoundItem != null && fullBoundItem.sbn == item.sbn
-                    && Objects.equals(fullBoundItem.title, item.title)
-                    && Objects.equals(fullBoundItem.text, item.text)
-                    && fullBoundItem.progress == item.progress
-                    && fullBoundItem.progressMax == item.progressMax
-                    && fullBoundItem.progressIndeterminate == item.progressIndeterminate) {
+        boolean mediaSignatureSame = !moduleMedia || (fullBoundItem != null
+                && Objects.equals(fullBoundItem.mediaToken, item.mediaToken)
+                && Objects.equals(fullBoundItem.styleSig, item.styleSig));
+        if (fullContent != null && fullBoundItem != null && fullBoundItem.sbn == item.sbn
+                && Objects.equals(fullBoundItem.title, item.title)
+                && Objects.equals(fullBoundItem.text, item.text)
+                && fullBoundItem.progress == item.progress
+                && fullBoundItem.progressMax == item.progressMax
+                && fullBoundItem.progressIndeterminate == item.progressIndeterminate
+                && mediaSignatureSame) {
                 fullContent.setOnClickListener(v -> actions.open(item));
                 fullBoundItem = item;
                 showFullContent();
-                return;
-            }
-            fullBoundItem = item;
-            if (mediaCards != null && mediaCards.useLegacyRow(item)) {
-                try {
-                    View legacy = mediaCards.create(item);
-                    if (legacy != null) {
+            return;
+        }
+        if (legacyFullContent) releaseLegacyMedia();
+        fullBoundItem = item;
+        if (mediaCards != null && mediaCards.useLegacyRow(item)) {
+            try {
+                View legacy = moduleMedia && mediaCards.style() == ConfigStore.MEDIA_STYLE_MINIMAL
+                        ? mediaCards.createMinimalMediaBody(item) : null;
+                if (legacy == null) legacy = mediaCards.create(item);
+                if (legacy != null) {
                         Log.i(MergeShadeModule.TAG, "experimental legacy row selected pkg="
                                 + item.pkg + " bigPicture=" + (item.bigPicture != null));
                         fullContent = legacy;
@@ -1451,10 +1508,28 @@ final class NotificationStackHostPort extends ViewGroup {
             fallbackRow.bind(item, actions);
             fullContent = fallbackRow;
             legacyFullContent = false;
-            showFullContent();
-        }
+        showFullContent();
+    }
 
-        /** 2025 messaging 折叠模板自带的展开按钮：列表行不原位展开，沿用旧列表映射进模态。 */
+    /** Free the module-owned legacy media view when its TreeRow is replaced or removed. */
+    private void releaseLegacyMedia() {
+        if (!legacyFullContent) return;
+        if (fullContent != null && mediaCards != null) {
+            try {
+                mediaCards.release(fullContent);
+            } catch (RuntimeException e) {
+                Log.w(MergeShadeModule.TAG, "legacy media release failed", e);
+            }
+        }
+        fullContent = null;
+        fullSurface = null;
+        fullSurfaceBase = null;
+        legacyBackground = null;
+        legacyFullContent = false;
+        fullBoundItem = null;
+    }
+
+    /** 2025 messaging 折叠模板自带的展开按钮：列表行不原位展开，沿用旧列表映射进模态。 */
         private void attachExpandButtonToManage(View nativeContent) {
             View button = nativeContent.findViewById(0x102032e); // android:id/expand_button
             if (button == null) return;

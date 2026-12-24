@@ -1,0 +1,54 @@
+# 通知列表统一迁移清单（旧列表 → 实验列表）
+
+- 代码基线：`cbe4e69`
+- 目标：停止为旧通知列表继续补适配；实验通知列表（`NotificationStackHostPort` + `TreeRow`）成为唯一通知列表实现。
+- 原则：
+  - 先保证实验列表为唯一入口，再逐类把旧行内容/旧工厂迁入新版卡片容器。
+  - 最简媒体布局不再作为旧自包含卡片搬运；在新版 TreeRow 卡片内重绘正文（图标、标题、正文、操作键），容器负责背景、玻璃、圆角、裁剪、按压、滑动、长按。
+  - 触摸/滑动/长按/录屏等真机手势由用户完成，不模拟触摸。
+  - 不修改版本号 / CHANGELOG / Release；每阶段保持可编译、可安装、可回退。
+  - 区分“原生已搬 / 按原生行为对齐的本地实现 / 未搬”。
+
+## 阶段 0：回退失败的直接搬运试验
+
+- [x] 回退“把旧 `createMinimalMediaCard` 原样塞进 TreeRow”的未提交尝试（`StackEntryModel` 保留媒体 nativeState、`TreeRow` 节点切换等）。
+- [x] 保持上一提交 `cbe4e69` 的媒体图标修复与前面已验过的裁剪/触摸/越界修复不变。
+
+## 阶段 1：实验列表成为唯一入口
+
+- [x] `OverlayController` 不再接受 `experimental_stack=false` 的旧路径；始终 `setExperimentalStack(true)`。
+- [x] 设置页移除“实验性通知列表”开关（不能仍显示一个无效开关）；ConfigStore 默认值改为 true，旧配置也不得回退旧列表。
+- [x] `setItems` 的运行时流程只走 `experimentalStack.submitTree`；旧 `rebuildWithEnter` 等路径暂保留为无公开入口的死代码，下一批再删。
+- [x] 真机确认：重启 SystemUI 后始终进入实验列表；普通通知、组、媒体、弹窗、列表触摸无回归。
+
+## 阶段 2：最简媒体在新版 TreeRow 卡片内重绘
+
+- [x] 媒体最简样式不再使用 `SpecialRow` 的旧 `createMinimalMediaCard` 自包含卡；`TreeRow` 通过 `createMinimalMediaBody()` 用旧布局生成为无背景 body，再放入新版 TreeRow。
+- [x] body 不自带 `cardBackground()`、不自设 `RowTouch`/根 clickable；背景、玻璃、圆角、裁剪、按压、横滑、长按全部交给新版 TreeRow 容器。
+- [x] 复用已验证的 `loadMediaActionIcon` 图标来源优先级/尺寸规则与 `makeMinimalMediaAction` 按钮逻辑。
+- [x] 诊断确认 `module-media` 在 native tree 中没有 NotificationEntry/nativeState（spec 中 media 是 ignored 单独模块）。因此从当前列表第一条非 module 的 GLASS 通知借用 `NativeRowStatePort` 仅作背景模板（`borrowedNativeState`），clone 的 NotificationBackgroundView 有相同圆角/玻璃；媒体正文从不读取这个模板状态。真机日志确认 `experimental legacy row selected pkg=com.netease.cloudmusic ...` 与 MiGlass apply/SDF 正常。
+- [ ] **限制**：列表里没有任何可借用的非 module GLASS 通知（例如只有媒体通知）时 `findMediaCardTemplate` 仍返回 null，module-media 仍回退 `SpecialRow`。需后续做“无 nativeState 的通用新卡背景”，不能宣称已覆盖。
+- [ ] 媒体更新（`styleSig`/`mediaToken`/标题正文/操作图标变化）与删除/样式切换的释放、重建正确。
+- [x] 真机确认：最简媒体在视觉上进入新版卡片容器；图标大小、颜色、圆角、玻璃、点击、长按、滑动/删除均正常（PID `27105`）。
+
+## 阶段 3：其它旧列表行工厂迁入实验列表
+
+- [ ] 把目前实验列表仍通过 `MediaCards.create`/旧 `createRow` 回调的行类型（其它媒体样式、BigPicture、回复/富样式等）逐一迁入 TreeRow 新卡片正文。
+- [ ] 消除 `SpecialRow` 对新媒体/自定义行的长期依赖；旧 `RowTouch` 在新列表路径中失效/移除。
+- [ ] 每种类型区分“原生已搬、近似、未搬”，不得以“看起来相似”代替完整结构复刻。
+
+## 阶段 4：删除旧列表路径
+
+- [ ] 删除旧列表 `listContainer` 行构建、`rebuildWithEnter`/旧触摸状态机、`MediaCards` 兼容接口、`experimental_stack` 兼容开关等已无入口代码。
+- [ ] 更新迁移文档、README/设置文案（如仍提到旧列表）。
+- [ ] 全量单测 + 构建 + 真机触摸回归后提交。
+
+## 验收清单（每阶段）
+
+- [ ] `:app:testDebugUnitTest`、`:app:assembleDebug` 通过。
+- [ ] ADB `install -r` 成功，重启 SystemUI 后 PID 正常。
+- [ ] 普通通知点击/长按/横滑删除/纵向滚动/越界拉伸。
+- [ ] 通知组展开收起、折叠预览、组标题栏/箭头/空隙带触摸。
+- [ ] 收起组下方独立通知无截断；反向、滚动中、删除补位无回归。
+- [ ] 最简媒体：图标来源/大小、点击、长按、切换歌曲更新、删除。
+- [ ] 模态、回复、子通知菜单和模态不回归。

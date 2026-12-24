@@ -71,7 +71,7 @@ final class OverlayController {
     private volatile boolean fullStatusBarControlCenter;
     /** 通知页左上角时间右侧是否显示通知总数量（启动读一次，固定使用）。 */
     private volatile boolean showNotificationCount = false;
-    private boolean experimentalStack;
+    private boolean experimentalStack = true;
     /** 越界拖动阻尼系数（通知移动距离 / 手指越界距离），系统默认 0.4；越大越跟手。 */
     private volatile float overscrollDragFactor = (float) ConfigStore.DEFAULT_OVERSCROLL_DRAG_FACTOR;
     /** App「触摸测试记录」开关：true 时在通知标题旁显示录制按钮（启动读一次）。 */
@@ -769,7 +769,8 @@ final class OverlayController {
             bottomExitOnlyAtBottom = cfg.optBoolean(ConfigStore.KEY_BOTTOM_EXIT_ONLY_AT_BOTTOM, true);
             fullStatusBarControlCenter = cfg.optBoolean(ConfigStore.KEY_CONTROL_CENTER_FULL_STATUSBAR, false);
             showNotificationCount = cfg.optBoolean(ConfigStore.KEY_SHOW_NOTIFICATION_COUNT, false);
-            experimentalStack = cfg.optBoolean(ConfigStore.KEY_EXPERIMENTAL_STACK, false);
+        // 旧通知列表不再作为运行路径；实验列表是唯一通知列表。
+        experimentalStack = true;
             overscrollDragFactor = (float) cfg.optDouble(ConfigStore.KEY_OVERSCROLL_DRAG_FACTOR,
                     ConfigStore.DEFAULT_OVERSCROLL_DRAG_FACTOR);
             avatarDisplayMode = cfg.optInt(ConfigStore.KEY_AVATAR_DISPLAY_MODE, ConfigStore.AVATAR_MODE_ICON);

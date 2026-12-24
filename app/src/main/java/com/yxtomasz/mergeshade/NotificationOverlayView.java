@@ -994,10 +994,23 @@ public final class NotificationOverlayView extends FrameLayout {
                         // Do not attach the old notification-row gesture handler to the new host.
                         rowTouchMap.remove(card);
                         card.setOnTouchListener(null);
-                        return card;
-                    }
+                return card;
+            }
 
-                    @Override public int style() { return mediaControlStyle; }
+            @Override public View createMinimalMediaBody(DataStore.Item item) {
+                // Reuse the old minimal layout's inner content, but let the
+                // TreeRow container own background/rounding/touch.
+                View body = createMinimalMediaCard(item);
+                if (body == null) return null;
+                rowTouchMap.remove(body);
+                body.setOnTouchListener(null);
+                body.setBackground(null);
+                body.setClickable(false);
+                body.setFocusable(false);
+                return body;
+            }
+
+            @Override public int style() { return mediaControlStyle; }
                     @Override public boolean useLegacyRow(DataStore.Item item) {
                         return !useNativeTemplateCard(item);
                     }
