@@ -63,6 +63,7 @@ final class ConfigStore {
     static final String KEY_CONTROL_CENTER_FULL_STATUSBAR = "control_center_full_statusbar";
     /** 通知页左上角时间右侧是否显示当前通知总数量（false 时隐藏）。 */
     static final String KEY_SHOW_NOTIFICATION_COUNT = "show_notification_count";
+    static final String KEY_EXPERIMENTAL_STACK = "experimental_stack";
     /** 越界拖动阻尼系数：通知实际移动距离 = 手指越界距离 × 该值；系统原生 0.4（越大越跟手、抵抗越小）。 */
     static final String KEY_OVERSCROLL_DRAG_FACTOR = "overscroll_drag_factor";
     static final double DEFAULT_OVERSCROLL_DRAG_FACTOR = 0.4d;
@@ -115,6 +116,7 @@ final class ConfigStore {
             o.put(KEY_BOTTOM_EXIT_ONLY_AT_BOTTOM, true);
             o.put(KEY_CONTROL_CENTER_FULL_STATUSBAR, false);
             o.put(KEY_SHOW_NOTIFICATION_COUNT, false);
+            o.put(KEY_EXPERIMENTAL_STACK, false);
             o.put(KEY_OVERSCROLL_DRAG_FACTOR, DEFAULT_OVERSCROLL_DRAG_FACTOR);
             o.put(KEY_GUIDE_COMPLETED, false);
             o.put(KEY_MODULE_PONG_AT, 0L);
@@ -194,6 +196,7 @@ final class ConfigStore {
             if (!o.has(KEY_BOTTOM_EXIT_ONLY_AT_BOTTOM)) o.put(KEY_BOTTOM_EXIT_ONLY_AT_BOTTOM, true);
             if (!o.has(KEY_CONTROL_CENTER_FULL_STATUSBAR)) o.put(KEY_CONTROL_CENTER_FULL_STATUSBAR, false);
             if (!o.has(KEY_SHOW_NOTIFICATION_COUNT)) o.put(KEY_SHOW_NOTIFICATION_COUNT, false);
+            if (!o.has(KEY_EXPERIMENTAL_STACK)) o.put(KEY_EXPERIMENTAL_STACK, false);
             if (!o.has(KEY_OVERSCROLL_DRAG_FACTOR)) {
                 o.put(KEY_OVERSCROLL_DRAG_FACTOR, DEFAULT_OVERSCROLL_DRAG_FACTOR);
             }

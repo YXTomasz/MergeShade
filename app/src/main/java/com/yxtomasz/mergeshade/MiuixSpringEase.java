@@ -116,6 +116,61 @@ final class MiuixSpringEase {
         return create(0.82f, 0.4f, amplitudeMvcPairs);
     }
 
+    /**
+     * SwipeHelper 的 mSnapBackSpringConfig：PhysicsAnimator.SpringConfig(stiffness=550, damping=0.52)。
+     * 对应 SpringOperator 的 response = 2π / sqrt(550) ≈ 0.268s、dampingRatio = 0.52。
+     */
+    static Spring swipeSnapBack(float... amplitudeMvcPairs) {
+        return create(0.52f, 0.268f, amplitudeMvcPairs);
+    }
+
+    private static float groupLerp(float a, float b, float t) {
+        t = Math.max(0f, Math.min(1f, t));
+        return a + (b - a) * t;
+    }
+
+    /**
+     * GroupExpandingEvent / GroupCollapseEvent 的 per-index ALPHA：
+     * idx0 → .99/.4；idx>0 → t=(i-1)/(n-1)，damping lerp(.9,.99,t)，response lerp(.2,1.0,t)。
+     */
+    static Spring groupAlpha(int index, int size, float... amplitudeMvcPairs) {
+        if (index <= 0) return create(0.99f, 0.4f, amplitudeMvcPairs);
+        float t = size <= 1 ? 0f : (float) (index - 1) / (size - 1);
+        return create(groupLerp(0.9f, 0.99f, t), groupLerp(0.2f, 1.0f, t), amplitudeMvcPairs);
+    }
+
+    /**
+     * per-index TRANSLATION_Y：idx0 → .99/.4；
+     * idx>0 → t=(i-1)/(n-1)，damping lerp(.9,.99,t)，response lerp(.4,.66,t)。
+     */
+    static Spring groupTranslation(int index, int size, float... amplitudeMvcPairs) {
+        if (index <= 0) return create(0.99f, 0.4f, amplitudeMvcPairs);
+        float t = size <= 1 ? 0f : (float) (index - 1) / (size - 1);
+        return create(groupLerp(0.9f, 0.99f, t), groupLerp(0.4f, 0.66f, t), amplitudeMvcPairs);
+    }
+
+    /** GroupExpandingEvent 的默认插值器：damping .99 / response .4。 */
+    static Spring groupExpand(float... amplitudeMvcPairs) {
+        return create(0.99f, 0.4f, amplitudeMvcPairs);
+    }
+
+    /** GroupCollapseEvent 的默认插值器：damping .99 / response .7。 */
+    static Spring groupCollapse(float... amplitudeMvcPairs) {
+        return create(0.99f, 0.7f, amplitudeMvcPairs);
+    }
+
+    /**
+     * per-index SCALE_X/Y：idx0 用默认曲线；idx>0 时
+     * damping lerp(.9,.99,i/7)，response lerp(.8,1.0,i/(n-1))。
+     */
+    static Spring groupScale(int index, int size, float... amplitudeMvcPairs) {
+        if (index <= 0) return create(0.99f, 0.4f, amplitudeMvcPairs);
+        float dampingT = Math.min(1f, index / 7f);
+        float responseT = size <= 1 ? 0f : (float) index / (size - 1);
+        return create(groupLerp(0.9f, 0.99f, dampingT),
+                groupLerp(0.8f, 1.0f, responseT), amplitudeMvcPairs);
+    }
+
     // ---- 兼容旧无参调用：给一个参考幅度（1px translation）的真实时长；现有调用点均已改为传实际幅度 ----
 
     @Deprecated

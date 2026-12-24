@@ -64,6 +64,8 @@ public class MergeShadeModule extends XposedModule {
     private void installSystemHooks(ClassLoader cl) {
         if (systemHooksInstalled) return;
         systemHooksInstalled = true;
+        installNativeListHook(cl);
+        installNativeGroupHooks(cl);
         try {
             Class<?> listenerCls = Class.forName(SYSTEM_LISTENER_CLASS, false, cl);
             hookListener(listenerCls, "onListenerConnected");
@@ -108,6 +110,169 @@ public class MergeShadeModule extends XposedModule {
             Log.i(TAG, "status-bar control-center hot-zone hook installed");
         } catch (Throwable t) {
             Log.w(TAG, "status-bar control-center hot-zone hook not available", t);
+        }
+        installMiGlassProbe(cl);
+    }
+
+    private void installMiGlassProbe(ClassLoader cl) {
+        try {
+            Class<?> glassCompat = Class.forName(
+                    "com.miui.systemui.util.MiGlassCompat", false, cl);
+            Method setGlass = glassCompat.getDeclaredMethod(
+                    "setMiGlassCompat", View.class, float[].class);
+            hook(setGlass).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                    .intercept(chain -> {
+                        Object result = chain.proceed();
+                        try {
+                            MiGlassProbe.logSetGlass((View) chain.getArgs().get(0),
+                                    (float[]) chain.getArgs().get(1));
+                        } catch (Throwable t) {
+                            Log.w(TAG, "MiGlass parameter probe failed", t);
+                        }
+                        return result;
+                    });
+            try {
+                Method setSdf = glassCompat.getDeclaredMethod(
+                        "setMiGlassSdfMaxSizeCompat", View.class, float.class, float.class);
+                hook(setSdf).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                        .intercept(chain -> {
+                            Object result = chain.proceed();
+                            try {
+                                MiGlassProbe.logSdfMaxSize((View) chain.getArgs().get(0),
+                                        ((Number) chain.getArgs().get(1)).floatValue(),
+                                        ((Number) chain.getArgs().get(2)).floatValue());
+                            } catch (Throwable t) {
+                                Log.w(TAG, "MiGlass SDF probe failed", t);
+                            }
+                            return result;
+                        });
+            } catch (Throwable t) {
+                Log.w(TAG, "MiGlass SDF probe unavailable", t);
+            }
+            try {
+                Method setBlur = glassCompat.getDeclaredMethod(
+                        "setMiGlassBlurRadius", View.class, int.class, int.class);
+                hook(setBlur).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                        .intercept(chain -> {
+                            Object result = chain.proceed();
+                            try {
+                                MiGlassProbe.logBlurRadius((View) chain.getArgs().get(0),
+                                        ((Number) chain.getArgs().get(1)).intValue(),
+                                        ((Number) chain.getArgs().get(2)).intValue());
+                            } catch (Throwable t) {
+                                Log.w(TAG, "MiGlass blur probe failed", t);
+                            }
+                            return result;
+                        });
+            } catch (Throwable t) {
+                Log.w(TAG, "MiGlass blur probe unavailable", t);
+            }
+            try {
+                Method setType = glassCompat.getDeclaredMethod(
+                        "setMiViewMaterialTypeCompat", int.class, View.class);
+                hook(setType).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                        .intercept(chain -> {
+                            Object result = chain.proceed();
+                            try {
+                                MiGlassProbe.logMaterialType(
+                                        ((Number) chain.getArgs().get(0)).intValue(),
+                                        (View) chain.getArgs().get(1));
+                            } catch (Throwable t) {
+                                Log.w(TAG, "MiGlass type probe failed", t);
+                            }
+                            return result;
+                        });
+            } catch (Throwable t) {
+                Log.w(TAG, "MiGlass type probe unavailable", t);
+            }
+            Log.i(TAG, "MiGlass parameter probe installed");
+        } catch (Throwable t) {
+            Log.w(TAG, "MiGlass parameter probe unavailable", t);
+        }
+    }
+
+    private void installNativeListHook(ClassLoader cl) {
+        try {
+            Class<?> builder = Class.forName(
+                    "com.android.systemui.statusbar.notification.collection.render.NodeSpecBuilder", false, cl);
+            Class<?> controller = Class.forName(
+                    "com.android.systemui.statusbar.notification.collection.render.NodeController", false, cl);
+            Method method = builder.getDeclaredMethod("buildNodeSpec", controller, java.util.List.class);
+            hook(method).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE).intercept(chain -> {
+                Object result = chain.proceed();
+                try {
+                    Object entries = chain.getArgs().get(1);
+                    if (entries instanceof java.util.List) {
+                        NativeListBridge.capture((java.util.List<?>) entries, result);
+                        OverlayController.get().scheduleNativeListRefresh();
+                    }
+                } catch (Throwable t) {
+                    NativeListBridge.invalidate();
+                    OverlayController.get().scheduleNativeListRefresh();
+                    Log.w(TAG, "native list capture failed", t);
+                }
+                return result;
+            });
+            Log.i(TAG, "native list hook installed");
+        } catch (Throwable t) {
+            Log.w(TAG, "native list hook unavailable", t);
+        }
+    }
+    private void installNativeGroupHooks(ClassLoader cl) {
+        try {
+            Class<?> manager = Class.forName(
+                    "com.android.systemui.statusbar.notification.collection.render.GroupExpansionManagerImpl", false, cl);
+            Class<?> adapter = Class.forName(
+                    "com.android.systemui.statusbar.notification.collection.EntryAdapter", false, cl);
+            Method method = manager.getDeclaredMethod("setGroupExpanded", adapter, boolean.class);
+            hook(method).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE).intercept(chain -> {
+                Object result = chain.proceed();
+                OverlayController.get().scheduleNativeListRefresh();
+                return result;
+            });
+            Log.i(TAG, "native group expansion hook installed");
+        } catch (Throwable t) {
+            Log.w(TAG, "native group expansion hook unavailable", t);
+        }
+        try {
+            Class<?> hybrid = Class.forName(
+                    "com.android.systemui.statusbar.notification.row.HybridNotificationView", false, cl);
+            Method method = hybrid.getDeclaredMethod("bind", CharSequence.class, CharSequence.class, CharSequence.class);
+            hook(method).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE).intercept(chain -> {
+                Object result = chain.proceed();
+                OverlayController.get().scheduleNativeListRefresh();
+                return result;
+            });
+            Log.i(TAG, "native single-line bind hook installed");
+        } catch (Throwable t) {
+            Log.w(TAG, "native single-line bind hook unavailable", t);
+        }
+        try {
+            Class<?> binder = Class.forName(
+                    "com.android.systemui.statusbar.notification.row.ui.viewbinder.SingleLineViewBinder",
+                    false, cl);
+            Class<?> model = Class.forName(
+                    "com.android.systemui.statusbar.notification.row.ui.viewmodel.SingleLineViewModel",
+                    false, cl);
+            Class<?> hybrid = Class.forName(
+                    "com.android.systemui.statusbar.notification.row.HybridNotificationView",
+                    false, cl);
+            Method bind = binder.getDeclaredMethod("bind", model, hybrid);
+            hook(bind).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE).intercept(chain -> {
+                Object result = chain.proceed();
+                try {
+                    Object viewModel = chain.getArgs().get(0);
+                    Object view = chain.getArgs().get(1);
+                    NativeRowStatePort.rememberSingleLineModel(view, viewModel);
+                    OverlayController.get().scheduleNativeListRefresh();
+                } catch (Throwable t) {
+                    Log.w(TAG, "native single-line model retention failed", t);
+                }
+                return result;
+            });
+            Log.i(TAG, "native single-line view-model hook installed");
+        } catch (Throwable t) {
+            Log.w(TAG, "native single-line view-model hook unavailable", t);
         }
     }
 

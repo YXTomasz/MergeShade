@@ -11,7 +11,7 @@ import android.widget.ImageView;
  * 复刻原生 ExpandableNotificationRow 的最小可运行子集（只放这条重写要用到的字段/方法）。
  * 原生是 FrameLayout 派生 + 内部 NotificationContentView；对应到这里用 ModalContentView。
  */
-final class ModalNotificationRow extends FrameLayout {
+class ModalNotificationRow extends FrameLayout {
     private final ModalContentView mPrivateLayout;
     private boolean mUserExpanded;
     private boolean mExpandAnimationRunning;

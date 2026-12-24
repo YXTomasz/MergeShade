@@ -6,6 +6,7 @@ import android.content.Context;
 import android.content.ContextWrapper;
 import android.content.Intent;
 import android.content.pm.PackageManager;
+import android.content.pm.ApplicationInfo;
 import android.content.res.Resources;
 import android.graphics.drawable.Drawable;
 import android.media.MediaMetadata;
@@ -41,6 +42,8 @@ final class DataStore {
     private static final String EXTRA_PROGRESS_MAX = "android.progressMax";
     private static final String EXTRA_PROGRESS_INDETERMINATE = "android.progressIndeterminate";
     private static final String EXTRA_PICTURE = "android.picture";
+    /** Android 15+ stores BigPictureStyle bitmap as an Icon here (android.picture is null). */
+    private static final String EXTRA_PICTURE_ICON = "android.pictureIcon";
     private static final String EXTRA_LARGE_ICON = "android.largeIcon";
     private static final String EXTRA_LARGE_ICON_BIG = "android.largeIcon.big";
     private static final String EXTRA_TEXT_LINES = "android.textLines";
@@ -104,6 +107,13 @@ final class DataStore {
         boolean ongoing;
         Drawable icon;
         android.service.notification.NotificationListenerService.Ranking ranking;
+        /** 原生 Ranking.getRank() 的升序位置；无 ranking 或 rank<=0 时不算有效。 */
+        int rank;
+        boolean hasRanking;
+        /** MIUI 排序 extra：true 时排到列表末尾。 */
+        boolean showAtTail;
+        /** 原生 miuiRankingComparator 的前置条件：系统应用 systemWarnings 或 focus 通知。 */
+        boolean rankingWarning;
 
         // ---- 富样式数据（从 Notification.extras / actions 读取，纯自绘用） ----
         /** 通知模板类名（如 android.app.Notification$BigPictureStyle / MediaStyle / MessagingStyle）。 */
@@ -194,6 +204,13 @@ final class DataStore {
         if (arr == null) return out;
         Log.i(TAG, "activeNotifications raw count=" + arr.length);
 
+        NotificationListenerService.RankingMap rankingMap = null;
+        try {
+            rankingMap = l.getCurrentRanking();
+        } catch (Throwable t) {
+            Log.w(TAG, "getCurrentRanking failed", t);
+        }
+
         PackageManager pm = null;
         if (ctx != null) {
             try {
@@ -208,57 +225,138 @@ final class DataStore {
                 // 组摘要行（"N 条通知"）不单独显示
                 if ((n.flags & Notification.FLAG_GROUP_SUMMARY) != 0) continue;
 
-                Item item = new Item();
-                item.sbn = sbn;
-                item.key = sbn.getKey();
-                item.pkg = sbn.getPackageName();
-                item.time = sbn.getPostTime();
-                item.clearable = sbn.isClearable();
-                item.ongoing = sbn.isOngoing();
-                item.appLabel = pm != null ? resolveAppLabel(pm, item.pkg) : item.pkg;
-                item.icon = pm != null ? resolveAppIcon(pm, item.pkg) : null;
-
-                Bundle ex = n.extras;
-                CharSequence title = ex.getCharSequence(Notification.EXTRA_TITLE);
-                CharSequence text = ex.getCharSequence(Notification.EXTRA_TEXT);
-                if (TextUtils.isEmpty(text)) {
-                    text = ex.getCharSequence(Notification.EXTRA_BIG_TEXT);
-                }
-                if (TextUtils.isEmpty(text)) {
-                    text = ex.getCharSequence(Notification.EXTRA_SUMMARY_TEXT);
-                }
-                if (TextUtils.isEmpty(title)) {
-                    title = ex.getCharSequence(EXTRA_TITLE_BIG);
-                }
-                item.title = title == null ? "" : title.toString().trim();
-                item.text = text == null ? "" : text.toString().trim();
-                if (item.text.isEmpty()) {
-                    CharSequence[] lines = ex.getCharSequenceArray(EXTRA_TEXT_LINES);
-                    if (lines != null && lines.length > 0 && lines[0] != null) {
-                        item.text = lines[0].toString().trim();
+                NotificationListenerService.Ranking ranking = null;
+                if (rankingMap != null) {
+                    try {
+                        NotificationListenerService.Ranking candidate = new NotificationListenerService.Ranking();
+                        if (rankingMap.getRanking(sbn.getKey(), candidate)) ranking = candidate;
+                    } catch (Throwable t) {
+                        Log.w(TAG, "getRanking failed key=" + sbn.getKey(), t);
                     }
                 }
-                if (item.title.isEmpty()) item.title = item.appLabel;
-                fillRich(item, n, ex);
-                out.add(item);
+                Item item = parseItem(sbn, ranking, pm);
+                if (item != null) out.add(item);
             } catch (Throwable t) {
                 Log.w(TAG, "skip broken notification", t);
             }
         }
-        // 常驻通知（ongoing）始终置顶，同组内按时间倒序；避免删掉部分常驻通知后
-        // 其余应用通知顶上来导致顺序跳动。
-        Collections.sort(out, (a, b) -> {
-            // 媒体播放控件始终排在通知列表最上方，不被其他常驻/普通通知压到下面。
-            if (a.isMedia != b.isMedia) return a.isMedia ? -1 : 1;
-            if (a.ongoing != b.ongoing) return a.ongoing ? -1 : 1;
-            return Long.compare(b.time, a.time);
-        });
+        // 原生 NotificationRankingManager 的顺序：
+        //  1. miui.showAtTail=true 置尾；
+        //  2. 系统警告（系统应用 miui.systemWarnings）或 focus 通知置前；
+        //  3. 其余按 Ranking.getRank() 升序。
+        // 拿不到 ranking 时本工程回退为时间倒序；有 ranking 的条目始终排在无 ranking 条目之前，
+        // 避免混合比较时出现不满足传递性的 comparator。
+        Collections.sort(out, DataStore::compareForShade);
         Set<String> keys = new HashSet<>();
         for (Item it : out) {
             if (it != null && it.key != null) keys.add(it.key);
         }
         lastSnapshotKeys = keys;
         return out;
+    }
+
+    /** Reuse the snapshot parser for an actual pipeline NotificationEntry, including summaries. */
+    static Item itemFromNative(StatusBarNotification sbn, NotificationListenerService.Ranking ranking) {
+        if (sbn == null) return null;
+        try {
+            Context ctx = context;
+            PackageManager pm = ctx == null ? null : ctx.getPackageManager();
+            return parseItem(sbn, ranking, pm);
+        } catch (Throwable t) {
+            Log.w(TAG, "native entry parse failed", t);
+            return null;
+        }
+    }
+
+    private static Item parseItem(StatusBarNotification sbn, NotificationListenerService.Ranking ranking,
+                                  PackageManager pm) {
+        if (sbn == null || sbn.getNotification() == null) return null;
+        Notification n = sbn.getNotification();
+        Item item = new Item();
+        item.sbn = sbn;
+        item.key = sbn.getKey();
+        item.pkg = sbn.getPackageName();
+        item.time = sbn.getPostTime();
+        item.clearable = sbn.isClearable();
+        item.ongoing = sbn.isOngoing();
+        item.appLabel = pm != null ? resolveAppLabel(pm, item.pkg) : item.pkg;
+        item.icon = pm != null ? resolveAppIcon(pm, item.pkg) : null;
+
+        Bundle ex = n.extras == null ? new Bundle() : n.extras;
+        if (ex != null) {
+            item.showAtTail = ex.getBoolean("miui.showAtTail", false);
+            item.rankingWarning = (isSystemApp(sbn)
+                    && ex.getBoolean("miui.systemWarnings", false))
+                    || getBooleanField(sbn, "mIsFocusNotification");
+        }
+        if (ranking != null) {
+            item.ranking = ranking;
+            item.rank = ranking.getRank();
+            item.hasRanking = item.rank > 0;
+        }
+        CharSequence title = ex.getCharSequence(Notification.EXTRA_TITLE);
+        CharSequence text = ex.getCharSequence(Notification.EXTRA_TEXT);
+        if (TextUtils.isEmpty(text)) {
+            text = ex.getCharSequence(Notification.EXTRA_BIG_TEXT);
+        }
+        if (TextUtils.isEmpty(text)) {
+            text = ex.getCharSequence(Notification.EXTRA_SUMMARY_TEXT);
+        }
+        if (TextUtils.isEmpty(title)) {
+            title = ex.getCharSequence(EXTRA_TITLE_BIG);
+        }
+        item.title = title == null ? "" : title.toString().trim();
+        item.text = text == null ? "" : text.toString().trim();
+        if (item.text.isEmpty()) {
+            CharSequence[] lines = ex.getCharSequenceArray(EXTRA_TEXT_LINES);
+            if (lines != null && lines.length > 0 && lines[0] != null) {
+                item.text = lines[0].toString().trim();
+            }
+        }
+        if (item.title.isEmpty()) item.title = item.appLabel;
+        fillRich(item, n, ex);
+        return item;
+    }
+
+    private static int compareForShade(Item a, Item b) {
+        if (a.showAtTail != b.showAtTail) return a.showAtTail ? 1 : -1;
+        if (a.rankingWarning != b.rankingWarning) return a.rankingWarning ? -1 : 1;
+        if (a.hasRanking != b.hasRanking) return a.hasRanking ? -1 : 1;
+        if (a.hasRanking) {
+            int c = Integer.compare(a.rank, b.rank);
+            if (c != 0) return c;
+        }
+        int c = Long.compare(b.time, a.time);
+        if (c != 0) return c;
+        // 时间相同保持稳定排序即可；key 只作可重复的最终 tie-break。
+        if (a.key == null) return b.key == null ? 0 : 1;
+        if (b.key == null) return -1;
+        return a.key.compareTo(b.key);
+    }
+
+    private static boolean getBooleanField(Object target, String name) {
+        if (target == null) return false;
+        try {
+            java.lang.reflect.Field f = target.getClass().getField(name);
+            return f.getBoolean(target);
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    /**
+     * 原比较器用的是 ExpandedNotification.mIsSystemApp；我们的监听器返回的可能是普通
+     * StatusBarNotification，取不到该字段时退回 ApplicationInfo.FLAG_SYSTEM。
+     */
+    private static boolean isSystemApp(StatusBarNotification sbn) {
+        if (getBooleanField(sbn, "mIsSystemApp")) return true;
+        try {
+            Bundle ex = sbn.getNotification() == null ? null : sbn.getNotification().extras;
+            ApplicationInfo ai = ex == null ? null : ex.getParcelable("android.appInfo");
+            return ai != null && (ai.flags & ApplicationInfo.FLAG_SYSTEM) != 0;
+        } catch (Throwable ignored) {
+            return false;
+        }
     }
 
     /** 跨快照稳定的 Bitmap 签名（不能用 getGenerationId：每次 getActiveNotifications 都是新 Bitmap 对象）。 */
@@ -273,6 +371,46 @@ final class DataStore {
         }
     }
 
+    /**
+     * BigPictureStyle on current Android is serialized through android.pictureIcon
+     * (an Icon), while older notifications use the android.picture bitmap extra.
+     * Keep the old bitmap path and load the Icon in the SystemUI context.
+     */
+    private static android.graphics.Bitmap extractPicture(Bundle ex) {
+        try {
+            Object legacy = ex.get(EXTRA_PICTURE);
+            if (legacy instanceof android.graphics.Bitmap) {
+                return (android.graphics.Bitmap) legacy;
+            }
+            Object icon = ex.get(EXTRA_PICTURE_ICON);
+            if (icon instanceof android.graphics.Bitmap) {
+                return (android.graphics.Bitmap) icon;
+            }
+            if (icon instanceof android.graphics.drawable.Icon && context != null) {
+                android.graphics.drawable.Drawable drawable =
+                        ((android.graphics.drawable.Icon) icon).loadDrawable(context);
+                if (drawable instanceof android.graphics.drawable.BitmapDrawable) {
+                    return ((android.graphics.drawable.BitmapDrawable) drawable).getBitmap();
+                }
+                if (drawable != null) {
+                    int width = drawable.getIntrinsicWidth();
+                    int height = drawable.getIntrinsicHeight();
+                    if (width > 0 && height > 0) {
+                        android.graphics.Bitmap bitmap = android.graphics.Bitmap.createBitmap(
+                                width, height, android.graphics.Bitmap.Config.ARGB_8888);
+                        android.graphics.Canvas canvas = new android.graphics.Canvas(bitmap);
+                        drawable.setBounds(0, 0, width, height);
+                        drawable.draw(canvas);
+                        return bitmap;
+                    }
+                }
+            }
+        } catch (Throwable t) {
+            Log.w(TAG, "load notification picture icon failed", t);
+        }
+        return null;
+    }
+
     /** 从 Notification 里提取富样式数据（按钮/图片/回复/进度/媒体/多行）。 */
     private static void fillRich(Item item, Notification n, Bundle ex) {
         try {
@@ -281,6 +419,7 @@ final class DataStore {
             item.bigContentView = n.bigContentView;
             CharSequence bt = ex.getCharSequence(EXTRA_TITLE_BIG);
             item.styleTitle = bt == null ? null : bt.toString();
+            android.graphics.Bitmap picture0 = extractPicture(ex);
             {
                 // 样式签名：模板 / 按钮 / 图片 / 进度 / 多行 / 消息 任一变化都要重建列表
                 StringBuilder sig = new StringBuilder();
@@ -306,10 +445,9 @@ final class DataStore {
                 CharSequence[] ls0 = ex.getCharSequenceArray(EXTRA_TEXT_LINES);
                 sig.append('|').append(ls0 == null ? 0 : ls0.length);
                 if (ls0 != null) for (CharSequence c : ls0) sig.append(c).append('\n');
-                sig.append('|').append(ex.containsKey(EXTRA_PICTURE));
+                sig.append('|').append(picture0 != null);
+                if (picture0 != null) sig.append(stableBitmapSig(picture0));
                 sig.append('|').append(ex.get(EXTRA_MESSAGES) != null);
-                Object p0 = ex.get(EXTRA_PICTURE);
-                if (p0 instanceof android.graphics.Bitmap) sig.append(stableBitmapSig((android.graphics.Bitmap) p0));
                 // 头像（大图标）变化时需要重建，才能把新头像换到主图标位。
                 // 不能用 getGenerationId()：getActiveNotifications() 每次返回的是新反序列化的 Bitmap 对象，
                 // generationId/identityHashCode 每次都不同 → styleSig 永远不等于上一份 → 每次都误判为“结构变了”。
@@ -337,8 +475,7 @@ final class DataStore {
                 item.progressMax = 0;
             }
             // 图片
-            Object pic = ex.get(EXTRA_PICTURE);
-            if (pic instanceof android.graphics.Bitmap) item.bigPicture = (android.graphics.Bitmap) pic;
+            item.bigPicture = picture0;
             // 优先取展开态大图标（android.largeIcon.big）；原生通知右侧头像/大图多来自这里。
             Object li = ex.get(EXTRA_LARGE_ICON_BIG);
             if (li == null) li = ex.get(EXTRA_LARGE_ICON);

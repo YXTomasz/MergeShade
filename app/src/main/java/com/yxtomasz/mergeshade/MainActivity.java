@@ -1672,6 +1672,9 @@ public class MainActivity extends Activity {
         content.addView(UiKit.sectionLabel(this, "通知样式"));
         LinearLayout richCard = UiKit.card(this);
         addMediaStyleRow(richCard, cfg);
+        addSwitchRow(richCard, "实验性通知列表",
+                "仅验证基础列表渲染。重启 SystemUI 生效；关闭后恢复现有完整列表。",
+                ConfigStore.KEY_EXPERIMENTAL_STACK, false);
         addSwitchRow(richCard, "显示通知总数量",
                 "开启后在左上角时间右侧显示当前通知条数；关闭后隐藏。修改后重启 SystemUI 生效",
                 ConfigStore.KEY_SHOW_NOTIFICATION_COUNT, false);

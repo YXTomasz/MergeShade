@@ -71,6 +71,7 @@ final class OverlayController {
     private volatile boolean fullStatusBarControlCenter;
     /** 通知页左上角时间右侧是否显示通知总数量（启动读一次，固定使用）。 */
     private volatile boolean showNotificationCount = false;
+    private boolean experimentalStack;
     /** 越界拖动阻尼系数（通知移动距离 / 手指越界距离），系统默认 0.4；越大越跟手。 */
     private volatile float overscrollDragFactor = (float) ConfigStore.DEFAULT_OVERSCROLL_DRAG_FACTOR;
     /** App「触摸测试记录」开关：true 时在通知标题旁显示录制按钮（启动读一次）。 */
@@ -118,9 +119,6 @@ final class OverlayController {
     private int listInsetPortrait = -1;
     private boolean listInsetCalibratedLandscape;
     private boolean listInsetCalibratedPortrait;
-    /** 列表缩进对齐的稳定性检测：连续两次在稳定展开态只读测到同一右侧原生磁贴顶部才应用并锁定。 */
-    private int tileAlignCandidate = Integer.MIN_VALUE;
-    private boolean tileAlignDone;
     private int lastLayoutW = -1;
     private int lastLayoutH = -1;
 
@@ -163,8 +161,6 @@ final class OverlayController {
                         + " detectPending=" + detectPending
                         + " savedMargins=" + savedMarginLandscape + "/" + savedMarginPortrait
                         + " savedInsets=" + savedListInsetLandscape + "/" + savedListInsetPortrait);
-                tileAlignCandidate = Integer.MIN_VALUE;
-                tileAlignDone = false;
                 // 仅窗口尺寸/方向变化时更新布局位置（边距始终用启动时固定值，不会被配置改动触发）
                 updateLayout();
                 // 尺寸/方向变化：等布局稳定后重新对齐顶部；待检测时也在此后检测
@@ -313,6 +309,7 @@ final class OverlayController {
             overlay.setRichOptions(richButtons, richReply, richPicture, richMedia, richProgress, richInbox, richMessaging);
             overlay.setMediaControlStyle(mediaControlStyle);
             overlay.setShowNotificationCount(showNotificationCount);
+            overlay.setExperimentalStack(experimentalStack);
             overlay.setTopClipRequestListener(requested -> refreshHeaderClipTrigger());
             overlay.resetHiddenState();
             panelExpanded = false;
@@ -522,6 +519,10 @@ final class OverlayController {
         headerLayerRoot = null;
     }
 
+    void scheduleNativeListRefresh() {
+        if (experimentalStack) scheduleRefresh();
+    }
+
     void scheduleRefresh() {
         if (!pluginReady) return;
         main.removeCallbacks(refreshTask);
@@ -560,10 +561,9 @@ final class OverlayController {
         panelAppearance = appearing;
         TouchTrace.ev("PANEL_APPEARANCE", "appearing=" + appearing
                 + " visible=" + panelVisibleFlag + " expansion=" + TouchTrace.fmt(lastExpansion));
-        tileAlignCandidate = Integer.MIN_VALUE;
-        tileAlignDone = false;
         Log.i(TAG, "panel appearance=" + appearing);
         if (appearing) {
+            MiGlassProbe.beginGeometrySampling();
             main.removeCallbacks(realignTask);
             main.postDelayed(realignTask, 420);
             main.postDelayed(realignTask, 900);
@@ -629,6 +629,7 @@ final class OverlayController {
         TouchTrace.ev("PANEL_VISIBLE", "visible=" + visible + " appearance=" + panelAppearance);
         Log.i(TAG, "panel visible=" + visible);
         if (visible) {
+            MiGlassProbe.beginGeometrySampling();
             main.removeCallbacks(realignTask);
             main.postDelayed(realignTask, 420);
             main.postDelayed(realignTask, 900);
@@ -733,7 +734,6 @@ final class OverlayController {
             updateLayout();
         }
         maybeDetectMargin(wv);
-        applyListTopInset(wv);
     }
 
     /** 同步读取一次配置（仅 SystemUI 启动后第一次附加窗口时），此后本进程固定使用缓存值。 */
@@ -769,6 +769,7 @@ final class OverlayController {
             bottomExitOnlyAtBottom = cfg.optBoolean(ConfigStore.KEY_BOTTOM_EXIT_ONLY_AT_BOTTOM, true);
             fullStatusBarControlCenter = cfg.optBoolean(ConfigStore.KEY_CONTROL_CENTER_FULL_STATUSBAR, false);
             showNotificationCount = cfg.optBoolean(ConfigStore.KEY_SHOW_NOTIFICATION_COUNT, false);
+            experimentalStack = cfg.optBoolean(ConfigStore.KEY_EXPERIMENTAL_STACK, false);
             overscrollDragFactor = (float) cfg.optDouble(ConfigStore.KEY_OVERSCROLL_DRAG_FACTOR,
                     ConfigStore.DEFAULT_OVERSCROLL_DRAG_FACTOR);
             avatarDisplayMode = cfg.optInt(ConfigStore.KEY_AVATAR_DISPLAY_MODE, ConfigStore.AVATAR_MODE_ICON);
@@ -1170,72 +1171,6 @@ final class OverlayController {
         } catch (Throwable t) {
             Log.w(TAG, "measureListInset failed", t);
             return -1;
-        }
-    }
-
-    /**
-     * 右侧原生磁贴作为固定基准，只给左侧通知列表 scrollView 增加顶部 inset。
-     * 不再调用 main_panel.setTranslationY，右侧状态栏/磁贴及其回弹完全归原生所有。
-     */
-    private void applyListTopInset(View wv) {
-        if (wv == null) return;
-        try {
-            boolean landscape = wv.getWidth() >= wv.getHeight();
-            NotificationOverlayView ov = overlay;
-            if (ov == null) return;
-            if (!panelAppearance || lastExpansion < 0.999f || tileAlignDone) return;
-            boolean calibrated = landscape ? listInsetCalibratedLandscape : listInsetCalibratedPortrait;
-            if (calibrated) {
-                // 已校准/用户已手动编辑：配置值就是最终值，不再自动覆盖，也不读取会瞬时变化的原生位置。
-                tileAlignDone = true;
-                return;
-            }
-            int nativeTop = measureNativeTileBaseTop(wv);
-            if (nativeTop <= 0) {
-                // 可能右侧正在滚动/顶部回弹，稍后再读；绝不在瞬时状态写任何平移。
-                main.removeCallbacks(realignTask);
-                main.postDelayed(realignTask, 260);
-                return;
-            }
-            if (nativeTop != tileAlignCandidate) {
-                tileAlignCandidate = nativeTop;
-                main.removeCallbacks(realignTask);
-                main.postDelayed(realignTask, 260);
-                Log.i(TAG, "list inset align waiting stable: nativeTileTop=" + nativeTop
-                        + " landscape=" + landscape);
-                return;
-            }
-            int leftTop = ov.getFirstCardTopContentWindowY();
-            if (leftTop <= 0) return;
-            int curInset = ov.getListTopInset();
-            int wanted = Math.max(0, Math.min(maxListInset(wv.getContext()),
-                    curInset + nativeTop - leftTop));
-            int configured = landscape ? listInsetLandscape : listInsetPortrait;
-            if (wanted != curInset) ov.setListTopInset(wanted);
-            if (wanted != configured) {
-                if (landscape) listInsetLandscape = wanted;
-                else listInsetPortrait = wanted;
-                final boolean fLandscape = landscape;
-                final int fInset = wanted;
-                final Context appCtx = wv.getContext();
-                configIO.execute(() -> {
-                    boolean ok = ConfigBridge.saveListInset(appCtx, fLandscape, fInset);
-                    Log.i(TAG, "save list inset (" + (fLandscape ? "landscape" : "portrait")
-                            + ") inset=" + fInset + " to config: " + ok);
-                });
-            }
-            if (landscape) listInsetCalibratedLandscape = true;
-            else listInsetCalibratedPortrait = true;
-            tileAlignDone = true;
-            TouchTrace.ev("LIST_INSET_ALIGN", "landscape=" + landscape
-                    + " nativeTileTop=" + nativeTop + " leftBlockTop=" + leftTop
-                    + " fromInset=" + curInset + " toInset=" + wanted);
-            Log.i(TAG, "list inset align landscape=" + landscape
-                    + " nativeTileTop=" + nativeTop + " leftBlockTop=" + leftTop
-                    + " fromInset=" + curInset + " toInset=" + wanted
-                    + " configured=" + configured);
-        } catch (Throwable t) {
-            Log.w(TAG, "applyListTopInset failed", t);
         }
     }
 

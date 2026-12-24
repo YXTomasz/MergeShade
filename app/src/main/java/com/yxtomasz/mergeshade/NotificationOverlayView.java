@@ -47,6 +47,7 @@ import android.view.ViewTreeObserver;
 import android.view.WindowManager;
 import android.view.animation.AccelerateInterpolator;
 import android.view.animation.DecelerateInterpolator;
+import android.view.animation.LinearInterpolator;
 import android.view.animation.OvershootInterpolator;
 import android.view.inputmethod.EditorInfo;
 import android.widget.FrameLayout;
@@ -128,9 +129,12 @@ public final class NotificationOverlayView extends FrameLayout {
     private TopClipRequestListener topClipRequestListener;
     private boolean topClipRequested;
 
-    private static final float DISMISS_FRACTION = 0.33f;
-    private static final float DISMISS_VELOCITY = 2000f;
-
+    /** NotificationSwipeHelper.swipedFarEnough：|translation| > measuredWidth * 0.6。 */
+    private static final float DISMISS_FRACTION = 0.60f;
+    /** NotificationSwipeHelper.getEscapeVelocity：500 * density。 */
+    private static final float DISMISS_ESCAPE_VELOCITY = 500f;
+    /** SwipeHelper.onTouchEvent 的 VelocityTracker.computeCurrentVelocity 最大速度：4000 * density。 */
+    private static final float SWIPE_MAX_VELOCITY = 4000f;
     private final Listener listener;
     private final Handler main = new Handler(Looper.getMainLooper());
     private final FrameLayout root;
@@ -139,6 +143,7 @@ public final class NotificationOverlayView extends FrameLayout {
     private final FrameLayout touchRecordBtn;
     private final TouchRecordIconView touchRecordIcon;
     private final LinearLayout listContainer;
+    private NotificationStackHostPort experimentalStack;
     private final BounceScrollView scrollView;
     /** 顶部标题栏相对窗口顶部的配置偏移；叠加层本身铺满整个窗口高度。 */
     private int headerTopOffsetPx;
@@ -293,7 +298,6 @@ public final class NotificationOverlayView extends FrameLayout {
         richInbox = inbox;
         richMessaging = messaging;
     }
-    private final Map<View, ValueAnimator> groupAnimators = new HashMap<>();
     private final float density;
 
     private GradientDrawable clearAllBg;
@@ -581,6 +585,7 @@ public final class NotificationOverlayView extends FrameLayout {
      */
     private void refreshTopClipRequest() {
         if (scrollView == null) return;
+        if (experimentalStack != null) experimentalStack.onViewportChanged();
         boolean now;
         try {
             now = scrollView.getScrollY() > 0 || scrollView.getOverScroll() < 0f;
@@ -777,8 +782,8 @@ public final class NotificationOverlayView extends FrameLayout {
      */
     int getFirstNotificationTopWindowY() {
         if (listContainer == null) return -1;
-        View card = firstVisibleNotificationCard(listContainer);
-        if (card == null) return -1;
+        View card = experimentalStack != null ? experimentalStack.firstRow() : firstVisibleNotificationCard(listContainer);
+        if (card == null || card.getWidth() <= 0 || card.getHeight() <= 0) return -1;
         int[] l = new int[2];
         card.getLocationInWindow(l);
         return l[1];
@@ -801,7 +806,7 @@ public final class NotificationOverlayView extends FrameLayout {
     /** 列表第一张卡片顶部 Y（以滚动内容坐标折算，不受当前滚动位置影响）。 */
     int getFirstCardTopContentWindowY() {
         if (listContainer.getChildCount() == 0) return -1;
-        View first = listContainer.getChildAt(0);
+        View first = experimentalStack != null ? experimentalStack.firstRow() : listContainer.getChildAt(0);
         if (first == null || first.getHeight() <= 0) return -1;
         int[] l = new int[2];
         first.getLocationInWindow(l);
@@ -958,7 +963,72 @@ public final class NotificationOverlayView extends FrameLayout {
 
     // ---------------------------------------------------------------- 数据刷新
 
+    private static boolean isDescendantOf(View child, View root) {
+        for (View current = child; current != null; ) {
+            if (current == root) return true;
+            android.view.ViewParent parent = current.getParent();
+            current = parent instanceof View ? (View) parent : null;
+        }
+        return false;
+    }
+
+    /** Called before the initial refresh when attaching to the control-center host. */
+    void setExperimentalStack(boolean enabled) {
+        if (!enabled || experimentalStack != null) return;
+        experimentalStack = new NotificationStackHostPort(getContext(), listener::onClick,
+                new NotificationStackHostPort.MediaCards() {
+                    @Override public View create(DataStore.Item item) {
+                        View card = createRow(item, false);
+                        // Do not attach the old notification-row gesture handler to the new host.
+                        rowTouchMap.remove(card);
+                        card.setOnTouchListener(null);
+                        return card;
+                    }
+
+                    @Override public int style() { return mediaControlStyle; }
+                    @Override public boolean useLegacyRow(DataStore.Item item) {
+                        return !useNativeTemplateCard(item);
+                    }
+                    @Override public void decorateNativeContent(View content, DataStore.Item item) {
+                        applyImAvatarDisplayModeToNative(content, item);
+                    }
+                    @Override public void release(View card) {
+                        rowTouchMap.remove(card);
+                        mediaRefs.removeIf(ui -> isDescendantOf(ui.elapsed, card));
+                        rowTitleViews.remove(card);
+                        rowBodyViews.remove(card);
+                        rowBodyExpandedViews.remove(card);
+                        rowItems.remove(card);
+                        rowActions.remove(card);
+                    }
+                });
+        listContainer.addView(experimentalStack, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+    }
+
     void setItems(List<DataStore.Item> items) {
+        if (experimentalStack != null) {
+            List<DataStore.Item> data = items == null ? java.util.Collections.emptyList() : items;
+            data = applyMediaPin(data);
+            lastItems = data;
+            List<StackEntryModel> tree = NativeListBridge.models();
+            boolean nativeSource = tree != null;
+            if (!nativeSource) tree = StackEntryModel.flat(data);
+            tree = StackEntryModel.withModuleMedia(tree, data);
+            experimentalStack.submitTree(tree);
+            if (mediaRefs.isEmpty()) stopMediaTicker(); else startMediaTicker();
+            int count = 0;
+            boolean clearable = false;
+            for (StackEntryModel node : tree) {
+                count += node.notificationCount();
+                clearable |= node.hasClearable();
+            }
+            countView.setVisibility(View.VISIBLE);
+            countView.setText((nativeSource ? "原生列表" : "备用列表")
+                    + (showNotificationCount ? " · " + count : ""));
+            applyClearAllState(clearable);
+            return;
+        }
         if (miniWindowMorphActive) {
             // 形变/启动期间应用/SystemUI 的列表刷新不能销毁 ModalHost 或重建列表。
             return;
@@ -1277,21 +1347,28 @@ public final class NotificationOverlayView extends FrameLayout {
     }
 
     private boolean rebindNativeTemplateRow(View holder, DataStore.Item item) {
-        if (!(holder instanceof FrameLayout)) return false;
-        FrameLayout h = (FrameLayout) holder;
+        if (!(holder instanceof ListNotificationRow) && !(holder instanceof FrameLayout)) return false;
         try {
             View nv = NativeCardFactory.buildContent(getContext(), item);
             if (nv == null) return false;
-            NativeViewWrapperLite.wrap(nv, item);
-            h.removeAllViews();
-            h.addView(nv, new FrameLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+            applyImAvatarDisplayModeToNative(nv, item);
+            NativeViewWrapperLite wrapper = NativeViewWrapperLite.wrap(nv, item);
             final DataStore.Item it = item;
-            h.setOnClickListener(v -> listener.onClick(it));
-            View.OnTouchListener otl = rowTouchMap.get(h);
+            if (holder instanceof ListNotificationRow) {
+                ListNotificationRow lr = (ListNotificationRow) holder;
+                lr.setListContent(nv, wrapper);
+                lr.setOnClickListener(v -> listener.onClick(it));
+            } else {
+                FrameLayout h = (FrameLayout) holder;
+                h.removeAllViews();
+                h.addView(nv, new FrameLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+                h.setOnClickListener(v -> listener.onClick(it));
+            }
+            View.OnTouchListener otl = rowTouchMap.get(holder);
             if (otl instanceof RowTouch) ((RowTouch) otl).updateItem(item);
-            rowItems.put(h, item);
-            h.requestLayout();
+            rowItems.put(holder, item);
+            holder.requestLayout();
             return true;
         } catch (Throwable t) {
             Log.w(MergeShadeModule.TAG, "native template row rebind failed pkg=" + item.pkg, t);
@@ -1335,7 +1412,6 @@ public final class NotificationOverlayView extends FrameLayout {
      * 其余通知随列表高度收缩平滑上移，动画结束后再用最新数据重建。
      */
     private boolean startExternalExit(List<DataStore.Item> items) {
-        if (!groupAnimators.isEmpty()) return false; // 分组展开动画进行中，直接重建更稳
         Set<String> newKeys = new HashSet<>();
         Set<String> newPkgs = new HashSet<>();
         for (DataStore.Item it : items) {
@@ -1475,17 +1551,7 @@ public final class NotificationOverlayView extends FrameLayout {
     private void rebuild(List<DataStore.Item> items, Set<String> enterKeys, Set<String> enterPkgs,
                          Set<String> midEnterKeys) {
         cancelPendingEnterAnimation();
-        // 重建列表前停掉旧分组/退出/入场动画，避免旧动画继续驱动已移除的视图
-        if (!groupAnimators.isEmpty()) {
-            List<ValueAnimator> olds = new ArrayList<>(groupAnimators.values());
-            groupAnimators.clear();
-            for (ValueAnimator a : olds) {
-                try {
-                    a.cancel();
-                } catch (Throwable ignored) {
-                }
-            }
-        }
+        // 重建列表前停掉旧退出/入场动画，避免旧动画继续驱动已移除的视图
         removeCallbacks(exitWatchdog);
         abortExitAnimations();
         pendingItems = null;
@@ -1558,7 +1624,7 @@ public final class NotificationOverlayView extends FrameLayout {
                 View row = createRow(it, false);
                 LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
                         ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-                lp.bottomMargin = dp(10);
+                lp.bottomMargin = ListMetrics.paddingBetweenElements(getContext());
                 listContainer.addView(row, lp);
                 if (it.key != null) rowViews.put(it.key, row);
                 GroupNode node = new GroupNode();
@@ -1820,7 +1886,7 @@ public final class NotificationOverlayView extends FrameLayout {
             View row = createRow(it, false);
             LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-            rlp.bottomMargin = dp(8);
+            rlp.bottomMargin = ListMetrics.paddingBetweenElements(ctx);
             rowsWrap.addView(row, rlp);
             if (it.key != null) {
                 rowViews.put(it.key, row);
@@ -1846,14 +1912,14 @@ public final class NotificationOverlayView extends FrameLayout {
 
         LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        blp.bottomMargin = dp(8);
+        blp.bottomMargin = ListMetrics.paddingBetweenElements(ctx);
         listContainer.addView(block, blp);
         groupNodes.put(pkg, node);
     }
 
     /** 分组标题栏上的纵向手势转交；只接管明显纵向的拖动，普通点按仍交给 OnClickListener。 */
     private final class GroupHeaderDragTouch implements View.OnTouchListener {
-        private final float slop = ViewConfiguration.get(getContext()).getScaledTouchSlop() * 1.35f;
+        private final float slop = ViewConfiguration.get(getContext()).getScaledPagingTouchSlop();
         private float downX;
         private float downY;
         private boolean handedOff;
@@ -1913,7 +1979,7 @@ public final class NotificationOverlayView extends FrameLayout {
         final LinearLayout card = new LinearLayout(ctx);
         card.setOrientation(LinearLayout.HORIZONTAL);
         card.setGravity(Gravity.CENTER_VERTICAL);
-        card.setPadding(dp(14), dp(12), dp(16), dp(12));
+        card.setPadding(dp(14), dp(12), ListMetrics.contentMarginEnd(ctx), dp(12));
         card.setBackground(cardBackground());
         card.setClickable(true);
         card.setFocusable(true);
@@ -2040,103 +2106,15 @@ public final class NotificationOverlayView extends FrameLayout {
         if (summary == null || rowsWrap == null) return;
 
         final boolean cur = Boolean.TRUE.equals(expandedGroups.get(pkg));
-        TouchTrace.ev("GROUP_TOGGLE", "pkg=" + pkg + " expand=" + (!cur)
-                + " blockW=" + block.getWidth() + " blockH=" + block.getHeight());
-        ValueAnimator old = groupAnimators.remove(block);
-        if (old != null) old.cancel();
-        // 先把上一次可能被打断的动画归位到当前逻辑状态
-        applyGroupState(header, summary, rowsWrap, chevron, cur);
-
         final boolean expand = !cur;
+        TouchTrace.ev("GROUP_TOGGLE", "pkg=" + pkg + " expand=" + expand
+                + " blockW=" + block.getWidth() + " blockH=" + block.getHeight());
         expandedGroups.put(pkg, expand);
         GroupNode gn = groupNodes.get(pkg);
         if (gn != null) gn.expanded = expand;
-
-        final int width = block.getWidth();
-        if (width <= 0) {
-            applyGroupState(header, summary, rowsWrap, chevron, expand);
-            return;
-        }
-
-        // 两个状态都先可见，再测量目标高度，用高度 + 淡入淡出做交叉过渡。
-        // 不用 RenderEffect 模糊：高度很小/缩放中的视图做 blur 会渲染出异常白条。
-        summary.setVisibility(View.VISIBLE);
-        rowsWrap.setVisibility(View.VISIBLE);
-        header.setVisibility(View.VISIBLE);
-        summary.setAlpha(1f);
-        rowsWrap.setAlpha(1f);
-        header.setAlpha(1f);
-        summary.getLayoutParams().height = ViewGroup.LayoutParams.WRAP_CONTENT;
-        rowsWrap.getLayoutParams().height = ViewGroup.LayoutParams.WRAP_CONTENT;
-        header.getLayoutParams().height = ViewGroup.LayoutParams.WRAP_CONTENT;
-        summary.measure(View.MeasureSpec.makeMeasureSpec(width, View.MeasureSpec.EXACTLY),
-                View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED));
-        rowsWrap.measure(View.MeasureSpec.makeMeasureSpec(width, View.MeasureSpec.EXACTLY),
-                View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED));
-        header.measure(View.MeasureSpec.makeMeasureSpec(width, View.MeasureSpec.EXACTLY),
-                View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED));
-        final int sumH = Math.max(1, summary.getMeasuredHeight());
-        final int rowsH = Math.max(1, rowsWrap.getMeasuredHeight());
-        final int headH = Math.max(1, header.getMeasuredHeight());
-
-        final ValueAnimator anim = ValueAnimator.ofFloat(0f, 1f);
-        anim.setDuration(expand ? 230 : 180);
-        anim.setInterpolator(new DecelerateInterpolator(expand ? 1.5f : 1.2f));
-        anim.addUpdateListener(a -> {
-            float f = (float) a.getAnimatedValue();
-            float hSum, hRows, aSum, aRows, hHead = headH, aHead = 1f;
-            if (expand) {
-                hSum = sumH * (1f - f);
-                hRows = rowsH * f;
-                aSum = clamp01(1f - f * 1.5f);
-                aRows = clamp01((f - 0.10f) / 0.90f);
-                if (!showGroupHeaderAlways) {
-                    // 折叠时没有标题栏，展开时标题栏从 0 淡入
-                    hHead = headH * f;
-                    aHead = clamp01(f / 0.6f);
-                }
-            } else {
-                hSum = sumH * f;
-                hRows = rowsH * (1f - f);
-                aSum = clamp01((f - 0.10f) / 0.90f);
-                aRows = clamp01(1f - f * 1.5f);
-                if (!showGroupHeaderAlways) {
-                    hHead = headH * (1f - f);
-                    aHead = clamp01(1f - f * 1.5f);
-                }
-            }
-            summary.getLayoutParams().height = Math.max(1, Math.round(hSum));
-            rowsWrap.getLayoutParams().height = Math.max(1, Math.round(hRows));
-            header.getLayoutParams().height = Math.max(1, Math.round(hHead));
-            summary.setAlpha(aSum);
-            rowsWrap.setAlpha(aRows);
-            header.setAlpha(aHead);
-            block.requestLayout();
-        });
-        anim.addListener(new AnimatorListenerAdapter() {
-            private boolean cancelled;
-
-            @Override
-            public void onAnimationCancel(Animator animation) {
-                cancelled = true;
-            }
-
-            @Override
-            public void onAnimationEnd(Animator animation) {
-                groupAnimators.remove(block);
-                if (cancelled) return;
-                applyGroupState(header, summary, rowsWrap, chevron,
-                        Boolean.TRUE.equals(expandedGroups.get(pkg)));
-                TouchTrace.ev("GROUP_ANIM_END", "pkg=" + pkg + " expanded="
-                        + Boolean.TRUE.equals(expandedGroups.get(pkg)) + " blockH=" + block.getHeight());
-            }
-        });
-        groupAnimators.put(block, anim);
-        anim.start();
-
-        chevron.animate().cancel();
-        chevron.animate().rotation(expand ? 180f : 0f)
-                .setDuration(expand ? 200 : 160).start();
+        applyGroupState(header, summary, rowsWrap, chevron, expand);
+        block.requestLayout();
+        Log.i(MergeShadeModule.TAG, "group state applied pkg=" + pkg + " expanded=" + expand);
     }
 
     private void applyGroupState(View header, View summary, LinearLayout rowsWrap, View chevron, boolean expanded) {
@@ -2159,6 +2137,16 @@ public final class NotificationOverlayView extends FrameLayout {
         }
         summary.setAlpha(1f);
         rowsWrap.setAlpha(1f);
+        int childCount = rowsWrap.getChildCount();
+        for (int i = 0; i < childCount; i++) {
+            View child = rowsWrap.getChildAt(i);
+            if (child == null) continue;
+            child.setScaleX(1f);
+            child.setScaleY(1f);
+            child.setAlpha(1f);
+            child.setTranslationY(0f);
+            child.setTranslationZ(0f);
+        }
         if (chevron != null) chevron.setRotation(expanded ? 180f : 0f);
         ViewParent p = summary.getParent();
         if (p instanceof View) ((View) p).requestLayout();
@@ -2197,24 +2185,21 @@ public final class NotificationOverlayView extends FrameLayout {
             try {
                 View nativeView = NativeCardFactory.buildContent(ctx, item);
                 if (nativeView != null) {
+                    applyImAvatarDisplayModeToNative(nativeView, item);
                     // 照抄 MiuiNotificationTemplateViewWrapper.onContentUpdated 的 dark-bg 文字颜色等。
-                    NativeViewWrapperLite.wrap(nativeView, item);
-                CappedFrameLayout holder = new CappedFrameLayout(ctx);
-                if (MessagingMeasure.isMessagingTemplate(nativeView)) {
-                    holder.capHeight = MessagingMeasure.smallHeight(ctx);
-                }
-                holder.setBackground(cardBackground());
-                holder.setClickable(true);
-                holder.setFocusable(true);
-                holder.setTag(NATIVE_TEMPLATE_ROW_TAG);
-                holder.addView(nativeView, new FrameLayout.LayoutParams(
-                        ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
-                holder.setOnClickListener(v -> listener.onClick(item));
-                // 2025 messaging 折叠模板自带的展开按钮（NotificationExpandButton，0x102032e）：
-                // 原生 NotificationContentView 会给它 set mExpandClickListener（点击展开通知）。
-                // 本工程把“展开”映射为进入模态 → 箭头点击 = 长按进入模态（beginManagePress）。
-                attachNativeExpandButtonClick(nativeView, holder, item);
-                RowTouch touch = new RowTouch(holder, item, true);
+                    NativeViewWrapperLite wrapper = NativeViewWrapperLite.wrap(nativeView, item);
+                    ListNotificationRow holder = new ListNotificationRow(ctx);
+                    holder.setBackground(cardBackground());
+                    holder.setClickable(true);
+                    holder.setFocusable(true);
+                    holder.setTag(NATIVE_TEMPLATE_ROW_TAG);
+                    holder.setListContent(nativeView, wrapper);
+                    holder.setOnClickListener(v -> listener.onClick(item));
+                    // 2025 messaging 折叠模板自带的展开按钮（NotificationExpandButton，0x102032e）：
+                    // 原生 NotificationContentView 会给它 set mExpandClickListener（点击展开通知）。
+                    // 本工程把“展开”映射为进入模态 → 箭头点击 = 长按进入模态（beginManagePress）。
+                    attachNativeExpandButtonClick(nativeView, holder, item);
+                    RowTouch touch = new RowTouch(holder, item, true);
                     rowTouchMap.put(holder, touch);
                     holder.setOnTouchListener(touch);
                     return holder;
@@ -3009,6 +2994,70 @@ public final class NotificationOverlayView extends FrameLayout {
         box.addView(badge, blp);
         applyAppIconBadgeShadow(badge, dpF(2.5f));
         return box;
+    }
+
+    /**
+     * 原生模板路径的 IM 头像位置。
+     *
+     * 2025 迁移后，原生模板固定把 largeIcon 放在 right_icon（即设置里的「右侧」）。
+     * 这里在交给 NativeViewWrapperLite 前处理其余两种自定义位置：
+     *  - 不显示：隐藏 right_icon，保留模板自己的应用图标；
+     *  - APP图标位置：隐藏 right_icon，并把原应用图标位置换成圆形头像 + 右下角应用角标。
+     * 必须在 wrap 之前处理，让 wrapper resolve 到的 right_icon 初始可见性就是隐藏后的状态，
+     * 这样它重新计算正文右边距时不会继续为已经不显示的右侧头像留空。
+     */
+    private void applyImAvatarDisplayModeToNative(View nativeView, DataStore.Item item) {
+        if (nativeView == null || item == null || !usesImAvatar(item)
+                || avatarDisplayMode == ConfigStore.AVATAR_MODE_RIGHT) return;
+        try {
+            Context c = nativeView.getContext();
+            if (c == null) return;
+            int rightId = c.getResources().getIdentifier("right_icon", "id", "com.android.systemui");
+            View right = rightId != 0 ? nativeView.findViewById(rightId) : null;
+            if (right == null) right = nativeView.findViewById(0x01020522); // android.R.id.right_icon
+            if (right != null) right.setVisibility(View.GONE);
+            if (avatarDisplayMode != ConfigStore.AVATAR_MODE_ICON) return;
+
+            int appId = c.getResources().getIdentifier("app_icon", "id", "com.android.systemui");
+            View app = appId != 0 ? nativeView.findViewById(appId) : null;
+            if (app == null) app = nativeView.findViewById(android.R.id.icon);
+            if (!(app instanceof ImageView)) return;
+            ImageView appIcon = (ImageView) app;
+
+            int size = dp(40);
+            ViewGroup.LayoutParams lp = appIcon.getLayoutParams();
+            if (lp != null && lp.width > 0) size = lp.width;
+            Drawable avatarBadge = createNativeAvatarBadgeDrawable(item, size);
+            if (avatarBadge == null) return;
+            appIcon.setImageDrawable(avatarBadge);
+            appIcon.setScaleType(ImageView.ScaleType.FIT_CENTER);
+            appIcon.setPadding(0, 0, 0, 0);
+            appIcon.setBackground(null);
+            appIcon.setVisibility(View.VISIBLE);
+            if (item.appLabel != null) appIcon.setContentDescription(item.appLabel);
+        } catch (Throwable t) {
+            Log.w(MergeShadeModule.TAG, "apply native IM avatar mode failed pkg="
+                    + (item == null ? null : item.pkg), t);
+        }
+    }
+
+    /** 把「APP图标位置」的圆形头像 + 右下角应用角标渲染成原生模板 app_icon 可用的位图 Drawable。 */
+    private Drawable createNativeAvatarBadgeDrawable(DataStore.Item item, int sizePx) {
+        if (item == null || item.largeIcon == null || sizePx <= 0) return null;
+        try {
+            // createLeadingIcon 里已有旧自绘路径的同一套头像/角标尺寸与描边，直接复用，
+            // 保证切回原生模板后「APP图标位置」的视觉与此前一致。
+            View icon = createLeadingIcon(item);
+            int spec = View.MeasureSpec.makeMeasureSpec(sizePx, View.MeasureSpec.EXACTLY);
+            icon.measure(spec, spec);
+            icon.layout(0, 0, sizePx, sizePx);
+            Bitmap bmp = Bitmap.createBitmap(sizePx, sizePx, Bitmap.Config.ARGB_8888);
+            icon.draw(new android.graphics.Canvas(bmp));
+            return new BitmapDrawable(getResources(), bmp);
+        } catch (Throwable t) {
+            Log.w(MergeShadeModule.TAG, "render native IM avatar drawable failed", t);
+            return null;
+        }
     }
 
     /** 右侧头像：largeIcon 居中裁成圆角方形（不再裁圆，也不叠应用角标），参考系统新样式。 */
@@ -5132,6 +5181,7 @@ public final class NotificationOverlayView extends FrameLayout {
         private final boolean dismissGroup;
         private final float slop;
         private final int longPressTimeout;
+        private final float density;
 
         private float downX;
         private float downY;
@@ -5141,6 +5191,10 @@ public final class NotificationOverlayView extends FrameLayout {
         private boolean longPressed;
         private boolean cancelled;
         private VelocityTracker vt;
+        private int moveCount;
+        private float lastSampleX;
+        private long lastSampleT;
+        private float lastSampleVx;
         // 纵向拖动（不管列表能否滚动）整段交给 scrollView：滚动/越界/回弹都在 scrollView 里
         private boolean vDragging;
 
@@ -5198,8 +5252,11 @@ public final class NotificationOverlayView extends FrameLayout {
             this.longPressAction = longPressAction;
             this.dismissGroup = dismissGroup;
             Context ctx = row.getContext();
-            this.slop = ViewConfiguration.get(ctx).getScaledTouchSlop() * 1.35f;
-            this.longPressTimeout = ViewConfiguration.getLongPressTimeout();
+            // SwipeHelper 构造：mPagingTouchSlop = getScaledPagingTouchSlop()；
+            // mLongPressTimeout = getLongPressTimeoutMillis() * 1.5。
+            this.slop = ViewConfiguration.get(ctx).getScaledPagingTouchSlop();
+            this.longPressTimeout = Math.round(ViewConfiguration.getLongPressTimeout() * 1.5f);
+            this.density = ctx.getResources().getDisplayMetrics().density;
         }
 
         @Override
@@ -5214,16 +5271,27 @@ public final class NotificationOverlayView extends FrameLayout {
                     downY = ev.getRawY();
                     dragging = false;
                     decided = false;
-                    counted = false;
+                    // 上一次失败的 snap-back 若还没结束就被新的 DOWN 取消，它的
+                    // withEndAction 不会执行；这里必须先归还 busyRows，否则永久 isBusy()
+                    // 会让 refreshNow 一直只 postDelayed 80ms，删除后不补位、新通知也不刷新。
+                    if (counted) {
+                        counted = false;
+                        setRowBusy(-1);
+                    }
                     longPressed = false;
                     cancelled = false;
                     vDragging = false;
                     recycle();
                     vt = VelocityTracker.obtain();
-                    vt.addMovement(ev);
+                    trackVelocity(ev);
+                    moveCount = 0;
+                    lastSampleX = ev.getRawX();
+                    lastSampleT = ev.getEventTime();
+                    lastSampleVx = 0f;
                     // 按压缩小反馈从手指按下就开始
                     row.animate().cancel();
                     row.setTranslationX(0f);
+                    setSwipeContentAlpha(row, 1f);
                     // 原生 STATE_TOUCH_DOWN：scaleX/scaleY = 0.9，使用 miuix 物理弹簧 touchEase。
                     float touchDownAmp = Math.max(Math.abs(row.getScaleX() - 0.9f),
                             Math.abs(row.getScaleY() - 0.9f));
@@ -5249,8 +5317,23 @@ public final class NotificationOverlayView extends FrameLayout {
                     }
                     float dx = ev.getRawX() - downX;
                     float dy = ev.getRawY() - downY;
-                    if (vt != null) vt.addMovement(ev);
-                    if (!decided && (Math.abs(dx) > slop || Math.abs(dy) > slop)) {
+                    trackVelocity(ev);
+                    long sampleDt = ev.getEventTime() - lastSampleT;
+                    if (sampleDt > 0) {
+                        lastSampleVx = (ev.getRawX() - lastSampleX) * 1000f / sampleDt;
+                        lastSampleX = ev.getRawX();
+                        lastSampleT = ev.getEventTime();
+                        moveCount++;
+                    }
+                    // SwipeHelper.onInterceptTouchEvent：ambiguous gesture 时 paging slop
+                    // 乘以 ViewConfiguration.getAmbiguousGestureMultiplier()。
+                    float effectiveSlop = slop;
+                    if (ev.getClassification()
+                            == MotionEvent.CLASSIFICATION_AMBIGUOUS_GESTURE) {
+                        effectiveSlop *= ViewConfiguration.getAmbiguousGestureMultiplier();
+                    }
+                    if (!decided && (Math.abs(dx) > effectiveSlop
+                            || Math.abs(dy) > effectiveSlop)) {
                         if (Math.abs(dy) >= Math.abs(dx)) {
                             // 纵向拖动（无论列表能否滚动、是否在边界）：交给 scrollView 处理。
                             // 注意：长按计时不清——按住不动超时仍进长按；长按后继续纵向拖动也走这里，
@@ -5290,9 +5373,26 @@ public final class NotificationOverlayView extends FrameLayout {
                         }
                     }
                     if (dragging) {
-                        row.setTranslationX(dx);
-                        float p = Math.min(1f, Math.abs(dx) / Math.max(1, row.getWidth()));
-                        row.setAlpha(1f - 0.35f * p);
+                        int w = Math.max(1, row.getMeasuredWidth());
+                        // SwipeHelper.onTouchEvent 的非可删除项约束：
+                        // 超过宽度后封顶到 0.3 * width；未超过宽度时按
+                        // sign(dx) * 0.3 * width * sin(|dx| / width * π/2) 施加阻力。
+                        float translation = dx;
+                        if (!item.clearable) {
+                            float absDx = Math.abs(dx);
+                            float sign = dx < 0 ? -1f : (dx > 0 ? 1f : 0f);
+                            float constrainedMax = w * 0.3f;
+                            if (absDx >= w) {
+                                translation = sign * constrainedMax;
+                            } else {
+                                double ratio = absDx / (float) w;
+                                translation = sign * (float) (constrainedMax
+                                        * Math.sin(ratio * Math.PI / 2.0));
+                            }
+                        }
+                        row.setTranslationX(translation);
+                        float p = Math.max(0f, Math.min(1f, Math.abs(translation) / w));
+                        setSwipeContentAlpha(row, 1f - p);
                         return true;
                     }
                     return true;
@@ -5311,9 +5411,17 @@ public final class NotificationOverlayView extends FrameLayout {
                         recycle();
                         return true;
                     }
-                    if (vt != null) vt.addMovement(ev);
+                    trackVelocity(ev);
                     if (dragging) {
+                        if (vt != null) {
+                            vt.computeCurrentVelocity(1000, SWIPE_MAX_VELOCITY * density);
+                        }
                         float vx = vt != null ? vt.getXVelocity() : 0f;
+                        if (vx == 0f && moveCount >= 2) {
+                            // 少数触摸序列的 VelocityTracker 在 UP 时给 0；保底用最后两次采样的
+                            // 瞬时速度，避免快速短滑被误判成慢拖。
+                            vx = lastSampleVx;
+                        }
                         finishSwipe(row.getTranslationX(), vx);
                     } else if (!longPressed && !cancelled) {
                         float dx = ev.getRawX() - downX;
@@ -5347,7 +5455,7 @@ public final class NotificationOverlayView extends FrameLayout {
                         return true;
                     }
                     try {
-                        if (vt != null) vt.addMovement(ev);
+                        trackVelocity(ev);
                     } catch (Throwable ignored) {
                     }
                     if (!longPressed) resetPressScale();
@@ -5364,22 +5472,40 @@ public final class NotificationOverlayView extends FrameLayout {
 
         private void finishSwipe(float dx, float vx) {
             dragging = false;
-            int w = row.getWidth();
+            int w = row.getMeasuredWidth();
             if (w <= 0) w = dp(320);
             float threshold = w * DISMISS_FRACTION;
-            boolean dismiss = item.clearable
-                    && (Math.abs(dx) > threshold || Math.abs(vx) > DISMISS_VELOCITY);
+            boolean far = Math.abs(dx) > threshold;
+            boolean fast = Math.abs(vx) > DISMISS_ESCAPE_VELOCITY * density
+                    && Math.signum(vx) == Math.signum(dx);
+            boolean dismiss = item.clearable && (far || fast);
+            Log.i(MergeShadeModule.TAG, "row swipe up pkg=" + item.pkg + " dx=" + dx
+                    + " w=" + w + " vx=" + vx + " far=" + far + " fast=" + fast
+                    + " clearable=" + item.clearable + " dismiss=" + dismiss
+                    + " escapeV=" + (DISMISS_ESCAPE_VELOCITY * density)
+                    + " moves=" + moveCount + " lastSampleVx=" + lastSampleVx);
             if (dismiss) {
-                float dir;
-                if (Math.abs(dx) > threshold) {
-                    dir = dx >= 0 ? 1f : -1f;
+                float dir = (float) (fast ? Math.signum(vx) : Math.signum(dx));
+                if (dir == 0f) dir = dx >= 0 ? 1f : -1f;
+                // MiuiNotificationSwipeCallback.getTotalTranslationLength：screen width。
+                float target = dir * getResources().getDisplayMetrics().widthPixels;
+                // NotificationSwipeHelper.dismissChild(view, velocity, !swipedFastEnough)。
+                // 快速轻甩走 fling dismiss；够远但慢的走 ACCELERATE_DECELERATE，时长
+                // min(100, |target - translation| * 1000 / |velocity|)。
+                android.animation.TimeInterpolator interpolator;
+                long duration;
+                if (fast) {
+                    interpolator = new DecelerateInterpolator(1.6f);
+                    duration = 180;
                 } else {
-                    dir = vx >= 0 ? 1f : -1f;
+                    interpolator = new android.view.animation.AccelerateDecelerateInterpolator();
+                    long byVelocity = Math.round(Math.abs(target - dx) * 1000f
+                            / Math.max(1f, Math.abs(vx)));
+                    duration = Math.min(100L, byVelocity);
                 }
-                float target = dir * (w + dp(56));
                 row.animate().translationX(target).alpha(0f)
-                        .setDuration(180)
-                        .setInterpolator(new DecelerateInterpolator(1.6f))
+                        .setDuration(duration)
+                        .setInterpolator(interpolator)
                         .withEndAction(() -> {
                             // 不再直接 setVisibility(GONE)：让 setItems 的 startExternalExit 通过
                             // animateCollapse 把这一行高度平滑收成 0，下方行跟着滑上来（原生补位逻辑）。
@@ -5394,16 +5520,32 @@ public final class NotificationOverlayView extends FrameLayout {
                             else listener.onDismiss(item);
                         }).start();
             } else {
-                // 没滑够：带回弹地缩回原位
+                // 没滑够：SwipeHelper.snapChild → PhysicsAnimator δ
+                // mSnapBackSpringConfig(stiffness 550, damping 0.52)；这里用同参数的 Miuix spring 等效步进。
+                float startTranslation = row.getTranslationX();
+                float startContentAlpha = row instanceof ListNotificationRow
+                        ? ((ListNotificationRow) row).getSwipeContentAlpha() : row.getAlpha();
+                MiuixSpringEase.Spring snapBack = MiuixSpringEase.swipeSnapBack(
+                        startTranslation, MiuixSpringEase.MIN_VISIBLE_PIXELS);
                 row.animate().translationX(0f).alpha(1f)
-                        .setDuration(320)
-                        .setInterpolator(new OvershootInterpolator(1.5f))
+                        .setDuration(snapBack.durationMs())
+                        .setInterpolator(snapBack)
                         .withEndAction(() -> {
                             if (counted) {
                                 counted = false;
                                 setRowBusy(-1);
                             }
+                            setSwipeContentAlpha(row, 1f);
                         }).start();
+                if (row instanceof ListNotificationRow) {
+                    android.animation.ValueAnimator contentAlpha = android.animation.ValueAnimator
+                            .ofFloat(startContentAlpha, 1f);
+                    contentAlpha.setDuration(snapBack.durationMs());
+                    contentAlpha.setInterpolator(snapBack);
+                    contentAlpha.addUpdateListener(a -> setSwipeContentAlpha(
+                            row, Math.max(0f, Math.min(1f, (float) a.getAnimatedValue()))));
+                    contentAlpha.start();
+                }
             }
         }
 
@@ -5415,6 +5557,36 @@ public final class NotificationOverlayView extends FrameLayout {
                     scaleUpAmp, MiuixSpringEase.MIN_VISIBLE_SCALE);
             row.animate().scaleX(1f).scaleY(1f).setDuration(pressUpEase.durationMs())
                     .setInterpolator(pressUpEase).start();
+        }
+
+        /** SwipeHelper.updateSwipeProgressFromOffset → ExpandableNotificationRow.setContentAlpha。 */
+        private void setSwipeContentAlpha(View target, float alpha) {
+            if (target instanceof ListNotificationRow) {
+                ((ListNotificationRow) target).setSwipeContentAlpha(alpha);
+            } else {
+                target.setAlpha(alpha);
+            }
+        }
+
+        /**
+         * SwipeHelper 在 NotificationStackScrollLayout 的稳定坐标空间里喂 VelocityTracker。
+         * 本工程的 OnTouchListener 挂在会被按下动画缩到 0.9 的行上，ev 是行局部坐标
+         * （ViewGroup 会按行的 inverse matrix 变换）；直接喂给 VelocityTracker 会让速度
+         * 随缩放动画畸变甚至反向。这里复制事件并把位置改成 raw（屏幕稳定坐标）后再采样。
+         */
+        private void trackVelocity(MotionEvent ev) {
+            if (vt == null) return;
+            try {
+                MotionEvent stable = MotionEvent.obtain(ev);
+                stable.setLocation(ev.getRawX(), ev.getRawY());
+                vt.addMovement(stable);
+                stable.recycle();
+            } catch (Throwable t) {
+                try {
+                    vt.addMovement(ev);
+                } catch (Throwable ignored) {
+                }
+            }
         }
 
         private void recycle() {
@@ -5516,6 +5688,8 @@ public final class NotificationOverlayView extends FrameLayout {
                 View contracted = NativeCardFactory.buildContent(ctx, item);
                 View expanded = NativeCardFactory.buildBigContent(ctx, item);
                 if (contracted != null) {
+                    applyImAvatarDisplayModeToNative(contracted, item);
+                    if (expanded != null) applyImAvatarDisplayModeToNative(expanded, item);
                     ModalNotificationRow nr = new ModalNotificationRow(ctx);
                     ModalContentView cv = nr.getPrivateLayout();
                     cv.setContractedChild(contracted);

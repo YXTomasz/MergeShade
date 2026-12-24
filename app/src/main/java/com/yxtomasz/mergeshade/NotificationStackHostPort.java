@@ -1,0 +1,701 @@
+package com.yxtomasz.mergeshade;
+
+import android.content.Context;
+import android.graphics.Typeface;
+import android.view.View;
+import android.view.ViewGroup;
+import android.widget.LinearLayout;
+import android.widget.FrameLayout;
+import android.util.Log;
+import java.util.Objects;
+import android.widget.TextView;
+import android.widget.ScrollView;
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+
+/** Standalone experimental host. Never takes ownership of real shade row Views. */
+final class NotificationStackHostPort extends ViewGroup {
+    interface Actions { void open(DataStore.Item item); }
+    interface MediaCards {
+        View create(DataStore.Item item);
+        void release(View card);
+        int style();
+        /** False where v1.1.5 kept its module-owned BigPicture/RemoteInput/media path. */
+        boolean useLegacyRow(DataStore.Item item);
+        /** Static post-processing v1.1.5 applied to a native template before wrapping. */
+        void decorateNativeContent(View content, DataStore.Item item);
+    }
+
+    private final Actions actions;
+    private final MediaCards mediaCards;
+    private final StackAmbientStatePort ambient = new StackAmbientStatePort();
+    private final StackScrollAlgorithmPort algorithm = new StackScrollAlgorithmPort();
+    private final List<StackNodePort> nodes = new ArrayList<>();
+    private final Map<String, StackNodePort> byKey = new LinkedHashMap<>();
+    private final TextView empty;
+    private boolean loggedViewport;
+    private int lastTreeRoots = -1;
+    private int lastTreeNodes = -1;
+    private int lastTreeBranches = -1;
+    private int lastTreeChildLinks = -1;
+    private String lastRootKinds = "";
+
+    NotificationStackHostPort(Context context, Actions actions, MediaCards mediaCards) {
+        super(context);
+        this.actions = actions;
+        this.mediaCards = mediaCards;
+        setClipChildren(false);
+        ambient.paddingBetweenElements = ListMetrics.paddingBetweenElements(context);
+        ambient.bundleGapHeight = ListMetrics.bundleGapHeight(context);
+        ambient.bundleExpandedGapHeight = ListMetrics.bundleExpandedGapHeight(context);
+        ambient.zDistanceBetweenElements = ListMetrics.zDistance(context);
+        ambient.clipNotificationScrollToTop = ListMetrics.clipNotificationScrollToTop(context);
+        empty = new TextView(context);
+        empty.setText("暂无通知");
+        empty.setTextColor(0xffd0d0d0);
+        empty.setPadding(dp(12), dp(16), dp(12), dp(16));
+        addView(empty, new LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT));
+    }
+
+    void submitTree(List<StackEntryModel> entries) {
+        Map<String, StackNodePort> next = new LinkedHashMap<>();
+        for (StackEntryModel entry : entries) {
+            if (entry == null || entry.key == null || next.containsKey(entry.key)) continue;
+            if (entry.special != null && !entry.special.visible) continue;
+            StackNodePort node = byKey.get(entry.key);
+            if (node == null) node = new StackNodePort(entry.key, entry.special == null && !entry.isModuleMedia()
+                    ? new TreeRow(getContext()) : new SpecialRow(getContext()));
+            node.kind = entry.kind;
+            if (node.view instanceof TreeRow) ((TreeRow) node.view).bind(entry);
+            else if (!((SpecialRow) node.view).bind(entry)) continue;
+            next.put(entry.key, node);
+        }
+        for (StackNodePort old : byKey.values()) {
+            if (!next.containsKey(old.key)) {
+                if (old.view instanceof SpecialRow) ((SpecialRow) old.view).release();
+                removeView(old.view);
+            }
+        }
+        nodes.clear();
+        nodes.addAll(next.values());
+        logTreeShape(entries, next);
+        for (int i = 0; i < nodes.size(); i++) {
+            View view = nodes.get(i).view;
+            int desired = i + 1;
+            if (view.getParent() == null) {
+                addView(view, desired, new LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT));
+            } else if (indexOfChild(view) != desired) {
+                removeView(view);
+                addView(view, desired, new LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT));
+            }
+        }
+        byKey.clear();
+        byKey.putAll(next);
+        empty.setVisibility(nodes.isEmpty() ? VISIBLE : GONE);
+        requestLayout();
+    }
+
+    /** One compact line per distinct render-tree shape; no notification text is logged. */
+    private void logTreeShape(List<StackEntryModel> entries, Map<String, StackNodePort> tree) {
+        int[] totals = new int[3]; // nodes, branches, child links
+        StringBuilder kinds = new StringBuilder();
+        for (StackNodePort node : tree.values()) {
+            if (kinds.length() > 0) kinds.append(',');
+            kinds.append(node.kind);
+            if (kinds.length() > 120) {
+                kinds.setLength(117);
+                kinds.append("...");
+            }
+        }
+        java.util.HashSet<String> counted = new java.util.HashSet<>();
+        for (StackEntryModel entry : entries) {
+            if (entry == null || entry.key == null || !tree.containsKey(entry.key)
+                    || (entry.special != null && !entry.special.visible) || !counted.add(entry.key)) continue;
+            countTree(entry, totals);
+        }
+        String rootKinds = kinds.toString();
+        if (tree.size() == lastTreeRoots && totals[0] == lastTreeNodes
+                && totals[1] == lastTreeBranches && totals[2] == lastTreeChildLinks
+                && rootKinds.equals(lastRootKinds)) return;
+        lastTreeRoots = tree.size();
+        lastTreeNodes = totals[0];
+        lastTreeBranches = totals[1];
+        lastTreeChildLinks = totals[2];
+        lastRootKinds = rootKinds;
+        Log.i(MergeShadeModule.TAG, "stack tree: roots=" + tree.size()
+                + " nodes=" + totals[0] + " branches=" + totals[1]
+                + " childLinks=" + totals[2] + " rootKinds=" + rootKinds);
+    }
+
+    private static void countTree(StackEntryModel entry, int[] totals) {
+        totals[0]++;
+        if (entry.children.isEmpty()) return;
+        totals[1]++;
+        totals[2] += entry.children.size();
+        for (StackEntryModel child : entry.children) countTree(child, totals);
+    }
+
+    View firstRow() {
+        for (StackNodePort node : nodes) if (!node.isSection()) return node.view;
+        return null;
+    }
+
+    @Override protected void onMeasure(int widthSpec, int heightSpec) {
+        int width = MeasureSpec.getSize(widthSpec);
+        int childWidth = MeasureSpec.makeMeasureSpec(width, MeasureSpec.EXACTLY);
+        int childHeight = MeasureSpec.makeMeasureSpec(0, MeasureSpec.UNSPECIFIED);
+        for (StackNodePort node : nodes) node.view.measure(childWidth, childHeight);
+        readViewport();
+        algorithm.resetViewStates(nodes, ambient);
+        if (nodes.isEmpty()) empty.measure(childWidth, childHeight);
+        int desired = nodes.isEmpty() ? empty.getMeasuredHeight() : ambient.contentHeight;
+        setMeasuredDimension(resolveSize(width, widthSpec), resolveSize(desired, heightSpec));
+    }
+
+    @Override protected void onLayout(boolean changed, int l, int t, int r, int b) {
+        if (nodes.isEmpty()) empty.layout(0, 0, r - l, empty.getMeasuredHeight());
+        readViewport();
+        for (StackNodePort node : nodes) {
+            View row = node.view;
+            row.layout(0, 0, r - l, node.state.height);
+        }
+        applyViewportStates();
+    }
+
+    /** Observe the already-existing ScrollView, without applying its translation again. */
+    private boolean readViewport() {
+        if (!(getParent() instanceof View)) return false;
+        View content = (View) getParent();
+        if (!(content.getParent() instanceof ScrollView)) return false;
+        ScrollView scroll = (ScrollView) content.getParent();
+        boolean changed = ambient.updateViewport(scroll.getScrollY(), scroll.getHeight(),
+                scroll.getPaddingTop(), content.getTop() + getTop(),
+                content.getTranslationY() + getTranslationY());
+        if (!loggedViewport && ambient.layoutHeight > 0) {
+            loggedViewport = true;
+            Log.i(MergeShadeModule.TAG, "stack viewport active: height=" + ambient.layoutHeight
+                    + " topPadding=" + ambient.topPadding + " bundleGap=" + ambient.bundleGapHeight
+                    + " expandedGap=" + ambient.bundleExpandedGapHeight
+                    + " clipTop=" + ambient.clipNotificationScrollToTop);
+        }
+        return changed;
+    }
+
+    void onViewportChanged() {
+        if (readViewport() && !nodes.isEmpty()) applyViewportStates();
+    }
+
+    private void applyViewportStates() {
+        List<ExpandableViewStatePort> states = new ArrayList<>(nodes.size());
+        for (StackNodePort node : nodes) states.add(node.state);
+        algorithm.updateClipping(states, ambient);
+        int index = 0;
+        for (StackNodePort node : nodes) states.get(index++).applyToView(node.view);
+    }
+
+    private int dp(int n) { return Math.round(n * getResources().getDisplayMetrics().density); }
+
+    /** Distinct module-owned section labels and an adapter for existing media cards. */
+    private final class SpecialRow extends FrameLayout {
+        View mediaCard;
+        DataStore.Item boundMedia;
+        int boundStyle = -1;
+        TextView sectionLabel;
+
+        SpecialRow(Context context) { super(context); }
+
+        boolean bind(StackEntryModel entry) {
+            if ("section".equals(entry.kind)) {
+                if (sectionLabel == null) {
+                    sectionLabel = new TextView(getContext());
+                    sectionLabel.setTextColor(0xff9fc5e2);
+                    sectionLabel.setTextSize(13);
+                    sectionLabel.setPadding(dp(10), dp(4), dp(10), dp(4));
+                    addView(sectionLabel, new LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT));
+                }
+                sectionLabel.setText(entry.special.text);
+                return true;
+            }
+            if (!entry.isModuleMedia() || entry.item == null || mediaCards == null) return false;
+            DataStore.Item item = entry.item;
+            if (mediaCard != null && boundMedia != null && boundStyle == mediaCards.style() && Objects.equals(item.key, boundMedia.key)
+                    && Objects.equals(item.mediaToken, boundMedia.mediaToken)
+                    && Objects.equals(item.styleSig, boundMedia.styleSig)
+                    && item.sbn == boundMedia.sbn) {
+                boundMedia = item;
+                return true;
+            }
+            release();
+            try {
+                mediaCard = mediaCards.create(item);
+                if (mediaCard == null) return false;
+                boundMedia = item;
+                boundStyle = mediaCards.style();
+                addView(mediaCard, new LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT));
+                return true;
+            } catch (RuntimeException e) {
+                Log.w(MergeShadeModule.TAG, "experimental media bind unavailable", e);
+                release();
+                return false;
+            }
+        }
+
+        void release() {
+            if (mediaCard == null) return;
+            mediaCards.release(mediaCard);
+            removeView(mediaCard);
+            mediaCard = null;
+            boundMedia = null;
+        }
+    }
+
+    /** Group owns a ChildrenContainer; individual rows reuse the existing content binder. */
+    private final class TreeRow extends LinearLayout implements ExpandableViewStatePort.StateTarget, StackScrollAlgorithmPort.Row {
+        final TextView groupHeader;
+        View nativeGroupHeader;
+        TextView nativeGroupInfo;
+        View nativeGroupButton;
+        final NotificationContentViewPort content;
+        final NotificationChildrenContainerPort childContainer;
+        View groupSurface;
+        final Map<String, TreeRow> children = new LinkedHashMap<>();
+        DataStore.Item currentItem;
+        NativeRowStatePort nativeState;
+        DataStore.Item fullBoundItem;
+        ListNotificationRow nativeRow;
+        BasicRow fallbackRow;
+        View compactPreview;
+        boolean compactPreviewNative;
+        Object compactPreviewModel;
+        View fullContent;
+        View fullSurface;
+        View fullSurfaceBase;
+        boolean legacyFullContent;
+        android.graphics.drawable.Drawable legacyBackground;
+        boolean expanded;
+        boolean bound;
+        boolean group;
+        boolean groupPreview;
+        Runnable collapsedGroupAction;
+        boolean showSummaryContent;
+        int childCount;
+        String groupLabel;
+
+        TreeRow(Context context) {
+            super(context);
+            setOrientation(VERTICAL);
+            setClipChildren(false);
+            groupHeader = new TextView(context);
+            groupHeader.setTextColor(0xff9fc5e2);
+            groupHeader.setTextSize(13);
+            groupHeader.setPadding(dp(12), dp(8), dp(12), dp(8));
+            groupHeader.setBackgroundColor(0xff26323d);
+            groupHeader.setOnClickListener(v -> onGroupHeaderClick());
+
+            content = new NotificationContentViewPort(context);
+            addView(content, new LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT));
+            childContainer = new NotificationChildrenContainerPort(context, groupHeader);
+            addView(childContainer, new LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT));
+            groupSurface = childContainer;
+        }
+
+        void bind(StackEntryModel entry) {
+            group = !"notification".equals(entry.kind);
+            nativeState = entry.nativeState;
+            if (group && nativeState != null) {
+                // Group expansion belongs to this host. Do not copy or write the
+                // original notification center's GroupExpansionManager state.
+                if (nativeGroupHeader == null) bindNativeGroupHeader();
+            }
+            childCount = entry.notificationCount();
+            groupLabel = entry.item == null ? null : entry.item.appLabel;
+            // A group summary supplies the header/identity, not an independent contracted card.
+            showSummaryContent = !group || entry.children.isEmpty();
+            childContainer.setGroupType("bundle".equals(entry.kind), entry.bundledGroup);
+            bindContent(entry.item);
+            Map<String, TreeRow> next = new LinkedHashMap<>();
+            for (StackEntryModel child : entry.children) {
+                if (child == null || next.containsKey(child.key)) continue;
+                TreeRow row = children.get(child.key);
+                if (row == null) row = new TreeRow(getContext());
+                row.collapsedGroupAction = this::onGroupHeaderClick;
+                row.groupPreview = !expanded;
+                row.bind(child);
+                next.put(child.key, row);
+            }
+            List<View> views = new ArrayList<>(next.values());
+            childContainer.setAttachedChildren(views);
+            children.clear();
+            children.putAll(next);
+            updateGroupVisibility();
+            bound = true;
+            if (nativeState != null) {
+                nativeState.logBackgroundState();
+            }
+        }
+
+        private void setExpanded(boolean value) {
+            if (expanded == value) return;
+            expanded = value;
+        }
+
+        private void onGroupHeaderClick() {
+            if (!group) return;
+            boolean requested = !expanded;
+            setExpanded(requested);
+            updateGroupVisibility();
+            requestLayout();
+            Boolean original = nativeState == null ? null : nativeState.isGroupExpanded();
+            Log.i(MergeShadeModule.TAG, "local group expansion: requested=" + requested
+                    + " actual=" + expanded + " original=" + original);
+        }
+
+        private void onGroupPreviewClick(DataStore.Item item) {
+            if (collapsedGroupAction != null) collapsedGroupAction.run();
+            else actions.open(item);
+        }
+
+        private void bindNativeGroupHeader() {
+            View header = nativeState.createNativeGroupHeader();
+            if (header == null) return;
+            nativeGroupHeader = header;
+            int infoId = header.getResources().getIdentifier(
+                    "group_info", "id", "com.android.systemui");
+            if (infoId == 0) infoId = 0x7f0b04f0;
+            nativeGroupInfo = header.findViewById(infoId);
+            int buttonId = header.getResources().getIdentifier(
+                    "collapse_button", "id", "com.android.systemui");
+            if (buttonId == 0) buttonId = 0x7f0b0291;
+            nativeGroupButton = header.findViewById(buttonId);
+            if (nativeGroupButton != null) nativeGroupButton.setOnClickListener(v -> onGroupHeaderClick());
+            childContainer.setHeader(header);
+            nativeState.bindNativeGroupHeaderBinders(header);
+            Log.i(MergeShadeModule.TAG, "native group header active: "
+                    + header.getClass().getSimpleName());
+        }
+
+        private void updateGroupVisibility() {
+            NativeRowStatePort.GroupLayout layout = group && nativeState != null
+                    ? nativeState.groupLayout(expanded) : null;
+            childContainer.setNativeLayout(layout);
+            childContainer.setVisibility(group ? VISIBLE : GONE);
+            childContainer.setChildrenExpanded(expanded);
+            // Compute after applying the new expanded state: the low-priority collapsed
+            // branch returns visibleLimit=0 only after childrenExpanded is false.
+            boolean hasCollapsedPreview = !expanded && nativeState != null
+                    && !children.isEmpty()
+                    && childContainer.getMaxAllowedVisibleChildren() > 0;
+            View visibleHeader = nativeGroupHeader != null ? nativeGroupHeader : groupHeader;
+            if (nativeGroupHeader != null) applyNativeHeaderSettled();
+            else visibleHeader.setVisibility(group && (expanded || !hasCollapsedPreview)
+                    ? VISIBLE : GONE);
+            if (group && hasCollapsedPreview) {
+                childContainer.setOnClickListener(v -> onGroupHeaderClick());
+            } else {
+                childContainer.setOnClickListener(null);
+                childContainer.setClickable(false);
+            }
+            String label = groupLabel == null || groupLabel.isEmpty() ? "" : groupLabel + " · ";
+            if (layout != null && !layout.headerText.isEmpty()) label = layout.headerText + " · ";
+            String action = expanded ? "折叠通知组" : "展开通知组";
+            groupHeader.setText(layout != null && !layout.headerText.isEmpty()
+                    ? label + action : label + action + " · " + childCount);
+            if (nativeGroupInfo != null) {
+                nativeGroupInfo.setText(layout != null && !layout.headerText.isEmpty()
+                        ? layout.headerText : label + action + " · " + childCount);
+            }
+            for (TreeRow child : children.values()) {
+                child.setGroupPreview(group && !expanded);
+            }
+            updateGroupBackground();
+        }
+
+        private void updateGroupBackground() {
+            if (!group || childCount == 0 || nativeState == null) return;
+            if (!(groupSurface instanceof NativeRowBackgroundPort)) {
+                int index = indexOfChild(childContainer);
+                if (index >= 0) removeView(childContainer);
+                View wrapped = nativeState.wrapGroupWithInitializedBackground(childContainer);
+                if (wrapped != null) {
+                    groupSurface = wrapped;
+                    addView(wrapped, Math.max(0, index), new LinearLayout.LayoutParams(
+                            LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT));
+                } else {
+                    addView(childContainer, Math.max(0, index), new LinearLayout.LayoutParams(
+                            LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT));
+                }
+            }
+            if (groupSurface instanceof NativeRowBackgroundPort) {
+                nativeState.syncNativeBackground(groupSurface);
+                NativeRowBackgroundPort glassSurface = (NativeRowBackgroundPort) groupSurface;
+                Boolean glass = nativeState.isGlassMaterial();
+                // Native expanded groups do not draw a glass surface for the whole
+                // container: only the child cards carry their own row background.
+                if (glass != null && glass && !expanded) {
+                    MiGlassCardPort.apply(glassSurface);
+                } else if (MiGlassCardPort.isActive(glassSurface)) {
+                    MiGlassCardPort.clear(glassSurface);
+                }
+                View bg = glassSurface.background;
+                boolean visible = bg.getVisibility() == VISIBLE && bg.getAlpha() > 0f;
+                groupHeader.setBackgroundColor(visible ? 0 : 0xff26323d);
+            }
+        }
+
+        @Override public int updateChildNotGoneIndices(int nextIndex) {
+            return group ? childContainer.updateNotGoneIndices(nextIndex) : nextIndex;
+        }
+
+        @Override public boolean isGroupExpandedForStack() { return group && expanded; }
+
+        @Override public void applyStackState(ExpandableViewStatePort state) {
+            if (group) {
+                childContainer.setParentState(state, childContainer.getTop());
+                if (groupSurface instanceof NativeRowBackgroundPort) {
+                    MiGlassCardPort.updateHeight((NativeRowBackgroundPort) groupSurface, state.height);
+                }
+            }
+            else {
+                if (fullSurface instanceof NativeRowBackgroundPort) {
+                    MiGlassCardPort.updateHeight((NativeRowBackgroundPort) fullSurface, state.height);
+                }
+            }
+        }
+
+        private boolean hasCollapsedPreview() {
+            return !expanded && nativeState != null && !children.isEmpty()
+                    && childContainer.getMaxAllowedVisibleChildren() > 0;
+        }
+
+        /** Header is placed at its settled position; no transition values are applied. */
+        private void applyNativeHeaderSettled() {
+            if (!group || nativeGroupHeader == null) return;
+            if (expanded || !hasCollapsedPreview()) {
+                nativeGroupHeader.setVisibility(VISIBLE);
+                nativeGroupHeader.setAlpha(1f);
+                nativeGroupHeader.setTranslationY(0f);
+            } else {
+                nativeGroupHeader.setVisibility(GONE);
+                nativeGroupHeader.setAlpha(1f);
+                nativeGroupHeader.setTranslationY(0f);
+            }
+        }
+
+        private void setGroupPreview(boolean preview) {
+            if (groupPreview == preview) return;
+            groupPreview = preview;
+            if (!group) bindContent(currentItem);
+        }
+
+        private void showContent(View view) {
+            content.select(view);
+        }
+        private void bindContent(DataStore.Item item) {
+            currentItem = item;
+            if (item == null || !showSummaryContent) {
+                content.resetSelection();
+                content.setVisibility(GONE);
+                return;
+            }
+            content.setVisibility(VISIBLE);
+            if (groupPreview && !group) {
+                NativeRowStatePort.Preview preview = nativeState == null ? null : nativeState.preview();
+                Object nativeModel = nativeState == null ? null : nativeState.singleLineModel();
+                if (nativeModel != null) {
+                    boolean needsInflate = !compactPreviewNative || compactPreview == null
+                            || compactPreviewModel != nativeModel;
+                    if (needsInflate) {
+                        View nativePreview = nativeState.createNativeSingleLinePreview(nativeModel);
+                        if (nativePreview != null) {
+                            View surface = nativeState.wrapWithNativeBackground(nativePreview);
+                            compactPreview = surface != null ? surface : nativePreview;
+                            compactPreviewNative = true;
+                            compactPreviewModel = nativeModel;
+                        }
+                    }
+                }
+                if (nativeModel != null && compactPreviewNative && compactPreview != null
+                        && compactPreviewModel == nativeModel) {
+                    nativeState.syncNativeBackground(compactPreview);
+                    compactPreview.setMinimumHeight(preview == null ? 0 : preview.height);
+                    compactPreview.setOnClickListener(v -> onGroupPreviewClick(item));
+                    showContent(compactPreview);
+                    return;
+                }
+                // Model unavailable or native inflation failed: retain an explicitly
+                // labelled-as-diagnostic text fallback instead of presenting it as native.
+                if (compactPreview == null || compactPreviewNative) {
+                    compactPreview = fallbackCompactPreview();
+                    compactPreviewNative = false;
+                    compactPreviewModel = null;
+                }
+                TextView compact = (TextView) compactPreview;
+                String title = item.title == null ? "" : item.title;
+                String body = item.text == null ? "" : item.text;
+                if (preview != null) {
+                    title = preview.title;
+                    body = preview.text;
+                }
+                compact.setMinHeight(preview == null ? 0 : preview.height);
+                compact.setText(body.isEmpty() ? title : title.isEmpty() ? body : title + " · " + body);
+                compactPreview.setOnClickListener(v -> onGroupPreviewClick(item));
+                showContent(compactPreview);
+                return;
+            }
+
+            if (fullContent != null && fullBoundItem != null && fullBoundItem.sbn == item.sbn
+                    && Objects.equals(fullBoundItem.title, item.title)
+                    && Objects.equals(fullBoundItem.text, item.text)
+                    && fullBoundItem.progress == item.progress
+                    && fullBoundItem.progressMax == item.progressMax
+                    && fullBoundItem.progressIndeterminate == item.progressIndeterminate) {
+                fullContent.setOnClickListener(v -> actions.open(item));
+                fullBoundItem = item;
+                showFullContent();
+                return;
+            }
+            fullBoundItem = item;
+            if (mediaCards != null && mediaCards.useLegacyRow(item)) {
+                try {
+                    View legacy = mediaCards.create(item);
+                    if (legacy != null) {
+                        Log.i(MergeShadeModule.TAG, "experimental legacy row selected pkg="
+                                + item.pkg + " bigPicture=" + (item.bigPicture != null));
+                        fullContent = legacy;
+                        legacyFullContent = true;
+                        showFullContent();
+                        return;
+                    }
+                } catch (RuntimeException e) {
+                    Log.w(MergeShadeModule.TAG, "experimental legacy row unavailable", e);
+                }
+            }
+            // Existing module factory invokes the device's content binder. Reuse its contracted path.
+            try {
+                View nativeContent = NativeCardFactory.buildContent(getContext(), item);
+                if (nativeContent != null) {
+                    if (mediaCards != null) mediaCards.decorateNativeContent(nativeContent, item);
+                    NativeViewWrapperLite wrapper = NativeViewWrapperLite.wrap(nativeContent, item);
+                    if (nativeRow == null) {
+                        nativeRow = new ListNotificationRow(getContext());
+                        nativeRow.setBackgroundColor(0xff26323d);
+                        nativeRow.setFocusable(true);
+                    }
+                    nativeRow.setListContent(nativeContent, wrapper);
+                    nativeRow.setOnClickListener(v -> actions.open(item));
+                    fullContent = nativeRow;
+                    legacyFullContent = false;
+                    showFullContent();
+                    return;
+                }
+            } catch (Throwable t) {
+                Log.w(MergeShadeModule.TAG, "experimental row bind failed", t);
+            }
+            if (fallbackRow == null) fallbackRow = new BasicRow(getContext());
+            fallbackRow.bind(item, actions);
+            fullContent = fallbackRow;
+            legacyFullContent = false;
+            showFullContent();
+        }
+
+        private void showFullContent() {
+            if (fullContent == null) return;
+            View display = fullContent;
+            if (!group && nativeState != null && fullContent == nativeRow) {
+                if (fullSurfaceBase != fullContent) {
+                    fullSurface = nativeState.wrapWithNativeBackground(fullContent);
+                    fullSurfaceBase = fullSurface == null ? null : fullContent;
+                }
+                if (fullSurface instanceof NativeRowBackgroundPort) {
+                    // This host owns group expansion; the original row stays collapsed.
+                    // Emulate getShowChildBackground() for a locally expanded group child.
+                    boolean locallyExpandedChild = collapsedGroupAction != null && !groupPreview;
+                    nativeState.syncNativeBackground(fullSurface, locallyExpandedChild);
+                    nativeRow.setBackgroundColor(0);
+                    display = fullSurface;
+                    Boolean glass = nativeState.isGlassMaterial();
+                    if (glass != null && glass) {
+                        MiGlassCardPort.apply((NativeRowBackgroundPort) fullSurface);
+                    } else if (MiGlassCardPort.isActive(fullSurface)) {
+                        MiGlassCardPort.clear((NativeRowBackgroundPort) fullSurface);
+                    }
+                } else {
+                    nativeRow.setBackgroundColor(0xff26323d);
+                }
+            } else if (!group && nativeState != null && legacyFullContent) {
+                Boolean glass = nativeState.isGlassMaterial();
+                if (glass != null && glass) {
+                    if (fullSurfaceBase != fullContent) {
+                        fullSurface = nativeState.wrapWithNativeBackground(fullContent);
+                        fullSurfaceBase = fullSurface == null ? null : fullContent;
+                    }
+                    if (fullSurface instanceof NativeRowBackgroundPort) {
+                        if (legacyBackground == null) legacyBackground = fullContent.getBackground();
+                        fullContent.setBackground(null);
+                        // Legacy reply rows can also be children of a locally
+                        // expanded group; their cloned background is collapsed
+                        // in the original center just like the native template.
+                        boolean locallyExpandedChild = collapsedGroupAction != null && !groupPreview;
+                        nativeState.syncNativeBackground(fullSurface, locallyExpandedChild);
+                        MiGlassCardPort.apply((NativeRowBackgroundPort) fullSurface);
+                        display = fullSurface;
+                    }
+                } else if (legacyBackground != null) {
+                    fullContent.setBackground(legacyBackground);
+                    legacyBackground = null;
+                }
+            }
+            display.setOnClickListener(v -> actions.open(currentItem));
+            showContent(display);
+        }
+
+        private TextView fallbackCompactPreview() {
+            TextView compact = new TextView(getContext());
+            compact.setPadding(dp(12), dp(8), dp(12), dp(8));
+            compact.setTextSize(13);
+            compact.setTextColor(0xffe6edf4);
+            compact.setBackgroundColor(0xff26323d);
+            compact.setSingleLine(true);
+            compact.setEllipsize(android.text.TextUtils.TruncateAt.END);
+            return compact;
+        }
+    }
+
+    // A simple diagnostic row, not a port of the proprietary template.
+    private final class BasicRow extends LinearLayout {
+        final TextView app;
+        final TextView title;
+        final TextView body;
+
+        BasicRow(Context context) {
+            super(context);
+            setOrientation(VERTICAL);
+            setPadding(dp(12), dp(10), dp(12), dp(10));
+            setBackgroundColor(0xff26323d);
+            app = text(11, 0xff9fc5e2);
+            title = text(15, 0xfff0f4f7);
+            title.setTypeface(null, Typeface.BOLD);
+            body = text(13, 0xffcbd4dc);
+            body.setMaxLines(3);
+            addView(app);
+            addView(title);
+            addView(body);
+        }
+
+        private TextView text(int size, int color) {
+            TextView view = new TextView(getContext());
+            view.setTextSize(size);
+            view.setTextColor(color);
+            return view;
+        }
+
+        void bind(DataStore.Item item, Actions actions) {
+            app.setText(item.appLabel == null ? item.pkg : item.appLabel);
+            title.setText(item.title);
+            body.setText(item.text);
+            setOnClickListener(v -> actions.open(item));
+        }
+    }
+}
