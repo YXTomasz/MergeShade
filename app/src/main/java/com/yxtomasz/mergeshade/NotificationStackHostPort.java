@@ -464,22 +464,9 @@ interface MediaCards {
         View mediaCard;
         DataStore.Item boundMedia;
         int boundStyle = -1;
-        TextView sectionLabel;
-
         SpecialRow(Context context) { super(context); }
 
         boolean bind(StackEntryModel entry) {
-            if ("section".equals(entry.kind)) {
-                if (sectionLabel == null) {
-                    sectionLabel = new TextView(getContext());
-                    sectionLabel.setTextColor(0xff9fc5e2);
-                    sectionLabel.setTextSize(13);
-                    sectionLabel.setPadding(dp(10), dp(4), dp(10), dp(4));
-                    addView(sectionLabel, new LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT));
-                }
-                sectionLabel.setText(entry.special.text);
-                return true;
-            }
             if (!entry.isModuleMedia() || entry.item == null || mediaCards == null) return false;
             DataStore.Item item = entry.item;
             if (mediaCard != null && boundMedia != null && boundStyle == mediaCards.style() && Objects.equals(item.key, boundMedia.key)

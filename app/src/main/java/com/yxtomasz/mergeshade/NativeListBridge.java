@@ -64,7 +64,7 @@ final class NativeListBridge {
         Object rawChildren = field(rootSpec, "children");
         if (!(rawChildren instanceof List)) throw new IllegalArgumentException("invalid native spec");
         List<Entry> merged = new ArrayList<>();
-        int index = 0, specialCount = 0, sectionCount = 0, ignoredCount = 0;
+        int index = 0, specialCount = 0, ignoredCount = 0;
         for (Object child : (List<?>) rawChildren) {
             Object controller = field(child, "controller");
             if ("ExpandableNotificationRowController".equals(controller.getClass().getSimpleName())) {
@@ -72,11 +72,11 @@ final class NativeListBridge {
                     throw new IllegalArgumentException("native spec row identity mismatch");
                 merged.add(entries.get(index++));
             } else {
-                // Only list-owned special nodes are in scope. Other controllers,
-                // including the device's standalone media module, are ignored.
+                // Section headers are intentionally dropped; only list-owned
+                // onboarding nodes remain in scope. The standalone media module
+                // and all other special controllers are ignored.
                 String name = controller.getClass().getSimpleName();
-                if (!"SectionHeaderNodeControllerImpl".equals(name)
-                        && !"AffordanceNodeController".equals(name)) {
+                if (!"AffordanceNodeController".equals(name)) {
                     ignoredCount++;
                     continue;
                 }
@@ -84,11 +84,10 @@ final class NativeListBridge {
                 merged.add(new Entry(special.key, special.kind, false, null, null,
                         Collections.emptyList(), null, special));
                 specialCount++;
-                if ("section".equals(special.kind)) sectionCount++;
             }
         }
         if (index != entries.size()) throw new IllegalArgumentException("native spec row count mismatch");
-        String kinds = "special=" + specialCount + " sections=" + sectionCount + " ignored=" + ignoredCount;
+        String kinds = "special=" + specialCount + " ignored=" + ignoredCount;
         if (!kinds.equals(lastSpecKinds)) {
             lastSpecKinds = kinds;
             Log.i(TAG, "native node spec active: " + kinds);

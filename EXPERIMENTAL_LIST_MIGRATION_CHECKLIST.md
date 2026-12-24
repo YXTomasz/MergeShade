@@ -41,14 +41,13 @@
 
 ### 当前仍需要 `SpecialRow` 的节点（2026-12-25 代码核对）
 
-- [ ] **分区标题 `section`**：`entry.special != null` 且可见的 `SectionHeaderNodeControllerImpl`；`SpecialRow` 用自绘 `sectionLabel` 显示 `entry.special.text`。这是目前唯一会被 `SpecialRow.bind` 接受的 special kind。
 - [ ] **媒体样式 = 小米原生 `MEDIA_STYLE_MIUI`（0）**：`module-media` 走 `mediaCards.create` 的旧自绘全媒体卡。
 - [ ] **媒体样式 = 安卓原生 `MEDIA_STYLE_ANDROID`（1）**：同上。
 - [ ] **媒体样式 = 无元素 `MEDIA_STYLE_NONE`（3）**：同上。
 - [ ] **媒体样式 = 系统模板 `MEDIA_STYLE_TEMPLATE`（4）**：同上。
 - [x] **媒体样式 = 最简 `MEDIA_STYLE_MINIMAL`（2）**：已迁入 TreeRow（不再使用 `SpecialRow`）。
 
-说明：`onboarding` / `unsupported` 的 special 快照固定 `visible=false`，当前不会进入列表，不需要为它们保留 `SpecialRow`。`mediaCards == null` 的回退分支只是极端代码状态，不是正常 UI 场景。
+说明：**分区标题已放弃**——`NativeListBridge.mergeSpec` 现在直接忽略 `SectionHeaderNodeControllerImpl`，不再生成 section 节点；`SpecialRow` 的 section/`sectionLabel` 分支也已删除，section 不迁移。`onboarding` / `unsupported` 的 special 快照固定 `visible=false`，当前不会进入列表，不需要为它们保留 `SpecialRow`。`mediaCards == null` 的回退分支只是极端代码状态，不是正常 UI 场景。
 
 ## 阶段 4：删除旧列表路径
 
@@ -58,7 +57,7 @@
 
 ## 阶段 5（最终）：取出 `SpecialRow`
 
-- [ ] 将可见 `section` 分区标题从 `SpecialRow` 的临时 `sectionLabel` 迁到专用行或原生 `SectionHeaderNodeController` 的视图绑定，不再由 `SpecialRow` 承载。
+- [x] 已放弃 section 分区标题：`NativeListBridge` 不再接纳 `SectionHeaderNodeControllerImpl`，`SpecialRow` 的 section/`sectionLabel` 分支已删除；不再迁移。
 - [ ] 将小米原生 / 安卓原生 / 无元素 / 系统模板四种媒体样式逐一迁入 TreeRow 新卡片正文，并分别真机验证。
 - [ ] 删除 `submitTree` 中的 `SpecialRow` 选择与类型切换分支（`wantTreeRow` / `moduleMediaNewCard` / `instanceof SpecialRow` 的 release/remove 路径）。
 - [ ] 删除 `SpecialRow` 类及其 `mediaCard` / `boundMedia` / `boundStyle` / `sectionLabel` 字段与 `bind` / `release` 实现。
