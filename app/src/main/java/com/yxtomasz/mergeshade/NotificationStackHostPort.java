@@ -156,6 +156,9 @@ final class NotificationStackHostPort extends ViewGroup {
         for (StackNodePort node : nodes) node.view.measure(childWidth, childHeight);
         readViewport();
         algorithm.resetViewStates(nodes, ambient);
+        for (StackNodePort node : nodes) {
+            if (node.view instanceof TreeRow) ((TreeRow) node.view).prepareGroupLayerTargets(node.state);
+        }
         if (motion.isBusy()) motion.setTargetContentHeight(ambient.contentHeight);
         if (nodes.isEmpty()) empty.measure(childWidth, childHeight);
         int desired = nodes.isEmpty() ? empty.getMeasuredHeight()
@@ -203,7 +206,8 @@ final class NotificationStackHostPort extends ViewGroup {
     private void layoutAndApply(int width, boolean layoutRows) {
         List<ExpandableViewStatePort> states = new ArrayList<>(nodes.size());
         for (StackNodePort node : nodes) {
-            states.add(motion.resolve(node.view, node.state));
+            boolean groupRoot = node.view instanceof TreeRow && ((TreeRow) node.view).group;
+            states.add(motion.resolveTopLevel(node.view, node.state, groupRoot));
         }
         // Project the displayed geometry through the current viewport after
         // interpolation; target-position clipping would hide a row too early.
@@ -498,15 +502,56 @@ final class NotificationStackHostPort extends ViewGroup {
         @Override public void applyStackState(ExpandableViewStatePort state) {
             if (group) {
                 childContainer.setParentState(state, childContainer.getTop());
+                applyGroupLayerState(state);
                 if (groupSurface instanceof NativeRowBackgroundPort) {
                     MiGlassCardPort.updateHeight((NativeRowBackgroundPort) groupSurface, state.height);
                 }
             }
             else {
+                applyContentLayerState(state);
                 if (fullSurface instanceof NativeRowBackgroundPort) {
                     MiGlassCardPort.updateHeight((NativeRowBackgroundPort) fullSurface, state.height);
                 }
             }
+        }
+
+        /** Targets for the top-level group's native header layer. */
+        private void prepareGroupLayerTargets(ExpandableViewStatePort state) {
+            if (!group || nativeGroupHeader == null) return;
+            state.layerHeaderAlpha = expanded ? 1f : 0f;
+            state.layerHeaderTranslationY = expanded ? 0f : childContainer.collapsedHeaderOffset();
+        }
+
+        private void applyGroupLayerState(ExpandableViewStatePort state) {
+            if (nativeGroupHeader == null) return;
+            nativeGroupHeader.setAlpha(clamp01(state.layerHeaderAlpha));
+            nativeGroupHeader.setTranslationY(state.layerHeaderTranslationY);
+            if (motion.isBusy()) {
+                nativeGroupHeader.setVisibility(VISIBLE);
+            } else {
+                nativeGroupHeader.setVisibility(expanded || !hasCollapsedPreview()
+                        ? VISIBLE : GONE);
+            }
+        }
+
+        /**
+         * The native background and content child are separate animated views.
+         * In this host the full grown card carries the two layers; compact
+         * previews remain owned by NotificationContentViewPort's lifecycle.
+         */
+        private void applyContentLayerState(ExpandableViewStatePort state) {
+            if (!(fullSurface instanceof NativeRowBackgroundPort)) return;
+            NativeRowBackgroundPort surface = (NativeRowBackgroundPort) fullSurface;
+            surface.background.setScaleX(state.layerBackgroundScaleX);
+            surface.background.setScaleY(state.layerBackgroundScaleY);
+            surface.background.setAlpha(clamp01(state.layerBackgroundAlpha));
+            surface.content.setScaleX(state.layerContentScaleX);
+            surface.content.setScaleY(state.layerContentScaleY);
+            surface.content.setAlpha(clamp01(state.layerContentAlpha));
+        }
+
+        private float clamp01(float value) {
+            return Math.max(0f, Math.min(1f, value));
         }
 
         private boolean hasCollapsedPreview() {
@@ -517,14 +562,18 @@ final class NotificationStackHostPort extends ViewGroup {
         /** Header is placed at its settled position; no transition values are applied. */
         private void applyNativeHeaderSettled() {
             if (!group || nativeGroupHeader == null) return;
+            if (motion.isBusy()) {
+                nativeGroupHeader.setVisibility(VISIBLE);
+                return;
+            }
             if (expanded || !hasCollapsedPreview()) {
                 nativeGroupHeader.setVisibility(VISIBLE);
                 nativeGroupHeader.setAlpha(1f);
                 nativeGroupHeader.setTranslationY(0f);
             } else {
                 nativeGroupHeader.setVisibility(GONE);
-                nativeGroupHeader.setAlpha(1f);
-                nativeGroupHeader.setTranslationY(0f);
+                nativeGroupHeader.setAlpha(0f);
+                nativeGroupHeader.setTranslationY(childContainer.collapsedHeaderOffset());
             }
         }
 

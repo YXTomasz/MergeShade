@@ -26,6 +26,17 @@ final class ExpandableViewStatePort extends StackViewStatePort {
     /** Group membership limit, separate from viewport/geometry visibility. */
     boolean excludedByLimit;
 
+    // Local layer targets. CHILD_BACKGROUND and CHILD_CONTENT are kept apart
+    // because their curves differ by role/index in the recorded group event.
+    float layerBackgroundScaleX = 1f;
+    float layerBackgroundScaleY = 1f;
+    float layerBackgroundAlpha = 1f;
+    float layerContentScaleX = 1f;
+    float layerContentScaleY = 1f;
+    float layerContentAlpha = 1f;
+    float layerHeaderAlpha = 1f;
+    float layerHeaderTranslationY = 0f;
+
     void resetViewState(View view, int intrinsicHeight) {
         reset(view);
         height = Math.max(0, intrinsicHeight);
@@ -38,6 +49,14 @@ final class ExpandableViewStatePort extends StackViewStatePort {
         inShelf = false;
         transparent = false;
         excludedByLimit = false;
+        layerBackgroundScaleX = 1f;
+        layerBackgroundScaleY = 1f;
+        layerBackgroundAlpha = 1f;
+        layerContentScaleX = 1f;
+        layerContentScaleY = 1f;
+        layerContentAlpha = 1f;
+        layerHeaderAlpha = 1f;
+        layerHeaderTranslationY = 0f;
     }
 
     /** Immutable snapshot boundary; a transition never keeps mutable target objects. */
@@ -61,6 +80,14 @@ final class ExpandableViewStatePort extends StackViewStatePort {
         result.inShelf = inShelf;
         result.transparent = transparent;
         result.excludedByLimit = excludedByLimit;
+        result.layerBackgroundScaleX = layerBackgroundScaleX;
+        result.layerBackgroundScaleY = layerBackgroundScaleY;
+        result.layerBackgroundAlpha = layerBackgroundAlpha;
+        result.layerContentScaleX = layerContentScaleX;
+        result.layerContentScaleY = layerContentScaleY;
+        result.layerContentAlpha = layerContentAlpha;
+        result.layerHeaderAlpha = layerHeaderAlpha;
+        result.layerHeaderTranslationY = layerHeaderTranslationY;
         return result;
     }
 

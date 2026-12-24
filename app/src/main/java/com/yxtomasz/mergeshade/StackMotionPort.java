@@ -2,27 +2,30 @@ package com.yxtomasz.mergeshade;
 
 import android.animation.Animator;
 import android.animation.AnimatorListenerAdapter;
+import android.animation.TimeInterpolator;
 import android.animation.ValueAnimator;
 import android.graphics.Rect;
 import android.util.Log;
 import android.view.View;
+import android.view.animation.PathInterpolator;
 import android.view.animation.LinearInterpolator;
 
 import java.util.IdentityHashMap;
 import java.util.Map;
 
 /**
- * Stage-1 local view geometry transition. It owns the only write path for the
- * animated properties of local stack rows and keeps two separate values:
+ * Local view geometry and group layer transition. It owns the only write path
+ * for the animated properties of local stack rows and keeps two separate values:
  * a snapshot of what was last displayed and the layout target computed from
  * the new local group state. Coordinates are in the top-down content space of
  * the row's direct container (host for roots, children container for group
  * children); no screen/window coordinates enter this state.
  */
 final class StackMotionPort {
-    static final long SIMPLE_DURATION_MS = 240L;
+    static final long GROUP_DURATION_MS = 550L;
 
     private final Runnable requestFrame;
+    private final TimeInterpolator fallback;
     private final IdentityHashMap<View, ExpandableViewStatePort> presented =
             new IdentityHashMap<>();
     private final IdentityHashMap<View, ExpandableViewStatePort> from =
@@ -39,6 +42,9 @@ final class StackMotionPort {
 
     StackMotionPort(Runnable requestFrame) {
         this.requestFrame = requestFrame;
+        // MIUI uses the normal FAST_OUT_SLOW_IN fallback when a role has no
+        // group-specific curve. This is a local PathInterpolator, not native state.
+        fallback = new PathInterpolator(0.4f, 0f, 0.2f, 1f);
     }
 
     void setOnSettled(Runnable listener) {
@@ -92,8 +98,12 @@ final class StackMotionPort {
 
     int displayContentHeight(int targetHeight) {
         if (!isBusy()) return targetHeight;
+        // Native expand sets the group/container height to its final value while
+        // rows travel into place. Collapse drives height down over the window.
+        if (targetExpanded) return Math.max(0, targetHeight);
         float f = clamp01(fraction);
-        return Math.round(fromContentHeight + (targetContentHeight - fromContentHeight) * f);
+        float eased = fallback.getInterpolation(f);
+        return Math.round(fromContentHeight + (targetContentHeight - fromContentHeight) * eased);
     }
 
     /** Start the simple clock only after the first target layout has been applied. */
@@ -102,7 +112,7 @@ final class StackMotionPort {
         pending = false;
         fraction = 0f;
         ValueAnimator next = ValueAnimator.ofFloat(0f, 1f);
-        next.setDuration(SIMPLE_DURATION_MS);
+        next.setDuration(GROUP_DURATION_MS);
         next.setInterpolator(new LinearInterpolator());
         animation = next;
         next.addUpdateListener(a -> {
@@ -137,15 +147,30 @@ final class StackMotionPort {
         });
         next.start();
         Log.i(MergeShadeModule.TAG, "LS start gen=" + generation
-                + " expand=" + targetExpanded + " duration=" + SIMPLE_DURATION_MS
+                + " expand=" + targetExpanded + " duration=" + GROUP_DURATION_MS
                 + " views=" + from.size());
     }
 
     /**
-     * Resolve the geometry to display for this frame. Target state objects are
-     * never modified. A missing snapshot falls back to the target for that view.
+     * Resolve a direct host row. The group root owns only the header layer;
+     * ordinary top-level rows use the event's default branch where native has
+     * no per-child mapping.
      */
-    ExpandableViewStatePort resolve(View view, ExpandableViewStatePort target) {
+    ExpandableViewStatePort resolveTopLevel(View view, ExpandableViewStatePort target,
+                                            boolean groupRoot) {
+        return resolve(view, target, groupRoot ? GroupMotionRolePort.Scope.GROUP_ROOT
+                : GroupMotionRolePort.Scope.TOP_LEVEL, -1, 0);
+    }
+
+    /** Resolve a child of NotificationChildrenContainerPort with its live row role. */
+    ExpandableViewStatePort resolveChild(View view, ExpandableViewStatePort target,
+                                         int index, int total) {
+        return resolve(view, target, GroupMotionRolePort.Scope.CHILD_ROW, index, total);
+    }
+
+    private ExpandableViewStatePort resolve(View view, ExpandableViewStatePort target,
+                                            GroupMotionRolePort.Scope scope,
+                                            int index, int total) {
         ExpandableViewStatePort result = target.copy();
         if (!isBusy()) return result;
         ExpandableViewStatePort start = from.get(view);
@@ -153,13 +178,55 @@ final class StackMotionPort {
         if (fraction <= 0f) return start.copy();
         if (fraction >= 1f) return result;
         float f = fraction;
-        result.xTranslation = lerp(start.xTranslation, target.xTranslation, f);
-        result.yTranslation = lerp(start.yTranslation, target.yTranslation, f);
-        result.zTranslation = lerp(start.zTranslation, target.zTranslation, f);
-        result.scaleX = lerp(start.scaleX, target.scaleX, f);
-        result.scaleY = lerp(start.scaleY, target.scaleY, f);
-        result.alpha = lerp(start.alpha, target.alpha, f);
-        result.height = Math.max(0, Math.round(lerp(start.height, target.height, f)));
+        float fallbackF = fallback.getInterpolation(f);
+        result.xTranslation = lerp(start.xTranslation, target.xTranslation, fallbackF);
+        result.yTranslation = lerp(start.yTranslation, target.yTranslation,
+                fractionFor(targetExpanded, scope, GroupMotionCurvePort.Property.TRANSLATION_Y,
+                        index, total, f));
+        result.zTranslation = lerp(start.zTranslation, target.zTranslation, fallbackF);
+        result.scaleX = lerp(start.scaleX, target.scaleX, fallbackF);
+        result.scaleY = lerp(start.scaleY, target.scaleY, fallbackF);
+        result.alpha = lerp(start.alpha, target.alpha, fallbackF);
+        if (target.height >= start.height) {
+            // The recorded expand filter has no animateHeight, and group rows
+            // start the frame at their final actual height. Only reduction
+            // (collapse) is interpolated, with the normal fallback curve.
+            result.height = target.height;
+        } else {
+            result.height = Math.max(0, Math.round(lerp(start.height, target.height, fallbackF)));
+        }
+        if (scope == GroupMotionRolePort.Scope.CHILD_ROW) {
+            float bgSX = fractionFor(targetExpanded, GroupMotionRolePort.Scope.CHILD_BACKGROUND,
+                    GroupMotionCurvePort.Property.SCALE_X, index, total, f);
+            float bgSY = fractionFor(targetExpanded, GroupMotionRolePort.Scope.CHILD_BACKGROUND,
+                    GroupMotionCurvePort.Property.SCALE_Y, index, total, f);
+            float bgA = fractionFor(targetExpanded, GroupMotionRolePort.Scope.CHILD_BACKGROUND,
+                    GroupMotionCurvePort.Property.ALPHA, index, total, f);
+            float ctSX = fractionFor(targetExpanded, GroupMotionRolePort.Scope.CHILD_CONTENT,
+                    GroupMotionCurvePort.Property.SCALE_X, index, total, f);
+            float ctSY = fractionFor(targetExpanded, GroupMotionRolePort.Scope.CHILD_CONTENT,
+                    GroupMotionCurvePort.Property.SCALE_Y, index, total, f);
+            float ctA = fractionFor(targetExpanded, GroupMotionRolePort.Scope.CHILD_CONTENT,
+                    GroupMotionCurvePort.Property.ALPHA, index, total, f);
+            result.layerBackgroundScaleX = lerp(start.layerBackgroundScaleX,
+                    target.layerBackgroundScaleX, bgSX);
+            result.layerBackgroundScaleY = lerp(start.layerBackgroundScaleY,
+                    target.layerBackgroundScaleY, bgSY);
+            result.layerBackgroundAlpha = lerp(start.layerBackgroundAlpha,
+                    target.layerBackgroundAlpha, bgA);
+            result.layerContentScaleX = lerp(start.layerContentScaleX,
+                    target.layerContentScaleX, ctSX);
+            result.layerContentScaleY = lerp(start.layerContentScaleY,
+                    target.layerContentScaleY, ctSY);
+            result.layerContentAlpha = lerp(start.layerContentAlpha,
+                    target.layerContentAlpha, ctA);
+        } else if (scope == GroupMotionRolePort.Scope.GROUP_ROOT) {
+            result.layerHeaderAlpha = lerp(start.layerHeaderAlpha, target.layerHeaderAlpha,
+                    fractionFor(targetExpanded, GroupMotionRolePort.Scope.GROUP_HEADER,
+                            GroupMotionCurvePort.Property.ALPHA, -1, 0, f));
+            result.layerHeaderTranslationY = lerp(start.layerHeaderTranslationY,
+                    target.layerHeaderTranslationY, fallbackF);
+        }
         // Callers compute viewport/geometry clipping after this interpolation
         // from the displayed y/height and the current scroll environment.
         result.clipTopAmount = 0;
@@ -167,6 +234,15 @@ final class StackMotionPort {
         result.hidden = false;
         result.gone = target.gone;
         return result;
+    }
+
+    private float fractionFor(boolean expanding, GroupMotionRolePort.Scope scope,
+                              GroupMotionCurvePort.Property property,
+                              int index, int total, float timeFraction) {
+        GroupMotionCurvePort.Curve curve = GroupMotionRolePort.curve(expanding, scope,
+                property, index, total);
+        return curve == null ? fallback.getInterpolation(timeFraction)
+                : curve.getInterpolation(timeFraction);
     }
 
     /** Layout and property write entry point for the active or settled state. */

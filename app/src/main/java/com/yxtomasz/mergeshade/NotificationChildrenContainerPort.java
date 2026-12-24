@@ -25,6 +25,7 @@ final class NotificationChildrenContainerPort extends ViewGroup {
     private int actualHeight;
     private int clipBottomAmount;
     private int headerTopInset;
+    private int expandedHeaderMargin;
     private int parentLocation = ExpandableViewStatePort.LOCATION_UNKNOWN;
     private boolean parentHideSensitive;
     private boolean parentInShelf;
@@ -128,6 +129,12 @@ final class NotificationChildrenContainerPort extends ViewGroup {
 
     int getIntrinsicHeight() { return intrinsicHeight; }
 
+    /** Collapsed-header displacement in local layout coordinates. */
+    float collapsedHeaderOffset() {
+        int topPadding = ListMetrics.groupHeaderTopPadding(getContext());
+        return Math.max(0f, expandedHeaderMargin + header.getMeasuredHeight() - topPadding);
+    }
+
     int attachedChildIndex(View child) { return attachedChildren.indexOf(child); }
 
     int attachedChildCount() { return attachedChildren.size(); }
@@ -148,6 +155,7 @@ final class NotificationChildrenContainerPort extends ViewGroup {
                 ? (bundle ? 0 : ListMetrics.groupExpandedHeaderMargin(getContext())) : layout.expandedHeaderMargin;
         int bottomPadding = layout == null
                 ? (bundle ? 0 : ListMetrics.groupCollapsedBottomPadding(getContext())) : layout.collapsedBottomPadding;
+        expandedHeaderMargin = expandedMargin;
         // Native getIntrinsicHeight() adds the header height through childrenExpanded
         // (plus the special low-priority header-only branch), not through the
         // header View's transient visibility. The measurement path keeps that ownership.
@@ -196,6 +204,13 @@ final class NotificationChildrenContainerPort extends ViewGroup {
             state.excludedByLimit = i >= limit;
             state.hidden = false;
             state.alpha = state.excludedByLimit ? 0f : 1f;
+            float collapsedScale = Math.max(0.5f, 1f - 0.05f * i);
+            state.layerBackgroundScaleX = childrenExpanded ? 1f : collapsedScale;
+            state.layerBackgroundScaleY = childrenExpanded ? 1f : collapsedScale;
+            state.layerBackgroundAlpha = childrenExpanded ? 1f : 0f;
+            state.layerContentScaleX = childrenExpanded ? 1f : collapsedScale;
+            state.layerContentScaleY = childrenExpanded ? 1f : collapsedScale;
+            state.layerContentAlpha = childrenExpanded ? 1f : 0f;
             if (i == 0) {
                 if (childrenExpanded) {
                     // MIUI updateState adds only divider after the group header;
@@ -249,7 +264,8 @@ final class NotificationChildrenContainerPort extends ViewGroup {
             target.hideSensitive = parentHideSensitive;
             target.inShelf = parentInShelf;
             target.zTranslation = childrenExpanded ? parentZTranslation : 0f;
-            ExpandableViewStatePort state = motion.resolve(child, target);
+            ExpandableViewStatePort state = motion.resolveChild(child, target,
+                    attachedChildren.indexOf(child), attachedChildren.size());
             boolean outsideVisibleBounds = state.yTranslation >= visibleBottom;
             // Viewport/actual geometry hides immediately. The group visible-limit
             // fade stays on its linear alpha track until the transition ends.
