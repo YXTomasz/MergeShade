@@ -984,6 +984,9 @@ public final class NotificationOverlayView extends FrameLayout {
                         if (wholeGroup) listener.onDismissPackage(item.pkg);
                         else listener.onDismiss(item);
                     }
+                    @Override public void manage(DataStore.Item item, View row) {
+                        beginManagePress(row, item);
+                    }
                 },
                 new NotificationStackHostPort.MediaCards() {
                     @Override public View create(DataStore.Item item) {

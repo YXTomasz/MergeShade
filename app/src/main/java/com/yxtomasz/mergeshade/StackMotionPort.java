@@ -69,6 +69,30 @@ final class StackMotionPort {
         return isBusy() && reflow;
     }
 
+    /** The displayed state of a row captured at the start of the current reflow. */
+    ExpandableViewStatePort reflowStartState(View view) {
+        ExpandableViewStatePort start = from.get(view);
+        return start == null ? null : start.copy();
+    }
+
+    /** A transient exiting row no longer participates in future snapshots. */
+    void forgetView(View view) {
+        presented.remove(view);
+        from.remove(view);
+    }
+
+    /**
+     * A pressed row changes View scale outside the stack-state path. Fold that
+     * live scale into the next snapshot so a group expansion starts from the
+     * pressed 0.9 instead of snapping back to 1 before the transition.
+     */
+    void captureLiveScale(View view) {
+        ExpandableViewStatePort state = presented.get(view);
+        if (state == null) return;
+        state.scaleX = view.getScaleX();
+        state.scaleY = view.getScaleY();
+    }
+
     boolean isTransitioning() {
         return animation != null;
     }

@@ -99,7 +99,9 @@ final class GroupTraceProbe {
             if (type == 0x2725 || type == 0x2726) {
                 hasGroup = true;
             }
-            if (type == 1 || type == 2 || type == 6) hasRemoveOrShift = true;
+            if (type == 1 || type == 2 || type == 3 || type == 6 || type == 9) {
+                hasRemoveOrShift = true;
+            }
         }
         if (!hasGroup && !hasRemoveOrShift) return;
         long now = SystemClock.uptimeMillis();
