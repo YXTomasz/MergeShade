@@ -109,4 +109,13 @@ final class ListMetrics {
     static int groupCollapsedBottomPadding(Context c) {
         return Math.max(0, dimen(c, "notification_children_collapsed_bottom_padding_miui", 26f));
     }
+
+    // ---- notification_group_template_part_app_icon (round 76) ----
+    static int groupAppIconSize(Context c) {
+        return Math.max(1, dimen(c, "notification_app_icon_size", 38f));
+    }
+
+    static int groupAppIconMargin(Context c) {
+        return Math.max(0, dimen(c, "notification_app_icon_margin", 15f));
+    }
 }

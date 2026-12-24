@@ -21,7 +21,12 @@ final class GroupMotionRolePort {
             return property == GroupMotionCurvePort.Property.ALPHA ? groupElement() : null;
         }
         if (scope == Scope.CHILD_ROW) {
-            if (property == GroupMotionCurvePort.Property.TRANSLATION_Y) {
+            // round73 native INTERP: the row's own alpha also uses the
+            // companion curve (for collapse idx3/4 d=.945/.9225), not the
+            // generic FOSI fallback. The fallback left over-limit child cards
+            // visible longer than native while the next top-level row rises.
+            if (property == GroupMotionCurvePort.Property.TRANSLATION_Y
+                    || property == GroupMotionCurvePort.Property.ALPHA) {
                 return companion(expanding, property, index, total);
             }
             return null;

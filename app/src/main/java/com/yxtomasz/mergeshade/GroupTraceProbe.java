@@ -93,14 +93,15 @@ final class GroupTraceProbe {
         if (!(eventsObject instanceof List)) return;
         List<?> events = (List<?>) eventsObject;
         boolean hasGroup = false;
+        boolean hasRemoveOrShift = false;
         for (Object event : events) {
             int type = intField(event, "animationType", -1);
             if (type == 0x2725 || type == 0x2726) {
                 hasGroup = true;
-                break;
             }
+            if (type == 1 || type == 2 || type == 6) hasRemoveOrShift = true;
         }
-        if (!hasGroup) return;
+        if (!hasGroup && !hasRemoveOrShift) return;
         long now = SystemClock.uptimeMillis();
         if (!(active() && awaitingManagerEvent)) {
             session++;

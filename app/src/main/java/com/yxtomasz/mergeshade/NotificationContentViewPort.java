@@ -24,7 +24,7 @@ final class NotificationContentViewPort extends FrameLayout {
     void select(View next) {
         if (selected == next) return;
         View previous = selected;
-        if (!motion.isBusy()) {
+        if (!motion.isGroupTransition()) {
             if (outgoing != null) {
                 if (outgoing != next) removeView(outgoing);
                 outgoing = null;
@@ -57,7 +57,7 @@ final class NotificationContentViewPort extends FrameLayout {
             next.setAlpha(1f);
             next.setVisibility(VISIBLE);
         }
-        if (motion.isBusy()) {
+        if (motion.isGroupTransition()) {
             // The native row has one background and every content wrapper is
             // painted above it. Locally the full and compact surfaces each
             // carry a cloned background, so keeping the compact preview on top
@@ -75,7 +75,7 @@ final class NotificationContentViewPort extends FrameLayout {
 
     /** Drive the native HybridNotificationView title/text fade in the shared frame. */
     void applyGroupPreviewMotion(float fraction, boolean expanding) {
-        if (!motion.isBusy()) return;
+        if (!motion.isGroupTransition()) return;
         GroupPreviewMotionPort.apply(expanding,
                 GroupPreviewMotionPort.transformationAmount(fraction), selected, outgoing);
     }

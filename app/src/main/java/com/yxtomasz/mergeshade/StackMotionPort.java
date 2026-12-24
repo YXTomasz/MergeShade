@@ -11,6 +11,7 @@ import android.view.animation.PathInterpolator;
 import android.view.animation.LinearInterpolator;
 
 import java.util.IdentityHashMap;
+import java.util.List;
 import java.util.Map;
 
 /**
@@ -32,6 +33,10 @@ final class StackMotionPort {
             new IdentityHashMap<>();
     private ValueAnimator animation;
     private boolean pending;
+    private boolean reflow;
+    private boolean reflowNeeded;
+    private long reflowDurationMs;
+    private StackStateAnimatorPort.Transition reflowTransition;
     private boolean targetExpanded;
     private float fraction = 1f;
     private int fromContentHeight;
@@ -53,6 +58,15 @@ final class StackMotionPort {
 
     boolean isBusy() {
         return pending || animation != null;
+    }
+
+    /** True only for the group expand/collapse transition, never for gap refill. */
+    boolean isGroupTransition() {
+        return isBusy() && !reflow;
+    }
+
+    boolean isReflow() {
+        return isBusy() && reflow;
     }
 
     boolean isTransitioning() {
@@ -82,6 +96,9 @@ final class StackMotionPort {
         if (old != null) old.cancel();
         generation++;
         pending = true;
+        reflow = false;
+        reflowNeeded = false;
+        reflowTransition = null;
         targetExpanded = expanded;
         fraction = 0f;
         frameLines = 0;
@@ -96,12 +113,51 @@ final class StackMotionPort {
                 + " content=" + fromContentHeight);
     }
 
+    /**
+     * Snapshot the current rows before a deletion / height change is applied.
+     * The target positions come from the next normal layout pass. Only rows
+     * whose y or height really changes are animated, top to bottom.
+     */
+    void beginReflow(int visibleContentHeight, List<AnimationEventPort> events,
+                     long additionalDelayMs) {
+        ValueAnimator old = animation;
+        animation = null;
+        if (old != null) old.cancel();
+        generation++;
+        pending = true;
+        reflow = true;
+        reflowNeeded = false;
+        reflowTransition = StackStateAnimatorPort.prepare(events, additionalDelayMs);
+        reflowDurationMs = Math.max(1L, reflowTransition.durationMs
+                + reflowTransition.additionalDelayMs);
+        targetExpanded = false;
+        fraction = 0f;
+        frameLines = 0;
+        from.clear();
+        for (Map.Entry<View, ExpandableViewStatePort> entry : presented.entrySet()) {
+            from.put(entry.getKey(), entry.getValue().copy());
+        }
+        fromContentHeight = Math.max(0, visibleContentHeight);
+        targetContentHeight = fromContentHeight;
+        Log.i(MergeShadeModule.TAG, "LS reflow snapshot gen=" + generation
+                + " views=" + from.size() + " content=" + fromContentHeight
+                + " duration=" + reflowDurationMs + " delay=" + additionalDelayMs
+                + " events=" + (events == null ? 0 : events.size()));
+    }
+
     void setTargetContentHeight(int height) {
         if (isBusy()) targetContentHeight = Math.max(0, height);
     }
 
     int displayContentHeight(int targetHeight) {
         if (!isBusy()) return targetHeight;
+        if (reflow) {
+            // The refill uses the native removal/resize event duration and its
+            // default FAST_OUT_SLOW_IN timing, not the group's 550 ms clock.
+            float eased = fallback.getInterpolation(clamp01(fraction));
+            return Math.round(fromContentHeight
+                    + (targetHeight - fromContentHeight) * eased);
+        }
         // Native expand sets the group/container height to its final value while
         // rows travel into place. Collapse drives height down over the window.
         if (targetExpanded) return Math.max(0, targetHeight);
@@ -113,10 +169,21 @@ final class StackMotionPort {
     /** Start the simple clock only after the first target layout has been applied. */
     void startIfPending() {
         if (!pending) return;
+        if (reflow && (!reflowNeeded || reflowTransition == null)) {
+            pending = false;
+            fraction = 1f;
+            from.clear();
+            reflowTransition = null;
+            reflow = false;
+            return;
+        }
         pending = false;
         fraction = 0f;
+        if (!reflow) {
+            reflowDurationMs = GROUP_DURATION_MS;
+        }
         ValueAnimator next = ValueAnimator.ofFloat(0f, 1f);
-        next.setDuration(GROUP_DURATION_MS);
+        next.setDuration(reflowDurationMs);
         next.setInterpolator(new LinearInterpolator());
         animation = next;
         next.addUpdateListener(a -> {
@@ -143,6 +210,8 @@ final class StackMotionPort {
                 if (cancelled) return;
                 fraction = 1f;
                 from.clear();
+                reflowTransition = null;
+                reflow = false;
                 if (onSettled != null) onSettled.run();
                 requestFrame.run();
                 Log.i(MergeShadeModule.TAG, "LS end gen=" + generation
@@ -151,7 +220,8 @@ final class StackMotionPort {
         });
         next.start();
         Log.i(MergeShadeModule.TAG, "LS start gen=" + generation
-                + " expand=" + targetExpanded + " duration=" + GROUP_DURATION_MS
+                + " expand=" + targetExpanded + " reflow=" + reflow
+                + " duration=" + reflowDurationMs
                 + " views=" + from.size());
     }
 
@@ -162,6 +232,7 @@ final class StackMotionPort {
      */
     ExpandableViewStatePort resolveTopLevel(View view, ExpandableViewStatePort target,
                                             boolean groupRoot) {
+        if (reflow) return resolveReflow(view, target);
         return resolve(view, target, groupRoot ? GroupMotionRolePort.Scope.GROUP_ROOT
                 : GroupMotionRolePort.Scope.TOP_LEVEL, -1, 0);
     }
@@ -169,7 +240,67 @@ final class StackMotionPort {
     /** Resolve a child of NotificationChildrenContainerPort with its live row role. */
     ExpandableViewStatePort resolveChild(View view, ExpandableViewStatePort target,
                                          int index, int total) {
+        // Top-level refill does not run the group's per-child choreography.
+        if (reflow) return target.copy();
         return resolve(view, target, GroupMotionRolePort.Scope.CHILD_ROW, index, total);
+    }
+
+    /**
+     * Resolver for the minimal native removal/resize event branch. The event
+     * list is already merged to an AnimationFilter and duration by
+     * StackStateAnimatorPort; this method only applies the filter bits and the
+     * native default FAST_OUT_SLOW_IN fallback to the local from -> target
+     * geometry. There is no custom stagger and no under-damped overshoot.
+     */
+    private ExpandableViewStatePort resolveReflow(View view, ExpandableViewStatePort target) {
+        ExpandableViewStatePort result = target.copy();
+        if (!isBusy()) return result;
+        ExpandableViewStatePort start = from.get(view);
+        if (start == null) return result;
+        AnimationFilterPort filter = reflowTransition == null
+                ? null : reflowTransition.filter;
+        if (filter == null) return result;
+        boolean yChanged = Math.abs(start.yTranslation - target.yTranslation) > 0.5f;
+        boolean heightChanged = start.height != target.height;
+        boolean changed = yChanged || heightChanged;
+        if (changed) {
+            reflowNeeded = true;
+        }
+        if (fraction <= 0f) return start.copy();
+        if (fraction >= 1f) return result;
+        if (!changed) return result;
+        AnimationPropertiesPort properties = reflowTransition.propertiesFor(target, 0);
+        long eventDuration = Math.max(1L, reflowTransition.durationMs);
+        long elapsedMs = Math.round(fraction * reflowDurationMs) - properties.delay;
+        if (elapsedMs <= 0L) return start.copy();
+        if (elapsedMs >= eventDuration) return result;
+        float local = clamp01(elapsedMs / (float) eventDuration);
+        float progress = fallback.getInterpolation(local);
+        if (filter.animateX) {
+            result.xTranslation = lerp(start.xTranslation, target.xTranslation, progress);
+        }
+        if (filter.animateY) {
+            result.yTranslation = lerp(start.yTranslation, target.yTranslation, progress);
+        }
+        if (filter.animateZ) {
+            result.zTranslation = lerp(start.zTranslation, target.zTranslation, progress);
+        }
+        if (filter.animateScale) {
+            result.scaleX = lerp(start.scaleX, target.scaleX, progress);
+            result.scaleY = lerp(start.scaleY, target.scaleY, progress);
+        }
+        if (filter.animateAlpha) {
+            result.alpha = lerp(start.alpha, target.alpha, progress);
+        }
+        if (filter.animateHeight) {
+            result.height = Math.max(0,
+                    Math.round(lerp(start.height, target.height, progress)));
+        }
+        result.clipTopAmount = 0;
+        result.clipBottomAmount = 0;
+        result.hidden = false;
+        result.gone = target.gone;
+        return result;
     }
 
     private ExpandableViewStatePort resolve(View view, ExpandableViewStatePort target,
@@ -190,8 +321,22 @@ final class StackMotionPort {
         result.zTranslation = lerp(start.zTranslation, target.zTranslation, fallbackF);
         result.scaleX = lerp(start.scaleX, target.scaleX, fallbackF);
         result.scaleY = lerp(start.scaleY, target.scaleY, fallbackF);
-        result.alpha = lerp(start.alpha, target.alpha, fallbackF);
-        if (target.height >= start.height) {
+        float rowAlphaF = scope == GroupMotionRolePort.Scope.CHILD_ROW
+                ? fractionFor(targetExpanded, scope, GroupMotionCurvePort.Property.ALPHA,
+                        index, total, f)
+                : fallbackF;
+        result.alpha = lerp(start.alpha, target.alpha, rowAlphaF);
+        if (scope == GroupMotionRolePort.Scope.CHILD_ROW && index > 0
+                && target.height < start.height) {
+            // Native NotificationChildrenContainer.updateState uses
+            // getShowingLayout().getMinHeight(true) while the group expansion
+            // is changing. The showing layout is still the old one for the
+            // whole transition: on expand c1-c4 snap to their full heights,
+            // and on collapse c1-c4 stay 243 and only switch to the 55 px
+            // compact height at the end. c0 is the visible child and keeps
+            // the normal height interpolation (199 -> 52).
+            result.height = start.height;
+        } else if (target.height >= start.height) {
             // The recorded expand filter has no animateHeight, and group rows
             // start the frame at their final actual height. Only reduction
             // (collapse) is interpolated, with the normal fallback curve.
@@ -289,6 +434,9 @@ final class StackMotionPort {
         pending = false;
         fraction = 1f;
         from.clear();
+        reflowTransition = null;
+        reflow = false;
+        reflowNeeded = false;
         presented.clear();
         if (wasBusy && onSettled != null) onSettled.run();
     }

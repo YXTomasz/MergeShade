@@ -14,6 +14,9 @@ import java.util.Map;
  */
 final class NotificationChildrenContainerPort extends ViewGroup {
     private View header;
+    private View groupAppIcon;
+    private int collapsedHeightForIcon;
+    private float expandedFirstChildY;
     private final StackMotionPort motion;
     private final List<View> attachedChildren = new ArrayList<>();
     private final Map<View, ExpandableViewStatePort> states = new IdentityHashMap<>();
@@ -48,6 +51,16 @@ final class NotificationChildrenContainerPort extends ViewGroup {
         requestLayout();
     }
 
+    /** Module-owned copy of the collapsed-group app icon (native injector mAppIcon). */
+    void setGroupAppIcon(View icon) {
+        if (groupAppIcon == icon) return;
+        if (groupAppIcon != null && groupAppIcon.getParent() == this) removeView(groupAppIcon);
+        groupAppIcon = icon;
+        if (icon != null) addView(icon, new LayoutParams(
+                LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT));
+        requestLayout();
+    }
+
     void setGroupType(boolean bundle, boolean bundledGroup) {
         if (this.bundle == bundle && this.bundledGroup == bundledGroup) return;
         this.bundle = bundle;
@@ -78,6 +91,7 @@ final class NotificationChildrenContainerPort extends ViewGroup {
     }
 
     void setAttachedChildren(List<View> next) {
+        if (groupAppIcon != null && groupAppIcon.getParent() == this) removeView(groupAppIcon);
         for (View child : new ArrayList<>(attachedChildren)) {
             if (!next.contains(child)) {
                 removeView(child);
@@ -95,6 +109,7 @@ final class NotificationChildrenContainerPort extends ViewGroup {
         }
         attachedChildren.clear();
         attachedChildren.addAll(next);
+        if (groupAppIcon != null) addView(groupAppIcon);
         requestLayout();
     }
 
@@ -245,6 +260,25 @@ final class NotificationChildrenContainerPort extends ViewGroup {
             y += state.height;
             if (i < limit) heightAccumulator += state.height;
         }
+        if (miui && !childrenExpanded && motion.isGroupTransition()
+                && attachedChildren.size() > 3) {
+            // Native updateState() collapsed MIUI branch:
+            //   if (index >= 3 && isGroupExpansionChanging())
+            //     childViewState.setYTranslation(
+            //         "NCCInj.setYT.forChild",
+            //         attachedChildren.get(2).getViewState().mYTranslation);
+            // c3/c4 therefore converge onto the third compact preview slot
+            // (index 2), not onto their own lower 55 px row slots. Without
+            // this their old full-height cards finish below the preview card
+            // and paint over the next top-level notification.
+            ExpandableViewStatePort anchor = states.get(attachedChildren.get(2));
+            if (anchor != null) {
+                for (int i = 3; i < attachedChildren.size(); i++) {
+                    ExpandableViewStatePort overLimit = states.get(attachedChildren.get(i));
+                    if (overLimit != null) overLimit.yTranslation = anchor.yTranslation;
+                }
+            }
+        }
         if (lowPriority) {
             intrinsicHeight = headerRegion;
         } else if (childrenExpanded) {
@@ -253,6 +287,12 @@ final class NotificationChildrenContainerPort extends ViewGroup {
         } else {
             intrinsicHeight = heightAccumulator + bottomPadding;
         }
+        if (!childrenExpanded) collapsedHeightForIcon = intrinsicHeight;
+        if (groupAppIcon != null) {
+            int iconSize = ListMetrics.groupAppIconSize(getContext());
+            groupAppIcon.measure(MeasureSpec.makeMeasureSpec(iconSize, MeasureSpec.EXACTLY),
+                    MeasureSpec.makeMeasureSpec(iconSize, MeasureSpec.EXACTLY));
+        }
         setMeasuredDimension(resolveSize(width, widthSpec), resolveSize(intrinsicHeight, heightSpec));
         actualHeight = getMeasuredHeight();
         clipBottomAmount = 0;
@@ -260,7 +300,49 @@ final class NotificationChildrenContainerPort extends ViewGroup {
 
     @Override protected void onLayout(boolean changed, int l, int t, int r, int b) {
         header.layout(0, 0, r - l, header.getMeasuredHeight());
+        layoutGroupAppIcon(r - l);
         updateChildrenClipping();
+    }
+
+    private void layoutGroupAppIcon(int width) {
+        if (groupAppIcon == null) return;
+        int size = ListMetrics.groupAppIconSize(getContext());
+        int collapsedHeight = collapsedHeightForIcon > 0 ? collapsedHeightForIcon : intrinsicHeight;
+        int left = Math.min(ListMetrics.groupAppIconMargin(getContext()), Math.max(0, width - size));
+        int top = Math.max(0, (collapsedHeight - size) / 2);
+        groupAppIcon.layout(left, top, left + size, top + size);
+        applyGroupAppIconMotion();
+    }
+
+    private void applyGroupAppIconMotion() {
+        if (groupAppIcon == null) return;
+        float expandedY = expandedFirstChildY > 0f ? expandedFirstChildY : firstChildTargetY();
+        float alpha;
+        float y;
+        if (!motion.isGroupTransition()) {
+            alpha = childrenExpanded ? 0f : 1f;
+            y = childrenExpanded ? expandedY : 0f;
+        } else {
+            // round75 INTERP: ImageView (mAppIcon) uses the group's default
+            // expand curve (.99/.4) and collapse curve (.99/.7), for both
+            // translationY and alpha. groupElement(.99/.2) made the icon
+            // restore noticeably faster than the card.
+            GroupMotionCurvePort.Curve curve = GroupMotionRolePort.curve(
+                    motion.isTargetExpanded(), GroupMotionRolePort.Scope.TOP_LEVEL,
+                    GroupMotionCurvePort.Property.TRANSLATION_Y, 0, 0);
+            float progress = curve == null
+                    ? motion.fraction() : curve.getInterpolation(motion.fraction());
+            if (motion.isTargetExpanded()) {
+                alpha = 1f - progress;
+                y = expandedY * progress;
+            } else {
+                alpha = progress;
+                y = expandedY * (1f - progress);
+            }
+        }
+        groupAppIcon.setAlpha(Math.max(0f, Math.min(1f, alpha)));
+        groupAppIcon.setTranslationY(y);
+        groupAppIcon.setVisibility(alpha <= 0f && !motion.isGroupTransition() ? INVISIBLE : VISIBLE);
     }
 
     /**
@@ -277,12 +359,22 @@ final class NotificationChildrenContainerPort extends ViewGroup {
         for (int i = 0; i < attachedViewIndexes.length; i++) {
             attachedViewIndexes[i] = indexOfChild(attachedChildren.get(i));
         }
+        int overlayIndex = groupAppIcon == null ? -1 : indexOfChild(groupAppIcon);
+        if (overlayIndex >= 0) {
+            return ChildDrawingOrderPort.orderWithOverlay(childCount, headerIndex,
+                    overlayIndex, attachedViewIndexes, drawingPosition);
+        }
         return ChildDrawingOrderPort.order(childCount, headerIndex,
                 attachedViewIndexes, drawingPosition);
     }
 
     /** Final geometry: visible limit, actual height and child bottom clipping. */
     private void updateChildrenClipping() {
+        if (childrenExpanded && !attachedChildren.isEmpty()) {
+            ExpandableViewStatePort first = states.get(attachedChildren.get(0));
+            if (first != null) expandedFirstChildY = first.yTranslation;
+        }
+        applyGroupAppIconMotion();
         int visibleBottom = Math.max(0, actualHeight - clipBottomAmount);
         for (View child : attachedChildren) {
             ExpandableViewStatePort target = states.get(child);
@@ -296,7 +388,7 @@ final class NotificationChildrenContainerPort extends ViewGroup {
             // Viewport/actual geometry hides immediately. The group visible-limit
             // fade stays on its linear alpha track until the transition ends.
             state.hidden = outsideVisibleBounds
-                    || (!motion.isBusy() && target.excludedByLimit);
+                    || (!motion.isGroupTransition() && target.excludedByLimit);
             if (state.hidden) state.alpha = 0f;
             state.clipBottomAmount = state.hidden ? 0 : Math.max(0, Math.min(state.height,
                     Math.round(state.yTranslation + state.height - visibleBottom)));

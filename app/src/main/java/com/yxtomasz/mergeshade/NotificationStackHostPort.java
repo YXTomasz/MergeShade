@@ -2,8 +2,11 @@ package com.yxtomasz.mergeshade;
 
 import android.content.Context;
 import android.graphics.Typeface;
+import android.os.SystemClock;
+import android.view.MotionEvent;
 import android.view.View;
 import android.view.ViewGroup;
+import android.view.ViewConfiguration;
 import android.widget.LinearLayout;
 import android.widget.FrameLayout;
 import android.util.Log;
@@ -17,7 +20,10 @@ import java.util.Map;
 
 /** Standalone experimental host. Never takes ownership of real shade row Views. */
 final class NotificationStackHostPort extends ViewGroup {
-    interface Actions { void open(DataStore.Item item); }
+    interface Actions {
+        void open(DataStore.Item item);
+        void dismiss(DataStore.Item item, boolean wholeGroup);
+    }
     interface MediaCards {
         View create(DataStore.Item item);
         void release(View card);
@@ -43,6 +49,9 @@ final class NotificationStackHostPort extends ViewGroup {
     private int lastTreeBranches = -1;
     private int lastTreeChildLinks = -1;
     private String lastRootKinds = "";
+    private String pendingSwipeDismissKey;
+    private long pendingSwipeDismissAt;
+    private View pendingSwipeDismissView;
 
     NotificationStackHostPort(Context context, Actions actions, MediaCards mediaCards) {
         super(context);
@@ -64,20 +73,60 @@ final class NotificationStackHostPort extends ViewGroup {
     }
 
     void submitTree(List<StackEntryModel> entries) {
-        // Never retain presentation snapshots (or an active animator) across a
-        // tree replacement; removed local rows must be collectible immediately.
-        motion.cancelImmediate();
+        int previousContentHeight = lastContentHeight;
+        // A tree replacement normally ends an active group transition. A
+        // regular removal/height change instead starts a local gap-refill
+        // transition from the last displayed geometry.
+        boolean canReflow = !nodes.isEmpty()
+                && (!motion.isBusy() || motion.isReflow());
+        if (!canReflow) motion.cancelImmediate();
         Map<String, StackNodePort> next = new LinkedHashMap<>();
+        boolean reused = false;
         for (StackEntryModel entry : entries) {
             if (entry == null || entry.key == null || next.containsKey(entry.key)) continue;
             if (entry.special != null && !entry.special.visible) continue;
             StackNodePort node = byKey.get(entry.key);
+            if (node != null) reused = true;
             if (node == null) node = new StackNodePort(entry.key, entry.special == null && !entry.isModuleMedia()
                     ? new TreeRow(getContext()) : new SpecialRow(getContext()));
             node.kind = entry.kind;
             if (node.view instanceof TreeRow) ((TreeRow) node.view).bind(entry);
             else if (!((SpecialRow) node.view).bind(entry)) continue;
             next.put(entry.key, node);
+        }
+        if (canReflow && reused && !next.isEmpty()) {
+            List<StackNodePort> removed = new ArrayList<>();
+            for (StackNodePort old : byKey.values()) {
+                if (!next.containsKey(old.key)) removed.add(old);
+            }
+            List<AnimationEventPort> events = new ArrayList<>();
+            if (!removed.isEmpty()) {
+                boolean matchedSwipe = false;
+                long now = SystemClock.uptimeMillis();
+                for (StackNodePort old : removed) {
+                    boolean swipedOut = old.key.equals(pendingSwipeDismissKey)
+                            && now - pendingSwipeDismissAt <= 2000L;
+                    swipedOut |= old.view == pendingSwipeDismissView;
+                    events.add(swipedOut
+                            ? AnimationEventPort.removeSwipedOut(old.view)
+                            : AnimationEventPort.remove(old.view));
+                    matchedSwipe |= swipedOut;
+                }
+                events.add(AnimationEventPort.hideSensitive());
+                if (matchedSwipe) {
+                    pendingSwipeDismissKey = null;
+                    pendingSwipeDismissView = null;
+                }
+            } else {
+                events.add(AnimationEventPort.viewResize(null));
+            }
+            motion.beginReflow(previousContentHeight, events, 0L);
+            Log.i(MergeShadeModule.TAG, "LS reflow events gen=" + motion.generation()
+                    + " removed=" + removed.size()
+                    + " type=" + events.get(0).animationType
+                    + " filter=" + filterFlags(events));
+        } else if (canReflow) {
+            motion.cancelImmediate();
         }
         for (StackNodePort old : byKey.values()) {
             if (!next.containsKey(old.key)) {
@@ -102,6 +151,20 @@ final class NotificationStackHostPort extends ViewGroup {
         byKey.putAll(next);
         empty.setVisibility(nodes.isEmpty() ? VISIBLE : GONE);
         requestLayout();
+    }
+
+    private static String filterFlags(List<AnimationEventPort> events) {
+        AnimationFilterPort filter = StackStateAnimatorPort.prepare(events, 0L).filter;
+        return "A" + (filter.animateAlpha ? 1 : 0)
+                + "H" + (filter.animateHeight ? 1 : 0)
+                + "T" + (filter.animateTopInset ? 1 : 0)
+                + "X" + (filter.animateX ? 1 : 0)
+                + "Y" + (filter.animateY ? 1 : 0)
+                + "Z" + (filter.animateZ ? 1 : 0)
+                + "S" + (filter.animateScale ? 1 : 0)
+                + "DS" + (filter.animateHideSensitive ? 1 : 0)
+                + "D" + (filter.hasDelays ? 1 : 0)
+                + "G" + (filter.hasGoToFullShadeEvent ? 1 : 0);
     }
 
     /** One compact line per distinct render-tree shape; no notification text is logged. */
@@ -330,6 +393,17 @@ final class NotificationStackHostPort extends ViewGroup {
         int groupBackgroundToHeight = -1;
         float groupBackgroundFromTranslation;
         float groupBackgroundToTranslation = Float.NaN;
+        private float swipeDownX;
+        private float swipeDownY;
+        private final float swipeSlop;
+        private final float swipeEscapeVelocity;
+        private float swipeLastX;
+        private long swipeLastTime;
+        private float swipeLastVx;
+        private float swipePeakVx;
+        private boolean swipeTracking;
+        private boolean swipeDragging;
+        private boolean swipeSettling;
 
         TreeRow(Context context) {
             super(context);
@@ -347,6 +421,148 @@ final class NotificationStackHostPort extends ViewGroup {
             childContainer = new NotificationChildrenContainerPort(context, groupHeader, motion);
             addView(childContainer, new LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT));
             groupSurface = childContainer;
+            swipeSlop = ViewConfiguration.get(context).getScaledPagingTouchSlop();
+            swipeEscapeVelocity = 500f
+                    * context.getResources().getDisplayMetrics().density;
+        }
+
+        @Override public boolean onInterceptTouchEvent(MotionEvent ev) {
+            if (motion.isBusy() || getParent() != NotificationStackHostPort.this
+                    || currentItem == null || swipeSettling) {
+                return false;
+            }
+            switch (ev.getActionMasked()) {
+                case MotionEvent.ACTION_DOWN:
+                    swipeDownX = ev.getRawX();
+                    swipeDownY = ev.getRawY();
+                    swipeLastX = ev.getRawX();
+                    swipeLastTime = ev.getEventTime();
+                    swipeLastVx = 0f;
+                    swipePeakVx = 0f;
+                    swipeTracking = true;
+                    swipeDragging = false;
+                    return false;
+                case MotionEvent.ACTION_MOVE: {
+                    if (!swipeTracking) return false;
+                    trackSwipeSample(ev);
+                    float dx = ev.getRawX() - swipeDownX;
+                    float dy = ev.getRawY() - swipeDownY;
+                    if (Math.abs(dy) > swipeSlop && Math.abs(dy) >= Math.abs(dx)) {
+                        swipeTracking = false;
+                        return false;
+                    }
+                    if (Math.abs(dx) > swipeSlop) {
+                        if (!currentItem.clearable) {
+                            swipeTracking = false;
+                            return false;
+                        }
+                        swipeTracking = false;
+                        swipeDragging = true;
+                        if (getParent() != null) getParent().requestDisallowInterceptTouchEvent(true);
+                        return true;
+                    }
+                    return false;
+                }
+                case MotionEvent.ACTION_UP:
+                case MotionEvent.ACTION_CANCEL:
+                    swipeTracking = false;
+                    swipeLastVx = 0f;
+                    return false;
+                default:
+                    return false;
+            }
+        }
+
+        @Override public boolean onTouchEvent(MotionEvent ev) {
+            if (!swipeDragging) return super.onTouchEvent(ev);
+            switch (ev.getActionMasked()) {
+                case MotionEvent.ACTION_MOVE:
+                    trackSwipeSample(ev);
+                    setTranslationX(swipeTranslation(ev.getRawX() - swipeDownX));
+                    return true;
+                case MotionEvent.ACTION_UP: {
+                    float rawDx = ev.getRawX() - swipeDownX;
+                    float dx = swipeTranslation(rawDx);
+                    float vx = swipeLastVx;
+                    if (swipePeakVx * rawDx > 0f
+                            && Math.abs(swipePeakVx) > Math.abs(vx)) {
+                        vx = swipePeakVx;
+                    }
+                    swipeDragging = false;
+                    boolean far = Math.abs(dx) > getWidth() * 0.60f;
+                    boolean fast = Math.abs(vx) > swipeEscapeVelocity
+                            && Math.signum(vx) == Math.signum(dx);
+                    boolean dismiss = currentItem != null && currentItem.clearable
+                            && (far || fast);
+                    float direction = fast ? Math.signum(vx) : Math.signum(dx);
+                    if (direction == 0f) direction = dx >= 0f ? 1f : -1f;
+                    Log.i(MergeShadeModule.TAG, "tree swipe finish dx=" + dx
+                            + " vx=" + vx + " far=" + far + " fast=" + fast
+                            + " dismiss=" + dismiss);
+                    finishSwipe(dismiss, direction, fast, dx, vx);
+                    return true;
+                }
+                case MotionEvent.ACTION_CANCEL:
+                    swipeDragging = false;
+                    finishSwipe(false, 1f, false, 0f, 0f);
+                    return true;
+                default:
+                    return true;
+            }
+        }
+
+        private float swipeTranslation(float dx) {
+            float width = Math.max(1f, getWidth());
+            return Math.max(-width, Math.min(width, dx));
+        }
+
+        private void trackSwipeSample(MotionEvent ev) {
+            long time = ev.getEventTime();
+            float x = ev.getRawX();
+            if (time > swipeLastTime) {
+                swipeLastVx = (x - swipeLastX) * 1000f / (time - swipeLastTime);
+                if (Math.abs(swipeLastVx) > Math.abs(swipePeakVx)) {
+                    swipePeakVx = swipeLastVx;
+                }
+                swipeLastX = x;
+                swipeLastTime = time;
+            }
+        }
+
+        private void finishSwipe(final boolean dismiss, final float direction,
+                                 final boolean fast, final float dx, final float vx) {
+            swipeSettling = true;
+            android.view.ViewPropertyAnimator animator = animate();
+            if (dismiss) {
+                long duration = 180L;
+                android.animation.TimeInterpolator interpolator =
+                        new android.view.animation.DecelerateInterpolator(1.6f);
+                if (!fast) {
+                    float distance = Math.max(1f, getWidth() * Math.abs(direction) - Math.abs(dx));
+                    duration = Math.min(100L, Math.max(1L,
+                            Math.round(distance * 1000f / Math.max(1f, Math.abs(vx)))));
+                    interpolator = new android.view.animation.AccelerateDecelerateInterpolator();
+                }
+                animator.translationX(direction * Math.max(1f, getWidth()))
+                        .setDuration(duration)
+                        .setInterpolator(interpolator)
+                        .withEndAction(() -> {
+                            swipeSettling = false;
+                            DataStore.Item item = currentItem;
+                            if (item != null) {
+                                pendingSwipeDismissKey = item.key;
+                                pendingSwipeDismissView = TreeRow.this;
+                                pendingSwipeDismissAt = SystemClock.uptimeMillis();
+                                actions.dismiss(item, group);
+                            }
+                        });
+            } else {
+                animator.translationX(0f)
+                        .setDuration(240L)
+                        .setInterpolator(new android.view.animation.PathInterpolator(0.2f, 0.8f, 0.2f, 1f))
+                        .withEndAction(() -> swipeSettling = false);
+            }
+            animator.start();
         }
 
         void bind(StackEntryModel entry) {
@@ -375,6 +591,10 @@ final class NotificationStackHostPort extends ViewGroup {
             }
             List<View> views = new ArrayList<>(next.values());
             childContainer.setAttachedChildren(views);
+            if (group) {
+                View appIcon = nativeState == null ? null : nativeState.createNativeGroupAppIcon();
+                if (appIcon != null) childContainer.setGroupAppIcon(appIcon);
+            }
             children.clear();
             children.putAll(next);
             updateGroupVisibility();
@@ -511,7 +731,7 @@ final class NotificationStackHostPort extends ViewGroup {
                 // the expansion window, then GONE at settle. Its View height stays
                 // full, while mActualHeight shrinks 256 -> 199 and its visible
                 // superTranslationY moves 0 -> 160 (the first child's slot).
-                boolean keepGroupBackground = !expanded || motion.isBusy();
+                boolean keepGroupBackground = !expanded || motion.isGroupTransition();
                 if (Boolean.TRUE.equals(glass) && keepGroupBackground) {
                     MiGlassCardPort.apply(glassSurface);
                 } else if (MiGlassCardPort.isActive(glassSurface)) {
@@ -522,7 +742,7 @@ final class NotificationStackHostPort extends ViewGroup {
                 if (keepGroupBackground) bg.setAlpha(1f);
                 boolean visible = bg.getVisibility() == VISIBLE && bg.getAlpha() > 0f;
                 groupHeader.setBackgroundColor(visible ? 0 : 0xff26323d);
-                String signature = "expanded=" + expanded + " busy=" + motion.isBusy()
+                String signature = "expanded=" + expanded + " busy=" + motion.isGroupTransition()
                         + " glass=" + MiGlassCardPort.isActive(glassSurface)
                         + " bgVis=" + bg.getVisibility() + " bgA=" + bg.getAlpha()
                         + " bgH=" + bg.getHeight()
@@ -548,13 +768,13 @@ final class NotificationStackHostPort extends ViewGroup {
                 if (groupSurface instanceof NativeRowBackgroundPort) {
                     NativeRowBackgroundPort surface = (NativeRowBackgroundPort) groupSurface;
                     int backgroundHeight = state.height;
-                    if (motion.isBusy() && groupBackgroundFromHeight >= 0
+                    if (motion.isGroupTransition() && groupBackgroundFromHeight >= 0
                             && groupBackgroundToHeight >= 0) {
                         float progress = GroupMotionRolePort.groupElement()
                                 .getInterpolation(motion.fraction());
                         backgroundHeight = Math.round(groupBackgroundFromHeight
                                 + (groupBackgroundToHeight - groupBackgroundFromHeight) * progress);
-                    } else if (motion.isBusy() && groupBackgroundFromHeight >= 0) {
+                    } else if (motion.isGroupTransition() && groupBackgroundFromHeight >= 0) {
                         int target = childContainer.firstChildTargetHeight();
                         if (target > 0) {
                             groupBackgroundToHeight = target;
@@ -569,7 +789,7 @@ final class NotificationStackHostPort extends ViewGroup {
                     }
                     surface.setNativeActualHeight(backgroundHeight);
                     MiGlassCardPort.updateHeight(surface, backgroundHeight);
-                    if (motion.isBusy() && !Float.isNaN(groupBackgroundToTranslation)) {
+                    if (motion.isGroupTransition() && !Float.isNaN(groupBackgroundToTranslation)) {
                         GroupMotionCurvePort.Curve translationCurve = GroupMotionRolePort.curve(
                                 motion.isTargetExpanded(), GroupMotionRolePort.Scope.TOP_LEVEL,
                                 GroupMotionCurvePort.Property.TRANSLATION_Y, 0, 0);
@@ -603,14 +823,14 @@ final class NotificationStackHostPort extends ViewGroup {
             nativeGroupHeader.setAlpha(clamp01(state.layerHeaderAlpha));
             nativeGroupHeader.setTranslationY(state.layerHeaderTranslationY);
             applySuperTranslationY(nativeGroupHeader, state.layerHeaderTranslationY);
-            if (motion.isBusy()) {
+            if (motion.isGroupTransition()) {
                 nativeGroupHeader.setVisibility(VISIBLE);
             } else {
                 nativeGroupHeader.setVisibility(expanded || !hasCollapsedPreview()
                         ? VISIBLE : INVISIBLE);
             }
             View first = children.isEmpty() ? null : children.values().iterator().next();
-            String signature = "expanded=" + expanded + " busy=" + motion.isBusy()
+            String signature = "expanded=" + expanded + " busy=" + motion.isGroupTransition()
                     + " top=" + getTop() + " headerTop=" + nativeGroupHeader.getTop()
                     + " headerTranslation=" + nativeGroupHeader.getTranslationY()
                     + " headerHeight=" + nativeGroupHeader.getMeasuredHeight()
@@ -653,7 +873,7 @@ final class NotificationStackHostPort extends ViewGroup {
         /** Header is placed at its settled position; no transition values are applied. */
         private void applyNativeHeaderSettled() {
             if (!group || nativeGroupHeader == null) return;
-            if (motion.isBusy()) {
+            if (motion.isGroupTransition()) {
                 nativeGroupHeader.setVisibility(VISIBLE);
                 return;
             }

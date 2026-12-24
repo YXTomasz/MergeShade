@@ -17,4 +17,22 @@ final class ChildDrawingOrderPort {
         }
         return drawingPosition;
     }
+
+    /**
+     * Same reversed child order with one extra overlay (the collapsed app
+     * icon). The overlay draws last so it stays above the preview rows.
+     */
+    static int orderWithOverlay(int childCount, int headerIndex, int overlayIndex,
+                                int[] attachedViewIndexes, int drawingPosition) {
+        if (drawingPosition < attachedViewIndexes.length) {
+            return attachedViewIndexes[attachedViewIndexes.length - 1 - drawingPosition];
+        }
+        if (drawingPosition == attachedViewIndexes.length) {
+            return headerIndex >= 0 ? headerIndex : overlayIndex;
+        }
+        if (drawingPosition == attachedViewIndexes.length + 1 && overlayIndex >= 0) {
+            return overlayIndex;
+        }
+        return drawingPosition;
+    }
 }

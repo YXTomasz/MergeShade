@@ -7,6 +7,7 @@ import android.util.AttributeSet;
 import android.util.Log;
 import android.view.LayoutInflater;
 import android.view.View;
+import android.widget.ImageView;
 import android.widget.TextView;
 import java.lang.ref.WeakReference;
 import java.lang.reflect.Field;
@@ -319,6 +320,50 @@ final class NativeRowStatePort {
             return LayoutInflater.from(context).inflate(layoutId, null);
         } catch (ReflectiveOperationException | RuntimeException e) {
             Log.w(MergeShadeModule.TAG, "native group header unavailable", e);
+            return null;
+        }
+    }
+
+    /**
+     * Local copy of NotificationChildrenContainerInjectorImpl.mAppIcon.
+     * The native source view belongs to the original group and must not be
+     * moved. The icon drawable was already resolved by NotifImageUtil.
+     */
+    View createNativeGroupAppIcon() {
+        try {
+            Object rowObject = row();
+            if (rowObject == null) return null;
+            Object container = call(rowObject, "getChildrenContainer");
+            if (container == null) return null;
+            Object injector = field(container, "mInjector");
+            Object sourceView = field(injector, "mAppIcon");
+            if (!(sourceView instanceof ImageView)) return null;
+            ImageView source = (ImageView) sourceView;
+            Drawable drawable = source.getDrawable();
+            if (drawable == null) return null;
+            Context context = source.getContext();
+            ImageView copy = new ImageView(context);
+            copy.setScaleType(source.getScaleType());
+            Drawable constant = drawable.getConstantState() == null
+                    ? drawable : drawable.getConstantState()
+                    .newDrawable(source.getResources()).mutate();
+            copy.setImageDrawable(constant);
+            copy.setImageAlpha(source.getImageAlpha());
+            copy.setColorFilter(source.getColorFilter());
+            if (android.os.Build.VERSION.SDK_INT >= 21) {
+                copy.setImageTintList(source.getImageTintList());
+            }
+            Drawable bg = source.getBackground();
+            if (bg != null && bg.getConstantState() != null) {
+                copy.setBackground(bg.getConstantState().newDrawable(source.getResources()).mutate());
+            }
+            copy.setPadding(source.getPaddingLeft(), source.getPaddingTop(),
+                    source.getPaddingRight(), source.getPaddingBottom());
+            copy.setClipToOutline(source.getClipToOutline());
+            copy.setContentDescription(source.getContentDescription());
+            copy.setVisibility(View.VISIBLE);
+            return copy;
+        } catch (ReflectiveOperationException | RuntimeException e) {
             return null;
         }
     }

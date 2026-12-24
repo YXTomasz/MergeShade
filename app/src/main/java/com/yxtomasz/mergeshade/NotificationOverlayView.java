@@ -975,7 +975,16 @@ public final class NotificationOverlayView extends FrameLayout {
     /** Called before the initial refresh when attaching to the control-center host. */
     void setExperimentalStack(boolean enabled) {
         if (!enabled || experimentalStack != null) return;
-        experimentalStack = new NotificationStackHostPort(getContext(), listener::onClick,
+        experimentalStack = new NotificationStackHostPort(getContext(),
+                new NotificationStackHostPort.Actions() {
+                    @Override public void open(DataStore.Item item) {
+                        listener.onClick(item);
+                    }
+                    @Override public void dismiss(DataStore.Item item, boolean wholeGroup) {
+                        if (wholeGroup) listener.onDismissPackage(item.pkg);
+                        else listener.onDismiss(item);
+                    }
+                },
                 new NotificationStackHostPort.MediaCards() {
                     @Override public View create(DataStore.Item item) {
                         View card = createRow(item, false);

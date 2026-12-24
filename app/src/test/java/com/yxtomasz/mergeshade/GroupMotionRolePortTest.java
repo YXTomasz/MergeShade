@@ -32,6 +32,18 @@ public class GroupMotionRolePortTest {
                 "c1333fa4", "407827fb", "c038ea14");
     }
 
+    @Test public void overLimitChildRowAlphaUsesCompanionCurvesInBothDirections() {
+        // round73 INTERP: total=5, row outer alpha (role=child, list=EX/CO).
+        expect(true, GroupMotionRolePort.Scope.CHILD_ROW, A, 3, 5,
+                "c11e5615", "405b3467", "c038ea0f");
+        expect(true, GroupMotionRolePort.Scope.CHILD_ROW, A, 4, 5,
+                "c0f328c5", "3ffe36bc", "c074de27");
+        expect(false, GroupMotionRolePort.Scope.CHILD_ROW, A, 3, 5,
+                "c16d8120", "40a4674c", "c038ea11");
+        expect(false, GroupMotionRolePort.Scope.CHILD_ROW, A, 4, 5,
+                "c19a90fd", "4101594c", "c018f460");
+    }
+
     @Test public void backgroundAndContentKeepSeparateRolesButShareIndexedCompanionCurves() {
         for (GroupMotionRolePort.Scope scope : new GroupMotionRolePort.Scope[]{
                 GroupMotionRolePort.Scope.CHILD_BACKGROUND,
