@@ -1,10 +1,14 @@
 package com.yxtomasz.mergeshade;
 
 import android.content.Context;
+import android.graphics.Outline;
 import android.graphics.drawable.Drawable;
 import android.graphics.drawable.GradientDrawable;
 import android.util.Log;
 import android.view.View;
+import android.view.ViewOutlineProvider;
+import android.widget.ImageView;
+import android.widget.TextView;
 
 import java.lang.reflect.Method;
 import java.util.WeakHashMap;
@@ -30,6 +34,8 @@ final class MiGlassCardPort {
     private static final WeakHashMap<View, Boolean> FIXED_ACTIVE = new WeakHashMap<>();
     private static final WeakHashMap<View, Drawable> FIXED_ORIGINAL = new WeakHashMap<>();
     private static final WeakHashMap<View, int[]> FIXED_LAST_SDF = new WeakHashMap<>();
+    private static final WeakHashMap<View, Boolean> MODAL_MENU_ACTIVE = new WeakHashMap<>();
+    private static final WeakHashMap<View, Boolean> MODAL_DIALOG_ACTIVE = new WeakHashMap<>();
     /** Exact GroupCollapseButtonGlassEffect.apply() array from SystemUI. */
     private static final float[] COLLAPSE_GLASS_PARAMS = new float[]{
             0.67f, 0.16f, 0.09f, 0f, 0.24f, 1.4f, -0.02f, 0.3f,
@@ -471,6 +477,117 @@ final class MiGlassCardPort {
             Log.i(TAG, "MiGlass collapse-button SDF w=" + width + " h=" + height);
         } catch (Throwable t) {
             Log.w(TAG, "MiGlass collapse-button SDF update unavailable", t);
+        }
+    }
+
+    /** Port of ModalMenuGlassEffect + ModalMenuBlurEffect for a modal menu chip icon. */
+    static boolean applyToModalMenuItem(ImageView icon) {
+        if (icon == null || MODAL_MENU_ACTIVE.containsKey(icon)) return icon != null;
+        Context context = icon.getContext();
+        try {
+            ClassLoader loader = sysuiLoader != null ? sysuiLoader
+                    : MergeShadeModule.systemUiLoader();
+            if (loader == null) loader = context.getClassLoader();
+            Class<?> glass = Class.forName("com.miui.systemui.util.MiGlassCompat", false, loader);
+            rememberSystemUiLoader(loader);
+            int bgId = resourceId(context, "miui_notification_menu_ic_bg_inactive_transparent",
+                    "drawable", 0x7f0813ff);
+            icon.setBackgroundResource(bgId);
+            icon.setClipToOutline(true);
+            icon.setOutlineProvider(new ViewOutlineProvider() {
+                @Override public void getOutline(View view, Outline outline) {
+                    int min = Math.min(view.getWidth(), view.getHeight());
+                    if (min > 0) outline.setOval(0, 0, min, min);
+                }
+            });
+            invokeStatic(glass, "setMiViewMaterialTypeCompat",
+                    new Class<?>[]{int.class, View.class}, 0, icon);
+            Class<?> blur = Class.forName("com.miui.systemui.util.MiBlurCompat", false, loader);
+            boolean blurOpened = Boolean.TRUE.equals(blur.getMethod(
+                    "getBackgroundBlurOpened", Context.class).invoke(null, context));
+            if (blurOpened) {
+                invokeStatic(blur, "setMiViewBlurModeCompat",
+                        new Class<?>[]{int.class, View.class}, 1, icon);
+                invokeStatic(blur, "clearMiBackgroundBlendColorCompat",
+                        new Class<?>[]{View.class}, icon);
+                int color1 = context.getColor(resourceId(context,
+                        "modal_dialog_button_light_color_1", "color", 0x7f060b62));
+                int color2 = context.getColor(resourceId(context,
+                        "modal_dialog_button_light_color_2", "color", 0x7f060b63));
+                int mode1 = context.getResources().getInteger(resourceId(context,
+                        "modal_dialog_button_mode_1", "integer", 0x7f0c00f4));
+                int mode2 = context.getResources().getInteger(resourceId(context,
+                        "modal_dialog_button_mode_2", "integer", 0x7f0c00f5));
+                Method setBlend = blur.getMethod("setMiBackgroundBlendColors$default",
+                        View.class, int[].class);
+                setBlend.invoke(null, icon, new int[]{color1, mode1, color2, mode2});
+            }
+            invokeStatic(glass, "setMiGlassCompat",
+                    new Class<?>[]{View.class, float[].class}, icon, COLLAPSE_GLASS_PARAMS);
+            invokeStatic(glass, "setMiViewMaterialTypeCompat",
+                    new Class<?>[]{int.class, View.class}, 1, icon);
+            MODAL_MENU_ACTIVE.put(icon, Boolean.TRUE);
+            Log.i(TAG, "MiGlass modal menu chip apply: width=" + icon.getWidth()
+                    + " height=" + icon.getHeight() + " blur=" + blurOpened);
+            return true;
+        } catch (Throwable t) {
+            Log.w(TAG, "MiGlass modal menu chip apply unavailable", t);
+            return false;
+        }
+    }
+
+    /** Port of ModalDialogGlassEffect for the modal's secondary confirm dialog. */
+    static boolean applyToModalDialog(View dialog) {
+        if (dialog == null || MODAL_DIALOG_ACTIVE.containsKey(dialog)) return dialog != null;
+        Context context = dialog.getContext();
+        Drawable originalBackground = dialog.getBackground();
+        int confirmId = resourceId(context, "modal_dialog_positive_button",
+                "id", 0x7f0b07ad);
+        TextView positive = dialog.findViewById(confirmId);
+        Drawable originalPositive = positive == null ? null : positive.getBackground();
+        try {
+            ClassLoader loader = sysuiLoader != null ? sysuiLoader
+                    : MergeShadeModule.systemUiLoader();
+            if (loader == null) loader = context.getClassLoader();
+            Class<?> glass = Class.forName("com.miui.systemui.util.MiGlassCompat", false, loader);
+            rememberSystemUiLoader(loader);
+            int blur = context.getResources().getDimensionPixelSize(resourceId(context,
+                    "modal_glass_blur_max_radius", "dimen", 0x7f071340));
+            dialog.setBackground(null);
+            int color1 = context.getColor(resourceId(context,
+                    "notification_element_blend_shade_color_1", "color", 0x7f060bc6));
+            int color2 = context.getColor(resourceId(context,
+                    "notification_element_blend_shade_color_2", "color", 0x7f060bc7));
+            int mode1 = context.getResources().getInteger(resourceId(context,
+                    "notification_element_blend_shade_mode_1", "integer", 0x7f0c011c));
+            int mode2 = context.getResources().getInteger(resourceId(context,
+                    "notification_element_blend_shade_mode_2", "integer", 0x7f0c011d));
+            Class<?> util = Class.forName(
+                    "com.android.systemui.statusbar.notification.utils.NotificationUtil",
+                    false, loader);
+            Method blend = util.getMethod("applyElementViewBlend", Context.class, View.class,
+                    boolean.class, int.class, int.class, int.class, int.class, boolean.class);
+            blend.invoke(null, context, dialog, false, color1, mode1, color2, mode2, false);
+            if (positive != null) {
+                int confirmBg = resourceId(context, "modal_dialog_confirm_btn_bg",
+                        "drawable", 0x7f0817df);
+                positive.setBackground(context.getDrawable(confirmBg));
+            }
+            invokeStatic(glass, "setMiGlassBlurRadius",
+                    new Class<?>[]{View.class, int.class, int.class}, dialog, blur, blur);
+            invokeStatic(glass, "setMiViewMaterialTypeCompat",
+                    new Class<?>[]{int.class, View.class}, 1, dialog);
+            invokeStatic(glass, "setMiGlassCompat",
+                    new Class<?>[]{View.class, float[].class}, dialog, COLLAPSE_GLASS_PARAMS);
+            MODAL_DIALOG_ACTIVE.put(dialog, Boolean.TRUE);
+            Log.i(TAG, "MiGlass modal dialog apply: blurRadius=" + blur);
+            return true;
+        } catch (Throwable t) {
+            MODAL_DIALOG_ACTIVE.remove(dialog);
+            dialog.setBackground(originalBackground);
+            if (positive != null) positive.setBackground(originalPositive);
+            Log.w(TAG, "MiGlass modal dialog apply unavailable", t);
+            return false;
         }
     }
 

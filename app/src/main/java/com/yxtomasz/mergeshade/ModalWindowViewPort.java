@@ -378,6 +378,7 @@ final class ModalWindowViewPort {
             if (bgId != 0) icon.setBackgroundResource(bgId);
             if (iconRes != 0) icon.setImageResource(iconRes);
             if (title != null) icon.setContentDescription(title.getText());
+            MiGlassCardPort.applyToModalMenuItem(icon);
             icon.setOnClickListener(v -> dispatchNativeMenuClick(kind));
         }
         return item;
@@ -725,10 +726,13 @@ final class ModalWindowViewPort {
             }
             FrameLayout.LayoutParams dialogContainerLp = new FrameLayout.LayoutParams(
                     dialogWidth, ViewGroup.LayoutParams.MATCH_PARENT);
-            dialogContainerLp.gravity = Gravity.TOP | Gravity.START;
-            dialogContainerLp.leftMargin = dialogLeft;
-            mLayer.addView(container, dialogContainerLp);
-            mDialogContainer = container;
+        dialogContainerLp.gravity = Gravity.TOP | Gravity.START;
+        dialogContainerLp.leftMargin = dialogLeft;
+        mLayer.addView(container, dialogContainerLp);
+        if (!MiGlassCardPort.applyToModalDialog(dialog)) {
+            dialog.setBackground(modalCardDialogBackground(dialogCtx));
+        }
+        mDialogContainer = container;
             mDialogView = dialog;
             mDialogClosing = false;
             if (mMenuContainer != null) mMenuContainer.setVisibility(View.INVISIBLE);
