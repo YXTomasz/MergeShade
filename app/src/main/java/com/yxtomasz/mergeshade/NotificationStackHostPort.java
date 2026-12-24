@@ -349,6 +349,22 @@ interface MediaCards {
         for (StackEntryModel child : entry.children) countTree(child, totals);
     }
 
+    /** Reopen state: every expanded group returns to its initial collapsed state. */
+    int collapseGroupsForReopen() {
+        int collapsed = 0;
+        for (StackNodePort node : nodes) {
+            if (!(node.view instanceof TreeRow)) continue;
+            TreeRow row = (TreeRow) node.view;
+            if (row.group && row.expanded) {
+                // Use the existing collapse transition path so the native group
+                // background, header layers and child heights settle correctly.
+                row.onGroupHeaderClick();
+                collapsed++;
+            }
+        }
+        return collapsed;
+    }
+
     View firstRow() {
         for (StackNodePort node : nodes) if (!node.isSection()) return node.view;
         return null;

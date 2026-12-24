@@ -897,6 +897,19 @@ public final class NotificationOverlayView extends FrameLayout {
         setTranslationX(-dpF(56));
         setTranslationY(-dpF(36));
         setVisibility(INVISIBLE);
+        resetStackForReopen();
+    }
+
+    /** Leaving or reloading the shade starts from the top with all notification groups collapsed. */
+    private void resetStackForReopen() {
+        int collapsed = experimentalStack != null
+                ? experimentalStack.collapseGroupsForReopen() : 0;
+        int oldScroll = scrollView == null ? 0 : scrollView.getScrollY();
+        if (scrollView != null) scrollView.resetToTop();
+        syncHeaderWithTopOverscroll();
+        refreshTopClipRequest();
+        Log.i(MergeShadeModule.TAG, "stack reopen reset: collapsedGroups=" + collapsed
+                + " oldScroll=" + oldScroll);
     }
 
     /** 触发一次展开动画：从左上角放大、浮起、淡入到位。 */
@@ -922,6 +935,7 @@ public final class NotificationOverlayView extends FrameLayout {
 
     /** 触发一次收起动画：往左上角缩小、淡出至不可见。 */
     void animatePanelOut() {
+        resetStackForReopen();
         animate().cancel();
         stopMediaTicker();
         setHostImeAllowed(false);

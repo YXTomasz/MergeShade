@@ -342,6 +342,15 @@ final class BounceScrollView extends ScrollView {
         springBack(velocityY);
     }
 
+    /** Leave/reload reset: stop fling/spring, clear overscroll, and return to scrollY 0. */
+    void resetToTop() {
+        cancelAnim();
+        scStop();
+        resetOver();
+        if (contentTranslationY() != 0f) setContentTranslationY(0f);
+        if (getScrollY() != 0) scrollTo(0, 0);
+    }
+
     /** 是否处于"正在跟手越界"状态（非回弹动画）。 */
     boolean isOverscrollDragging() {
         return overTop || overBottom;
