@@ -26,6 +26,9 @@ final class MinimalMediaContentView extends LinearLayout {
         setClipChildren(false);
         setClipToPadding(false);
         setPadding(dp(14), dp(8), dp(18), dp(8));
+        // Match the shortest normal/progress notification card (~188px on
+        // this window) instead of the old compact minimal-only height.
+        setMinimumHeight(dp(73));
         setBackground(null);
         setClickable(false);
         setFocusable(false);
