@@ -941,3 +941,11 @@ P1 本轮部署：Gradle assembleDebug 成功，ADB install -r Success，SystemU
   - header 空隙带（无子 click 消费、走 `TreeRow.onTouchEvent` 的 `groupPressArmed` 分支）也补 MOVE 超 slop 的方向判定：纵向执行同样 handoff，横向恢复原有 `swipeDragging` 横滑逻辑并请求父级不拦截。
 - 真机验证：原尺寸 `2136x3200`、内容不足一屏（range=0）下，用户确认展开组子卡片内起手上下拖“有越界拉伸，正常”；临时 `wm size 1200x3200` 使内容超过一屏后，用户确认滚动、越界拉伸和其他触摸“全部正常”；随后已恢复 `wm size` 为 `2136x3200`。`:app:testDebugUnitTest`、`:app:assembleDebug` 通过。
 - 结构边界：这只是把新 TreeRow 接回已有的本地 BounceScrollView self-managed overscroll，是用户要求的最小修复；尚未搬原生 `NotificationStackScrollLayout`/`TouchHandler`/`NotificationSwipeHelper` 的完整 gesture ownership 与 `customOverScrollBy`，不能称为完整原生触控结构复刻。
+
+### 第98轮：最简媒体通知自定义按钮图标缺失/尺寸异常
+
+- 用户反馈最简媒体通知的按钮图标异常：网易云喜欢/歌词有图标，`pr`/`to` 成了文字；B 站 `li`/`cl` 成了文字（此前正常）。日志确认 `item.actions` 的 `Notification.Action.icon` 是 `TYPE_RESOURCE`，但 `Icon` 的 `resPackage` 为空：`Icon(typ=RESOURCE pkg= id=0x7f081e4a)`。`loadMediaActionIcon` 只在 resPackage 非空时 `loadDrawable`，失败后只按 `actionTitle` 查 `PlaybackState.CustomAction` 的 `mediaCustomActionIcons` map；网易云只登记了 like/lyric，`pre/toggle` 与 B 站 like/close 不在 map，所以回退为文字。
+- 修复一（图标来源）：`loadMediaActionIcon` 的优先级改为 **Notification.Action 自己的资源**（resPackage 非空可直接 loadDrawable；resPackage 为空时用 `item.pkg` 的 `Resources.getDrawable(action.icon.getResId())`，复用 `loadMediaActionIconById`）→ PlaybackState custom-action map 兜底 → 文字。日志中网易云 `note_btn_pre/note_btn_play_ms` 等与 B 站 `ic_notification_action_*` 图标成功加载，无 icon unavailable。
+- 修复二（尺寸）：全部改用 Notification.Action 资源后网易云四个图标（源 intrinsic 46px）在旧 40dp 布局里被放大到110px，用户确认四个都异常大。截图量得旧规则下 map 图标可见约40–48px，40dp 会放大到84–88px；改为可见图像尺寸 `min(dp(40), max(intrinsicWidth, intrinsicHeight))`（无 intrinsic 时仍40dp），48dp 触摸容器不变。即尊重源图标自身密度/留白，只把40dp作上限；网易云 46px 图标回到原心形可见大小，B 站77px按自身 intrinsic 尺寸。
+- 真机验证：用户确认网易云四个图标大小自然一致，B站正常，点击也正常。`:app:testDebugUnitTest`、`:app:assembleDebug` 通过，最终 PID `13196`；临时 intrinsic 日志已删除。
+- 说明：根因来自 `fb5f34e` 引入“最简媒体按钮 + mediaCustomActionIcons 兜底”时对空 resPackage 的 Notification.Action icon 没有解析方案（更早版本直接 `ai.icon.loadDrawable(ctx)`，那时部分通知可能仍有 resPackage）；不是最近组触摸/裁剪提交引入。此修复不切换到完整原生媒体控件移植，仍是本地最简媒体控件的资源加载与尺寸修正。

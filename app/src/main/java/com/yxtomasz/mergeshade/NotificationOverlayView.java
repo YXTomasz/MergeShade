@@ -4358,9 +4358,9 @@ public final class NotificationOverlayView extends FrameLayout {
 
     /**
      * 自定义操作图标优先级：Notification.Action 的完整 Icon（若系统保留了包名）→
-     * MediaSession PlaybackState.CustomAction 的图标资源 id → 无图标时文字首字。
-     * 监听服务拿到的 Notification.Action.icon 只有资源 id、包名是空串，不能直接 loadDrawable；
-     * PlaybackState.CustomAction 的图标 id 属于媒体 APP 自己，可用 getResourcesForApplication 加载。
+    * 优先用 Notification.Action 自己的图标资源；监听服务拿到的 Action.icon 常常只有资源 id、
+    * 包名为空，不能直接 loadDrawable，因此再用 item.pkg 的 Resources 解析。
+    * PlaybackState.CustomAction 的图标资源只作兜底，不作为首选（两套资源的留白尺寸不同）。
      */
     private Drawable loadMediaActionIcon(DataStore.Item item, DataStore.Item.ActionInfo action, int tint) {
         Drawable d = null;
@@ -4370,6 +4370,15 @@ public final class NotificationOverlayView extends FrameLayout {
                 if (pkg != null && !pkg.isEmpty()) d = action.icon.loadDrawable(getContext());
             } catch (Throwable ignored) {
             }
+        }
+        // Notification.Action icons from the listener often have TYPE_RESOURCE
+        // with an empty resPackage. Their numeric ID still belongs to the
+        // posting app, so resolve it with that app's Resources.
+        if (d == null && item != null && action != null && item.pkg != null
+                && action.icon != null
+                && action.icon.getType() == android.graphics.drawable.Icon.TYPE_RESOURCE) {
+            int resId = action.icon.getResId();
+            if (resId != 0) d = loadMediaActionIconById(item, resId, 0xFFFFFFFF);
         }
         if (d == null && item != null && action != null && item.mediaCustomActionIcons != null) {
             Integer resId = item.mediaCustomActionIcons.get(actionTitle(action));
@@ -4918,8 +4927,13 @@ public final class NotificationOverlayView extends FrameLayout {
             ImageView iv = new ImageView(getContext());
             iv.setImageDrawable(d);
             iv.setScaleType(ImageView.ScaleType.FIT_CENTER);
-            // 可见图标从 20dp 放大一倍到 40dp；容器 48dp 保留舒适的点击区域。
-            FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(dp(40), dp(40));
+            // Respect the app's intrinsic icon density; 40dp is an upper
+            // bound, not a size that should enlarge a 46px icon by 2.4x.
+            int intrinsic = Math.max(d.getIntrinsicWidth(), d.getIntrinsicHeight());
+            int iconSize = intrinsic > 0 ? Math.min(dp(40), intrinsic) : dp(40);
+            // The touch container stays 48dp; the visible icon keeps its
+            // intrinsic size when smaller.
+            FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(iconSize, iconSize);
             lp.gravity = Gravity.CENTER;
             btn.addView(iv, lp);
         } else {
