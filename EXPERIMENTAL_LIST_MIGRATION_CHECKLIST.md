@@ -35,15 +35,34 @@
 
 ## 阶段 3：其它旧列表行工厂迁入实验列表
 
-- [ ] 把目前实验列表仍通过 `MediaCards.create`/旧 `createRow` 回调的行类型（其它媒体样式、BigPicture、回复/富样式等）逐一迁入 TreeRow 新卡片正文。
-- [ ] 消除 `SpecialRow` 对新媒体/自定义行的长期依赖；旧 `RowTouch` 在新列表路径中失效/移除。
+- [ ] 把目前实验列表仍通过 `MediaCards.create`/旧 `createRow` 回调的行类型（BigPicture、回复/富样式等）逐一迁入 TreeRow 新卡片正文。
+- [ ] 旧 `RowTouch` 在新列表路径中失效/移除。
 - [ ] 每种类型区分“原生已搬、近似、未搬”，不得以“看起来相似”代替完整结构复刻。
+
+### 当前仍需要 `SpecialRow` 的节点（2026-12-25 代码核对）
+
+- [ ] **分区标题 `section`**：`entry.special != null` 且可见的 `SectionHeaderNodeControllerImpl`；`SpecialRow` 用自绘 `sectionLabel` 显示 `entry.special.text`。这是目前唯一会被 `SpecialRow.bind` 接受的 special kind。
+- [ ] **媒体样式 = 小米原生 `MEDIA_STYLE_MIUI`（0）**：`module-media` 走 `mediaCards.create` 的旧自绘全媒体卡。
+- [ ] **媒体样式 = 安卓原生 `MEDIA_STYLE_ANDROID`（1）**：同上。
+- [ ] **媒体样式 = 无元素 `MEDIA_STYLE_NONE`（3）**：同上。
+- [ ] **媒体样式 = 系统模板 `MEDIA_STYLE_TEMPLATE`（4）**：同上。
+- [x] **媒体样式 = 最简 `MEDIA_STYLE_MINIMAL`（2）**：已迁入 TreeRow（不再使用 `SpecialRow`）。
+
+说明：`onboarding` / `unsupported` 的 special 快照固定 `visible=false`，当前不会进入列表，不需要为它们保留 `SpecialRow`。`mediaCards == null` 的回退分支只是极端代码状态，不是正常 UI 场景。
 
 ## 阶段 4：删除旧列表路径
 
 - [ ] 删除旧列表 `listContainer` 行构建、`rebuildWithEnter`/旧触摸状态机、`MediaCards` 兼容接口、`experimental_stack` 兼容开关等已无入口代码。
 - [ ] 更新迁移文档、README/设置文案（如仍提到旧列表）。
 - [ ] 全量单测 + 构建 + 真机触摸回归后提交。
+
+## 阶段 5（最终）：取出 `SpecialRow`
+
+- [ ] 将可见 `section` 分区标题从 `SpecialRow` 的临时 `sectionLabel` 迁到专用行或原生 `SectionHeaderNodeController` 的视图绑定，不再由 `SpecialRow` 承载。
+- [ ] 将小米原生 / 安卓原生 / 无元素 / 系统模板四种媒体样式逐一迁入 TreeRow 新卡片正文，并分别真机验证。
+- [ ] 删除 `submitTree` 中的 `SpecialRow` 选择与类型切换分支（`wantTreeRow` / `moduleMediaNewCard` / `instanceof SpecialRow` 的 release/remove 路径）。
+- [ ] 删除 `SpecialRow` 类及其 `mediaCard` / `boundMedia` / `boundStyle` / `sectionLabel` 字段与 `bind` / `release` 实现。
+- [ ] 确认 `SpecialRow` 引用清零：全仓搜索无残留，`MediaCards` 只保留新卡片正文接口；构建、单测、真机回归通过后提交。
 
 ## 验收清单（每阶段）
 
