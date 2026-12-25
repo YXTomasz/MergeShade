@@ -6056,19 +6056,21 @@ public final class NotificationOverlayView extends FrameLayout {
                 } catch (Throwable t) {
                     Log.w(MergeShadeModule.TAG, "deferred startEnterModalAnimation failed", t);
                 }
+                // 首帧绘制完成后再隐藏列表源行：host.post 在当前 traversal/draw 之后执行。
+                // 不能在 OnPreDraw 前用 postOnAnimation —— 动画回调先于 traversal，会提前隐藏，
+                // 让列表卡消失与模态卡首次可见之间出现一帧空档。源行先与模态副本在相同
+                // pressedScale 下重叠这一帧，随后才隐藏并把源行 scale 恢复为 1。
+                host.post(() -> {
+                    if (modalHost != host || managedSourceRow != sourceRow) return;
+                    sourceRow.setVisibility(View.INVISIBLE);
+                    sourceRow.setScaleX(1f);
+                    sourceRow.setScaleY(1f);
+                });
                 return true;
             }
         });
         animateModalHostScrim(true, false);
         updateModalHostGeometry();
-        // WindowManager.addView 后新窗口的 Surface 至少需要一帧才 show/首绘。源行在这之前保持
-        // 可见（长按后的 pressedScale 状态），等独立窗口已经画过之后才隐藏；否则会闪出空白帧。
-        host.postOnAnimation(() -> {
-            if (modalHost != host || managedSourceRow != sourceRow) return;
-            sourceRow.setVisibility(View.INVISIBLE);
-            sourceRow.setScaleX(1f);
-            sourceRow.setScaleY(1f);
-        });
         if (autoKeyboard) {
             final View replyWrap = modalReplyAction != null
                     ? modalReplyAction.wrap
