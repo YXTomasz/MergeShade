@@ -90,6 +90,84 @@
 - [ ] 删除 `SpecialRow` 类及其 `mediaCard` / `boundMedia` / `boundStyle` / `sectionLabel` 字段与 `bind` / `release` 实现。
 - [ ] 确认 `SpecialRow` 引用清零：全仓搜索无残留，`MediaCards` 只保留新卡片正文接口；构建、单测、真机回归通过后提交。
 
+## 阶段 6：我们列表会触发但尚未移植的触摸 / 动画
+
+范围：只列我们这个通知列表实际会触发的触摸、动画；不把 HUN、Shelf、锁屏等无关部分算进来。
+
+### 6.1 AnimationEvent / StackStateAnimator 仍只是最小子集
+
+当前 host 只会生成：
+
+- [ ] 已接：`REMOVE`
+- [ ] 已接：`REMOVE_SWIPED_OUT`
+- [ ] 已接：`HIDE_SENSITIVE`
+- [ ] 已接：`VIEW_RESIZE`
+
+还没接的原生事件 / 触发分支：
+
+- [ ] 新通知出现的 `ADD` 动画。
+- [ ] 更新通知引起的位置 / 高度 / 内容变化动画（`CHANGE_POSITION` 等）。
+- [ ] 清除全部通知的原生 Clear All 动画。
+- [ ] `GROUP_EXPANSION_CHANGED` 事件：目前组展开/收起走单独的本地 `StackMotionPort` 路径。
+- [ ] `TOP_PADDING_CHANGED`（顶部 inset 变化）。
+- [ ] `ACTIVATED_CHILD`、`DIM`、`GO_TO_FULL_SHADE`。
+- [ ] 完整的 `AnimationEvent` 队列、filter 合并、delay 计算和原生调用顺序。
+- [ ] 横滑删除后的退场仍是本地 `ValueAnimator`：没搬原生 `performRemoveAnimation` / transient view 机制；退场曲线是 `FAST_OUT_SLOW_IN` 的本地等价，不是原生完整动画链。
+
+### 6.2 组展开/收起还有未搬的内部变换
+
+已修复并真机确认：
+
+- [x] 子卡玻璃背景的 super scale。
+- [x] 组展开/收起时子卡背景与 content 同步缩放。
+- [x] 组收起导致不可滚动时的同轮回顶。
+
+还没有完全搬的：
+
+- [ ] 预览 → full content 的 TransformState / ViewTransformationHelper 变换：目前 `GroupPreviewMotionPort` 还是本地逐帧改 alpha、translation；原生会话通知的 title `NotificationTopLineView.TextView ↔ HybridConversationNotificationView.title` 的 `TransformState.transformViewFrom/To` 还没接；当前会话 title 只是按实测位移 44px 的近似。
+- [ ] 组根背景的完整 stacking 动画：现在用实测的 groupElement/group-default 曲线拟合 height/translation；未完整搬 `NotificationStackingInfoCalculator` 及各 stacking 分支；不同组大小、尾部数量/位置的处理仍不能说逐值原生。
+- [ ] 组折叠态和收起态重叠阴影：之前用户反馈的“旧子卡边界透到下一张独立通知”仍未解决（曾暂搁置）。
+- [ ] GroupHeader、组 APP 图标之外的组内元素：组数量角标等没有完整迁；组头一些颜色/布局仍是本地组合，不是完整原生 wrapper。
+
+### 6.3 触摸手势归属还没完全原生
+
+目前是：
+
+- [ ] `TreeRow` 本地处理按压缩放、长按、横滑删除；
+- [ ] `BounceScrollView` 本地处理滚动 / fling / overscroll；
+- [ ] 最近补的越界拉伸、最小纵向手势转交也是本地实现。
+
+还没有搬的：
+
+- [ ] `NotificationStackScrollLayout` 的完整 `TouchHandler`。
+- [ ] `NotificationSwipeHelper` 的完整拖拽判定 / 取消 / 速度计算。
+- [ ] 原生 `customOverScrollBy` 的完整手势状态机。
+- [ ] 原生触摸 ownership、取消链和滚动/拖拽/组展开之间的完整仲裁。
+
+以上边界目前只能算“本地近似已覆盖”，不是完整原生：
+
+- [ ] 多指触摸。
+- [ ] 动画中途反向 / 连续点击。
+- [ ] 拖动中途变成滚动或删除。
+- [ ] fling 中途组收起 / 展开。
+- [ ] 滚动中删除、补位与 clamp 的并发。
+- [ ] 长按 / 按压缩放和组动画衔接的其它分支。
+
+### 6.4 其它列表会触发的交互
+
+- [ ] RemoteViews 通知：布局显示和原生外边距已验证，但按钮 PendingIntent、长按、横滑、删除、更新都还没真机验证；完整 `MiuiNotificationCustomViewWrapper` 也没搬。
+- [ ] 其它媒体样式：小米原生、安卓原生、无元素、系统模板四种媒体仍是旧 `SpecialRow/MediaCards.create`；只有最简媒体迁入 TreeRow。媒体图标变化、删除释放、样式切换重建还未单独验证。
+- [ ] “不重要通知”：当前是临时并回主列表，不是原生 Fold 页面；原生聚合入口 / `showingFold` 页面未实现，这部分不属于触摸动画，但会影响列表行为。
+- [ ] QuickSettings 的 notification bounds 360ms 裁剪动画：尚未搬；我们左侧列表没有 QS 部分，所以之前没有做，但它不属于 NSSL 行动画本身。
+
+### 阶段 6 优先级建议
+
+1. [ ] 组预览 → 展开的 TransformState 内容变换（视觉差异最直接）。
+2. [ ] 新通知 ADD、通知更新、Clear All 的 AnimationEvent 动画。
+3. [ ] 完整 TouchHandler / SwipeHelper / customOverScrollBy 的手势归属。
+4. [ ] 组 stacking / 收起叠影。
+5. [ ] RemoteViews 完整交互验证、四种媒体样式迁入。
+
 ## 验收清单（每阶段）
 
 - [ ] `:app:testDebugUnitTest`、`:app:assembleDebug` 通过。
