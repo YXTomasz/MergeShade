@@ -55,7 +55,8 @@
 ### 组收起时内容高度变化夹紧滚动（2026-12-25 真机确认）
 
 - [x] 按原生 `onChildHeightChanged → updateContentHeight → clampScrollPosition → setOwnScrollY → 同一轮 StackStateAnimator` 的时序，在 `NotificationStackHostPort.onMeasure` 首次算完目标 `ambient.contentHeight` 后调用 `BounceScrollView.scrollRangeForContentHeight()`：若 `scrollY > 新 range`，同步 `scrollTo(range)`（此场景为 0），随后重新 `readViewport()` 并重算 `resetViewStates / calculateTargetClipping`。
-- [x] 关键坐标修正：我们的 `viewState.yTranslation` 是内容绝对坐标（外层 ScrollView 负责减 scroll），必须把 `motion.from` 全部 `yTranslation` 平移 `newScroll - oldScroll`，动画首帧才保持旧屏幕位置；否则 scrollY 夹到 0 会瞬间跳顶。用户实测首版确认“瞬间回顶”，补上 from 平移后确认“平滑同步”。
+- [x] 关键坐标修正：顶层行的 `viewState.yTranslation` 是内容绝对坐标（外层 ScrollView 负责减 scroll），必须把顶层 `motion.from` 的 `yTranslation` 平移 `newScroll - oldScroll`，动画首帧才保持旧屏幕位置；否则 scrollY 夹到 0 会瞬间跳顶。用户实测首版确认“瞬间回顶”，补上 from 平移后确认“平滑同步”。
+- [x] 组内坐标修正：`NotificationChildrenContainerPort` 的子卡片 yTranslation 是相对组容器的坐标，不能吃滚动补偿；只平移顶层 `nodes` 的 from state。否则组内子卡片会在动画开始时瞬间上跳（组外正常）。用户复测确认跳动消失、回顶仍平滑。
 - [x] 未改原生 NSSL 继承/字段、未引入父类冲突；未搬 QuickSettings 的 `mAnimateNextNotificationBounds` 360ms 裁剪 bounds 动画（本列表无 QS 部分）。
 
 ### 清理原生通知中心的动画追踪（2026-12-25）

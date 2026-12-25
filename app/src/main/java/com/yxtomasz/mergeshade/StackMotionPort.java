@@ -66,11 +66,10 @@ final class StackMotionPort {
      * transition, shift the captured from-states by the scroll delta so the
      * first animated frame stays at the previous screen position.
      */
-    void shiftFromY(float deltaY) {
+    void shiftFromY(View view, float deltaY) {
         if (deltaY == 0f) return;
-        for (ExpandableViewStatePort state : from.values()) {
-            state.yTranslation += deltaY;
-        }
+        ExpandableViewStatePort state = from.get(view);
+        if (state != null) state.yTranslation += deltaY;
     }
 
     /** True only for the group expand/collapse transition, never for gap refill. */

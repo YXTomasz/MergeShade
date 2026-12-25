@@ -458,7 +458,12 @@ interface MediaCards {
         } finally {
             scrollClampInProgress = false;
         }
-        if (motion.isBusy()) motion.shiftFromY(range - oldScroll);
+        if (motion.isBusy()) {
+            // Only top-level rows live in content coordinates; child rows are
+            // relative to their group container and must keep their state.
+            float delta = range - oldScroll;
+            for (StackNodePort node : nodes) motion.shiftFromY(node.view, delta);
+        }
         Log.i(MergeShadeModule.TAG, "scroll clamp on content-height change: scrollY "
                 + oldScroll + " -> " + range + " content=" + contentHeight);
         return true;
