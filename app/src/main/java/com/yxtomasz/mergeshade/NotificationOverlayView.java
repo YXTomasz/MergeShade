@@ -5297,17 +5297,28 @@ public final class NotificationOverlayView extends FrameLayout {
     private void attachModalGlassBackground(ModalNotificationRow row, View sourceRow) {
         try {
             NativeRowStatePort source = NotificationStackHostPort.nativeStateForSourceRow(sourceRow);
-            if (source == null) return;
-            // Clone from the original native background, exactly like an experimental list row:
-            // cloning the already-glassed list clone loses the original gradient/state on re-apply.
-            View wrapped = source.wrapWithNativeBackground(new View(sourceRow.getContext()));
-            if (!(wrapped instanceof NativeRowBackgroundPort)) return;
-            NativeRowBackgroundPort holder = (NativeRowBackgroundPort) wrapped;
+            NativeRowBackgroundPort holder;
+            if (source == null) {
+                // 无 nativeState 的普通通知（如 Fold 回插的百度网盘 RemoteViews）没有原生
+                // 状态可借；列表走 wrapWithFreshBackground 的通用玻璃，模态必须同样补上，
+                // 否则 row 仍保留 createModalCopy 的旧 cardBackground 渐变。
+                View wrapped = NativeRowStatePort.wrapWithFreshBackground(
+                        sourceRow.getContext(), new View(sourceRow.getContext()));
+                if (!(wrapped instanceof NativeRowBackgroundPort)) return;
+                holder = (NativeRowBackgroundPort) wrapped;
+            } else {
+                // Clone from the original native background, exactly like an experimental list row:
+                // cloning the already-glassed list clone loses the original gradient/state on re-apply.
+                View wrapped = source.wrapWithNativeBackground(new View(sourceRow.getContext()));
+                if (!(wrapped instanceof NativeRowBackgroundPort)) return;
+                holder = (NativeRowBackgroundPort) wrapped;
+                if (holder.background == null) return;
+                // Group children's native source background is GONE while the local
+                // group is expanded; the list path forces it visible for that case.
+                source.syncNativeBackground(holder, true);
+            }
             if (holder.background == null) return;
             View background = holder.background;
-            // Group children's native source background is GONE while the local
-            // group is expanded; the list path forces it visible for that case.
-            source.syncNativeBackground(holder, true);
             if (!MiGlassCardPort.apply(holder)) {
                 Log.w(MergeShadeModule.TAG, "modal glass background apply failed; keeping gradient");
                 return;
@@ -5315,7 +5326,8 @@ public final class NotificationOverlayView extends FrameLayout {
             row.setBackground(null);
             row.setGlassBackground(holder);
             Log.i(MergeShadeModule.TAG, "modal glass background attached class="
-                    + background.getClass().getSimpleName());
+                    + background.getClass().getSimpleName()
+                    + (source == null ? " fresh" : " native"));
         } catch (Throwable t) {
             Log.w(MergeShadeModule.TAG, "modal glass background attach failed; keeping gradient", t);
         }
@@ -5968,7 +5980,9 @@ public final class NotificationOverlayView extends FrameLayout {
 
         // 原生 applyModalContainerBlur + ModalWindowManager.setBlurRatio 的窗口级玻璃环境。
         // 这是独立窗口自己的 backdrop；NotificationShade 被排除，避免二次模糊变暗。
-        if (NotificationStackHostPort.nativeStateForSourceRow(sourceRow) != null) {
+        // 用 row 是否实际装上玻璃（nativeState 或无 nativeState 的 fresh fallback）决定
+        // 是否设置 ModalHost 的窗口 blur/shade；不再只看 nativeState。
+        if (row.hasGlassBackground()) {
             MiGlassCardPort.applyModalWindowBlur(host);
             MiGlassCardPort.addModalWindowShade(host, frameLayer);
             MiGlassCardPort.setModalWindowBlurRatio(frameLayer, 0f, true);

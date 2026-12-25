@@ -106,6 +106,8 @@
 - [x] 长按模态展开衔接：长按任务不再先启动列表卡 `resetPressScale()` 回到 1.0 的回弹，直接让 ModalHost 读取并接管当前按压比例作为起点；修正列表卡缩小过程中闪现一个正常大小副本的问题。用户确认不再闪现、动画正常（PID 31820）。
 - [x] 长按缩小→模态展开首帧衔接：此前在 `enterModalHostMode` 里提前 `host.postOnAnimation` 隐藏源行，但 Choreographer 动画回调先于该帧 traversal/OnPreDraw，源行先消失、模态窗口还未首次绘制，出现一帧空档。改为在 OnPreDraw（已启动模态进场）后用 `host.post` 等首帧绘制完成再隐藏源行；源行与模态副本在相同 pressedScale 下重叠一帧后交接。用户确认已衔接、无空档、无副本闪现（PID 2748）。
 - [x] ModalHost 复用现有 ModalNotificationRow + `attachModalGlassBackground`。补原生窗口玻璃：attach 后设置 pass-window blur/mode 1、`NotificationShade` 排除、MiGlass 半径，并在 enter/exit 动画驱动 blur ratio；用户要求不压暗，全屏 shade 保持透明。用户确认玻璃正常、控制中心保留、没有背景压暗（PID 22578→27234）。
+- [x] 无 `nativeState` 的模态玻璃 fallback：`attachModalGlassBackground` 在 nativeState 为空时改用 `NativeRowStatePort.wrapWithFreshBackground(...)` + `MiGlassCardPort.apply(...)`（与列表 `nativeState == null` 通用玻璃同路），窗口 blur/shade 改为按 `row.hasGlassBackground()` 判断，不再只看 nativeState。百度网盘普通通知重试确认玻璃正常、无崩溃（PID 24530）；日志显示该条实际有 nativeState，走了 native 玻璃，null fallback 是同类通知的防御补齐。
+- [x] 备注：上述重试前一次 SystemUI 被 `ActivityManager` 以 “Too many Binders sent to SYSTEM（6000 Binder proxies）” 为由 signal 9 杀掉（UID 10206 的 Binder proxy 上限；连续多次重启后触发），不是 fresh 玻璃代码异常；系统自动重启后同代码验证正常。
 - [x] 玻璃行的 row background 改由 NotificationBackgroundView 子层承担后，原 morph 渐变遮罩 (`row.getBackground()`) 变 null。补一个位于玻璃之上、内容之下的 morph cover View，随进度从半透明白过渡到不透明日夜纯色并同步圆角；用户确认小窗后期纯色遮罩出现、完整 morph 正常（PID 29087）。
 - [ ] 完成标准尚未达到：首击已修，但 `ownFling`/super `mIsBeingDragged` 双状态、blank tap/短列表右侧滑层级还没统一；本步只算“BounceScrollView 单一纵向 owner 已接管”，不能声称完整 NSSL 垂直核心。
 
