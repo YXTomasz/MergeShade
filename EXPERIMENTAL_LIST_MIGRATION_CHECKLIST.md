@@ -35,7 +35,7 @@
 
 ## 阶段 3：其它旧列表行工厂迁入实验列表
 
-- [x] 把目前实验列表仍通过 `MediaCards.create`/旧 `createRow` 回调的行类型（BigPicture、回复/富样式等）逐一迁入 TreeRow 新卡片正文。BigPicture、RemoteInput 回复已迁；`useNativeTemplateCard` 现在只对剩余媒体旧样式返回 false（属阶段 5）。
+- [x] 把目前实验列表仍通过 `MediaCards.create`/旧 `createRow` 回调的行类型（BigPicture、回复/富样式等）逐一迁入 TreeRow 新卡片正文。BigPicture、RemoteInput 回复已迁；`useNativeTemplateCard` 现在只对剩余媒体旧样式返回 false（属阶段 6）。
   - [x] BigPicture：`useNativeTemplateCard` 不再排除 `bigPicture`；`MiuiClassicTemplateFactory` 的 big 路径新增原生 BigPicture 构造（`miui_notification_template_material_big_picture`，按原生分支顺序处理 progress/title/text/summary/Icon/actions/appIcon/background）。日志 `miui classic bigpicture built pkg=com.yxtomasz.richnotiftest` 已确认走新路径，用户确认列表与模态均正常显示原生大图。
   - [x] RemoteInput 回复：`useNativeTemplateCard` 不再排除 `hasFreeFormReply`，列表与模态正文都改用 native template。回复模态 contracted=`buildContent`、expanded=`buildBigContent` + 现有 `buildReplyRow` 的 `miui_remote_input` 输入框（隐藏模板自身 actions 容器）；继续走 `textGrow`/`ModalWindowViewPort` 展开动画。用户确认列表与模态原生正文、回复输入、列表原生“回复”按钮均正常。
   - [x] 右侧回复按钮：构建 contracted 模板时使用仅用于展示的 Notification 副本，把第一个自由输入回复 Action 写入 `miui.contractedAction`；wrapper 通过同一副本走原生 `showMiuiAction` 的可见性/右边距/时间隐藏逻辑，TreeRow 把 `miui_action` 点击映射到回复模态并自动弹键盘。原通知对象不修改。用户确认卡片右侧出现“回复”，布局正常，点击可进入回复。
@@ -84,13 +84,49 @@
 
 说明：**分区标题已放弃**——`NativeListBridge.mergeSpec` 现在直接忽略 `SectionHeaderNodeControllerImpl`，不再生成 section 节点；`SpecialRow` 的 section/`sectionLabel` 分支也已删除，section 不迁移。`onboarding` / `unsupported` 的 special 快照固定 `visible=false`，当前不会进入列表，不需要为它们保留 `SpecialRow`。`mediaCards == null` 的回退分支只是极端代码状态，不是正常 UI 场景。
 
-## 阶段 4：删除旧列表路径
+## 阶段 4：NSSL 触摸容器迁移（现实路线）
+
+目标：先统一纵向滚动 / 空区域 / 卡片触摸的 ownership 与状态入口，减少多入口状态机；本阶段不是一次搬完 NSSL 全部 17,909 行 smali（274 方法、198 字段）与全部 Shade/QS 依赖。
+
+当前层级与原生差异：
+
+- 原生 `NotificationStackScrollLayout`（NSSL）是纵向滚动、拦截决策和滚动状态的所有者；`NotificationStackScrollLayoutController$TouchHandler` 先处理面板级触摸，`NotificationSwipeHelper` 负责横向滑删，滚动状态进入 `AmbientState → StackScrollAlgorithm → StackStateAnimator`。NSSL 用 `isInScrollableRegion`、`mTouchBeyondStackingBottom`、`mIsBeingDragged` 等区分卡片/空区/滚动，二者仍是同一个 DOWN 入口。
+- 我们目前是 `NotificationOverlayView.dispatchTouchEvent` → `BounceScrollView` → `NotificationStackHostPort` → `TreeRow`：TreeRow `startRowDragHandoff` 合成 ACTION_DOWN 调 `BounceScrollView.handleRowDragDown/Event` 并维护 `rowDragHandoff`，BounceScrollView 另维护 `rowDragActive`/`ownFling`/`contentTranslationY`；空区域走 BounceScrollView 普通入口，`NotificationOverlayView.dispatchTouchEvent` 另有 blank tap 检测。
+- 横向滑删、纵向滚动和动画状态目前分属 TreeRow、BounceScrollView 与 `StackMotionPort`，不是 NSSL 那样的单一状态源。
+
+### 4.1 第一阶段：搬 NSSL 纵向滚动核心
+
+- [ ] 新建 NSSL 风格的滚动容器（或先将 `BounceScrollView` 改造为唯一纵向 owner），完整拥有 `onInterceptTouchEvent` / `onTouchEvent` 入口。
+- [ ] 同一容器维护纵向所需状态：`mIsBeingDragged`、scrollY、active pointer、velocity、overscroll/fling/spring、边界与取消链。
+- [ ] 卡片与空区域都从同一个 DOWN 入口进入，用 hit-test 及等价于 `isInScrollableRegion` / `mTouchBeyondStackingBottom` 的状态区分语义，不再有第二套 blank 手势入口。
+- [ ] 删除 TreeRow 的 `startRowDragHandoff`、`rowDragHandoff`，以及 BounceScrollView 的合成 ACTION_DOWN / `rowDragActive` 转交路径。
+- [ ] 去掉 `ownFling` 与 ScrollView 原生 scroller 并存的双滚动状态；fling 后点击的“停止滚动”语义也由同一状态机决定。
+- [ ] 完成标准：卡片和空区域滑动的入口/状态一致，首次点击不再被动画残留吞掉；本阶段只算“垂直触摸容器已迁移”，不能声称完整 NSSL。
+
+### 4.2 第二阶段：横向滑删 helper
+
+- [ ] 将 TreeRow 本地的横滑阈值、位移、速度判断、取消与回弹迁到与 `NotificationSwipeHelper` 对齐的共享 helper。
+- [ ] TreeRow 只保留点击、长按、按压反馈和滑删检测回调；删除本地一整套 swipe 状态。
+
+### 4.3 第三阶段：状态与动画统一
+
+- [ ] 将 scrollY、velocity、isDragging、overscroll 写入 `StackAmbientStatePort`。
+- [ ] 让 `StackScrollAlgorithmPort` / `StackStateAnimatorPort` 真正消费这些状态，逐步替换 `StackMotionPort` 的事后重算。
+- [ ] 目标：滚动中展开、反向、松手继续 fling、删除补位与裁剪由同一状态链驱动。
+
+### 4.4 第四阶段：完整 NSSL 容器
+
+- [ ] 补齐 `NotificationStackScrollLayoutController$TouchHandler`、`NotificationSwipeHelper`、`ExpandHelper`、完整 `StackScrollAlgorithm`/`StackStateAnimator`/空 shade 等依赖。
+- [ ] 若选择直接复用原生 NSSL 实例，需处理其与现有控制中心窗口、Controller、Panel、组状态的所有权冲突；风险和改造量最高。
+- [ ] 只有完成本阶段，才能称为完整 NSSL 触摸/滚动容器移植。
+
+## 阶段 5：删除旧列表路径
 
 - [ ] 删除旧列表 `listContainer` 行构建、`rebuildWithEnter`/旧触摸状态机、`MediaCards` 兼容接口、`experimental_stack` 兼容开关等已无入口代码。
 - [ ] 更新迁移文档、README/设置文案（如仍提到旧列表）。
 - [ ] 全量单测 + 构建 + 真机触摸回归后提交。
 
-## 阶段 5（最终）：取出 `SpecialRow`
+## 阶段 6（最终）：取出 `SpecialRow`
 
 - [x] 已放弃 section 分区标题：`NativeListBridge` 不再接纳 `SectionHeaderNodeControllerImpl`，`SpecialRow` 的 section/`sectionLabel` 分支已删除；不再迁移。
 - [ ] 将小米原生 / 安卓原生 / 无元素 / 系统模板四种媒体样式逐一迁入 TreeRow 新卡片正文，并分别真机验证。
@@ -98,11 +134,11 @@
 - [ ] 删除 `SpecialRow` 类及其 `mediaCard` / `boundMedia` / `boundStyle` / `sectionLabel` 字段与 `bind` / `release` 实现。
 - [ ] 确认 `SpecialRow` 引用清零：全仓搜索无残留，`MediaCards` 只保留新卡片正文接口；构建、单测、真机回归通过后提交。
 
-## 阶段 6：我们列表会触发但尚未移植的触摸 / 动画
+## 阶段 7：我们列表会触发但尚未移植的触摸 / 动画
 
 范围：只列我们这个通知列表实际会触发的触摸、动画；不把 HUN、Shelf、锁屏等无关部分算进来。
 
-### 6.1 AnimationEvent / StackStateAnimator 仍只是最小子集
+### 7.1 AnimationEvent / StackStateAnimator 仍只是最小子集
 
 当前 host 只会生成：
 
@@ -122,7 +158,7 @@
 - [ ] 完整的 `AnimationEvent` 队列、filter 合并、delay 计算和原生调用顺序。
 - [ ] 横滑删除后的退场仍是本地 `ValueAnimator`：没搬原生 `performRemoveAnimation` / transient view 机制；退场曲线是 `FAST_OUT_SLOW_IN` 的本地等价，不是原生完整动画链。
 
-### 6.2 组展开/收起还有未搬的内部变换
+### 7.2 组展开/收起还有未搬的内部变换
 
 已修复并真机确认：
 
@@ -137,7 +173,7 @@
 - [ ] 组折叠态和收起态重叠阴影：之前用户反馈的“旧子卡边界透到下一张独立通知”仍未解决（曾暂搁置）。
 - [ ] GroupHeader、组 APP 图标之外的组内元素：组数量角标等没有完整迁；组头一些颜色/布局仍是本地组合，不是完整原生 wrapper。
 
-### 6.3 触摸手势归属还没完全原生
+### 7.3 触摸手势归属还没完全原生
 
 目前是：
 
@@ -161,14 +197,14 @@
 - [ ] 滚动中删除、补位与 clamp 的并发。
 - [ ] 长按 / 按压缩放和组动画衔接的其它分支。
 
-### 6.4 其它列表会触发的交互
+### 7.4 其它列表会触发的交互
 
 - [x] RemoteViews 通知：布局显示、原生外边距、长按进入模态（包括模态原布局/增高）、按钮 PendingIntent、横滑、删除、更新均已真机验证；完整 `MiuiNotificationCustomViewWrapper` 仍未搬。
 - [ ] 其它媒体样式：小米原生、安卓原生、无元素、系统模板四种媒体仍是旧 `SpecialRow/MediaCards.create`；只有最简媒体迁入 TreeRow。媒体图标变化、删除释放、样式切换重建还未单独验证。
 - [ ] “不重要通知”：当前是临时并回主列表，不是原生 Fold 页面；原生聚合入口 / `showingFold` 页面未实现，这部分不属于触摸动画，但会影响列表行为。
 - [ ] QuickSettings 的 notification bounds 360ms 裁剪动画：尚未搬；我们左侧列表没有 QS 部分，所以之前没有做，但它不属于 NSSL 行动画本身。
 
-### 阶段 6 优先级建议
+### 阶段 7 优先级建议
 
 1. [ ] 组预览 → 展开的 TransformState 内容变换（视觉差异最直接）。
 2. [ ] 新通知 ADD、通知更新、Clear All 的 AnimationEvent 动画。
