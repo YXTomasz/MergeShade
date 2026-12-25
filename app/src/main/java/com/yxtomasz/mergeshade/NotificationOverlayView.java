@@ -527,6 +527,7 @@ public final class NotificationOverlayView extends FrameLayout {
 
         // 列表
         scrollView = new BounceScrollView(context);
+        scrollView.setNsslVerticalOwner(true);
         TouchTrace.bindScroll(scrollView);
         scrollView.setOnOverscrollChangedListener(() -> {
             syncHeaderWithTopOverscroll();
@@ -1940,9 +1941,6 @@ public final class NotificationOverlayView extends FrameLayout {
         }
 
         header.setOnClickListener(v -> toggleGroup(pkg, block, chevron));
-        // 但折叠动画后曾出现拦截不生效，起手在标题栏就无法滚动。这里像卡片一样补一条
-        // 纯纵向的手势转交：没超过阈值时不消费，点击展开/折叠保持原样。
-        header.setOnTouchListener(new GroupHeaderDragTouch());
 
         LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
@@ -1951,61 +1949,6 @@ public final class NotificationOverlayView extends FrameLayout {
         groupNodes.put(pkg, node);
     }
 
-    /** 分组标题栏上的纵向手势转交；只接管明显纵向的拖动，普通点按仍交给 OnClickListener。 */
-    private final class GroupHeaderDragTouch implements View.OnTouchListener {
-        private final float slop = ViewConfiguration.get(getContext()).getScaledPagingTouchSlop();
-        private float downX;
-        private float downY;
-        private boolean handedOff;
-
-        @Override
-        public boolean onTouch(View v, MotionEvent ev) {
-            switch (ev.getActionMasked()) {
-                case MotionEvent.ACTION_DOWN:
-                    downX = ev.getRawX();
-                    downY = ev.getRawY();
-                    handedOff = false;
-                    return false;
-                case MotionEvent.ACTION_MOVE: {
-                    if (handedOff) {
-                        scrollView.handleRowDragEvent(ev);
-                        return true;
-                    }
-                    float dx = ev.getRawX() - downX;
-                    float dy = ev.getRawY() - downY;
-                    if (Math.abs(dy) > slop && Math.abs(dy) >= Math.abs(dx)) {
-                        handedOff = true;
-                        v.cancelLongPress();
-                        v.setPressed(false);
-                        scrollView.handleRowDragDown();
-                        scrollView.handleRowDragEvent(ev);
-                        return true;
-                    }
-                    return false;
-                }
-                case MotionEvent.ACTION_UP:
-                    if (handedOff) {
-                        scrollView.handleRowDragEvent(ev);
-                        handedOff = false;
-                        return true;
-                    }
-                    return false;
-                case MotionEvent.ACTION_CANCEL:
-                    if (handedOff) {
-                        scrollView.handleRowDragEvent(ev);
-                        handedOff = false;
-                        return true;
-                    }
-                    return false;
-                default:
-                    if (handedOff) {
-                        scrollView.handleRowDragEvent(ev);
-                        return true;
-                    }
-                    return false;
-            }
-        }
-    }
 
     /** 折叠分组摘要卡片：应用图标(+数量角标) + 最多两行「标题 正文」。 */
     private View createSummaryCard(final List<DataStore.Item> group) {

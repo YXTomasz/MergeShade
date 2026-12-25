@@ -601,7 +601,6 @@ interface MediaCards {
         private boolean swipeTracking;
         private boolean swipeDragging;
         private boolean swipeSettling;
-        private boolean rowDragHandoff;
         private boolean swipeLongPressed;
         private android.animation.ValueAnimator groupPressAnimator;
         private float groupPressScale = 1f;
@@ -683,7 +682,6 @@ interface MediaCards {
                     swipeTracking = true;
                     swipeDragging = false;
                     swipeLongPressed = false;
-                    rowDragHandoff = false;
                     removeCallbacks(swipeLongPressTask);
                     if (group && isTouchInsideGroupCollapseButton(ev)) {
                         // The collapse arrow is a button: it must collapse
@@ -717,7 +715,7 @@ interface MediaCards {
                                 setScaleX(1f);
                                 setScaleY(1f);
                             }
-                            return startRowDragHandoff(ev);
+                            return false;
                         }
                         swipeTracking = false;
                         swipeDragging = true;
@@ -802,41 +800,12 @@ interface MediaCards {
         /** The existing self-managed overscroll must receive vertical drags
          * even when the ScrollView has no scroll range and would not
          * intercept on its own. */
-        private boolean startRowDragHandoff(MotionEvent ev) {
-            BounceScrollView scroll = findBounceScrollView();
-            if (scroll == null) return false;
-            scroll.handleRowDragDown();
-            scroll.handleRowDragEvent(ev);
-            rowDragHandoff = true;
-            return true;
-        }
-
-        private BounceScrollView findBounceScrollView() {
-            android.view.ViewParent parent = getParent();
-            while (parent instanceof View) {
-                if (parent instanceof BounceScrollView) return (BounceScrollView) parent;
-                parent = ((View) parent).getParent();
-            }
-            return null;
-        }
-
         @Override public boolean onTouchEvent(MotionEvent ev) {
             if (swipeLongPressed) {
                 if (ev.getActionMasked() == MotionEvent.ACTION_UP
                         || ev.getActionMasked() == MotionEvent.ACTION_CANCEL) {
                     swipeLongPressed = false;
                     resetPressScale();
-                }
-                return true;
-            }
-            if (rowDragHandoff) {
-                BounceScrollView scroll = findBounceScrollView();
-                if (scroll != null) scroll.handleRowDragEvent(ev);
-                int action = ev.getActionMasked();
-                if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
-                    rowDragHandoff = false;
-                    swipeTracking = false;
-                    swipeLastVx = 0f;
                 }
                 return true;
             }
@@ -868,7 +837,7 @@ interface MediaCards {
                             swipeTracking = false;
                             swipeLastVx = 0f;
                             cancelGroupPressScale();
-                            return startRowDragHandoff(ev);
+                            return false;
                         }
                         swipeTracking = false;
                         swipeDragging = true;

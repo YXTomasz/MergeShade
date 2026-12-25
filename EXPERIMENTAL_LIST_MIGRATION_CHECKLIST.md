@@ -91,17 +91,18 @@
 当前层级与原生差异：
 
 - 原生 `NotificationStackScrollLayout`（NSSL）是纵向滚动、拦截决策和滚动状态的所有者；`NotificationStackScrollLayoutController$TouchHandler` 先处理面板级触摸，`NotificationSwipeHelper` 负责横向滑删，滚动状态进入 `AmbientState → StackScrollAlgorithm → StackStateAnimator`。NSSL 用 `isInScrollableRegion`、`mTouchBeyondStackingBottom`、`mIsBeingDragged` 等区分卡片/空区/滚动，二者仍是同一个 DOWN 入口。
-- 我们目前是 `NotificationOverlayView.dispatchTouchEvent` → `BounceScrollView` → `NotificationStackHostPort` → `TreeRow`：TreeRow `startRowDragHandoff` 合成 ACTION_DOWN 调 `BounceScrollView.handleRowDragDown/Event` 并维护 `rowDragHandoff`，BounceScrollView 另维护 `rowDragActive`/`ownFling`/`contentTranslationY`；空区域走 BounceScrollView 普通入口，`NotificationOverlayView.dispatchTouchEvent` 另有 blank tap 检测。
+- 本轮之前是 `NotificationOverlayView.dispatchTouchEvent` → `BounceScrollView` → `NotificationStackHostPort` → `TreeRow`：TreeRow `startRowDragHandoff` 合成 ACTION_DOWN 调 `BounceScrollView.handleRowDragDown/Event` 并维护 `rowDragHandoff`，BounceScrollView 另维护 `rowDragActive`/`ownFling`/`contentTranslationY`；空区域走 BounceScrollView 普通入口，`NotificationOverlayView.dispatchTouchEvent` 另有 blank tap 检测。本轮已让 BounceScrollView 直接接管纵向（nsslVerticalOwner，仅通知列表），删除 TreeRow handoff 和旧 GroupHeaderDragTouch；`ownFling`/super `mIsBeingDragged` 双状态、blank tap/短列表右侧滑仍是剩余项。
 - 横向滑删、纵向滚动和动画状态目前分属 TreeRow、BounceScrollView 与 `StackMotionPort`，不是 NSSL 那样的单一状态源。
 
 ### 4.1 第一阶段：搬 NSSL 纵向滚动核心
 
-- [ ] 新建 NSSL 风格的滚动容器（或先将 `BounceScrollView` 改造为唯一纵向 owner），完整拥有 `onInterceptTouchEvent` / `onTouchEvent` 入口。
-- [ ] 同一容器维护纵向所需状态：`mIsBeingDragged`、scrollY、active pointer、velocity、overscroll/fling/spring、边界与取消链。
-- [ ] 卡片与空区域都从同一个 DOWN 入口进入，用 hit-test 及等价于 `isInScrollableRegion` / `mTouchBeyondStackingBottom` 的状态区分语义，不再有第二套 blank 手势入口。
-- [ ] 删除 TreeRow 的 `startRowDragHandoff`、`rowDragHandoff`，以及 BounceScrollView 的合成 ACTION_DOWN / `rowDragActive` 转交路径。
+- [x] 先将 `BounceScrollView` 改造为通知列表的唯一纵向 owner（`nsslVerticalOwner`，仅通知列表启用）：在 MOVE 自行判定并 `onInterceptTouchEvent`；纵向超过 paging slop 且 |dy|≥|dx| 时直接接管同一段原始事件流，不再依赖 TreeRow 的 handoff。
+- [ ] 同一容器完整维护 NSSL 纵向状态：`activePointerId`/velocity/overscroll 已在本类，但仍使用 super ScrollView 的 `mIsBeingDragged` 与自有 `ownFling` 两套状态，边界与取消链尚未完全统一。
+- [ ] 卡片与空区域不再有第二套 blank 手势入口：纵向路径已统一；`NotificationOverlayView.dispatchTouchEvent` 的 blank tap、短列表下方空白区右滑识别仍是独立一层，未改。
+- [x] 删除 TreeRow 的 `startRowDragHandoff`、`rowDragHandoff`、`findBounceScrollView`，以及 BounceScrollView 的合成 ACTION_DOWN / `rowDragActive` 转交路径；同步删除旧列表 `GroupHeaderDragTouch` 及其 `handleRowDrag*` 调用。
 - [ ] 去掉 `ownFling` 与 ScrollView 原生 scroller 并存的双滚动状态；fling 后点击的“停止滚动”语义也由同一状态机决定。
-- [ ] 完成标准：卡片和空区域滑动的入口/状态一致，首次点击不再被动画残留吞掉；本阶段只算“垂直触摸容器已迁移”，不能声称完整 NSSL。
+- [x] overscroll 的 UP/CANCEL 不再提前 return：先 `super.onTouchEvent(ev)` 让 ScrollView 清 `mIsBeingDragged`，再 `scStop()` 停掉它可能启动的原生 fling，最后 `springBack(...)`。修复了空区域越界回弹后第一次点击被 super 的 MOVE intercept 吃掉；用户确认首击正常、回弹正常。
+- [ ] 完成标准尚未达到：首击已修，但 `ownFling`/super `mIsBeingDragged` 双状态、blank tap/短列表右侧滑层级还没统一；本步只算“BounceScrollView 单一纵向 owner 已接管”，不能声称完整 NSSL 垂直核心。
 
 ### 4.2 第二阶段：横向滑删 helper
 

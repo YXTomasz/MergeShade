@@ -4,6 +4,7 @@ import android.content.Context;
 import android.util.Log;
 import android.view.MotionEvent;
 import android.view.View;
+import android.view.ViewConfiguration;
 import android.view.VelocityTracker;
 import android.widget.ScrollView;
 
@@ -53,6 +54,11 @@ final class BounceScrollView extends ScrollView {
     private float miuixSpringStartPos;
 
     private int activePointerId = -1;
+    /** 通知列表模式：BounceScrollView 自己是唯一的纵向拖动 owner（不再由 TreeRow 合成 DOWN 转交）。 */
+    private boolean nsslVerticalOwner;
+    private float verticalSlop;
+    private float verticalOwnerDownX;
+    private float verticalOwnerDownY;
     private float lastY;          // 上一帧的 raw Y
     private boolean overTop;      // 正在顶部下拉越界（translationY > 0）
     private boolean overBottom;   // 正在底部上拉越界（translationY < 0）
@@ -270,11 +276,17 @@ final class BounceScrollView extends ScrollView {
 
     BounceScrollView(Context context) {
         super(context);
+        verticalSlop = ViewConfiguration.get(context).getScaledPagingTouchSlop();
         float density = context.getResources().getDisplayMetrics().density;
         maxOver = MAX_OVER_DP * density;
         setOverScrollMode(OVER_SCROLL_NEVER);
         setVerticalScrollBarEnabled(false);
         setClipToPadding(false);
+    }
+
+    /** 只有通知列表启用：在 onInterceptTouchEvent 直接接管纵向拖动（NSSL 单一纵向 owner）。 */
+    void setNsslVerticalOwner(boolean enabled) {
+        nsslVerticalOwner = enabled;
     }
 
     /** 配置的越界拖动阻尼系数（默认系统原生 0.4）；越大越跟手、抵抗越小。 */
@@ -322,7 +334,6 @@ final class BounceScrollView extends ScrollView {
                 + " ownFling=" + ownFling + " flingOver=" + flingOverscrolling
                 + " flingAccum=" + TouchTrace.fmt(flingAccum) + " flingVel=" + TouchTrace.fmt(flingVel)
                 + " activePtr=" + activePointerId + " lastY=" + TouchTrace.fmt(lastY)
-                + " rowDragActive=" + rowDragActive + " rowDragLastRawY=" + rowDragLastRawY
                 + " miuix=" + miuixMode + " dragFactor=" + TouchTrace.fmt(dragFactor);
     }
 
@@ -398,94 +409,9 @@ final class BounceScrollView extends ScrollView {
         }
     }
 
-    // ------------------------------------------------------------------ 卡片/标题栏上的纵向拖动（列表不可滚动时）
-
-    private boolean rowDragActive;
-    private int rowDragLastRawY;
-
-    /** 卡片判定为纵向拖动：重置状态，准备接收后续事件（随后会紧跟一个 handleRowDragEvent(MOVE)）。 */
-    void handleRowDragDown() {
-        TouchTrace.ev("BSV_ROW_DOWN", "beforeRowDragActive=" + rowDragActive);
-        rowDragActive = true;
-        rowDragLastRawY = Integer.MIN_VALUE;
-        cancelAnim();
-        overTop = false;
-        overBottom = false;
-        overAccum = 0f;
-        activePointerId = -1;
-        releaseVt();
-        vt = VelocityTracker.obtain();
-    }
-
-    /**
-     * 把卡片上的纵向拖动转成 scrollView 自己的触摸流。
-     * - 第一个事件：合成一个 ACTION_DOWN（坐标 = 手指当前点）喂给 onTouchEvent，让 ScrollView 建立
-     *   mLastMotionY / touchSlop；紧接着把这个 MOVE 的位移（相对合成 DOWN 只有一个 slop 量）也喂进去；
-     * - 之后 MOVE/UP 原样走 onTouchEvent —— 滚动、到边界后的越界累计、松手按速度弹簧回弹全部复用同一套代码。
-     */
-    void handleRowDragEvent(MotionEvent ev) {
-        int action = ev.getActionMasked();
-        TouchTrace.ev("BSV_ROW_EVENT", TouchTrace.motion(ev) + " rowDragLastRawY=" + rowDragLastRawY
-                + " rowDragActive=" + rowDragActive);
-        if (action == MotionEvent.ACTION_MOVE && rowDragLastRawY == Integer.MIN_VALUE) {
-            int rawY = (int) ev.getRawY();
-            rowDragActive = true;
-            cancelAnim();
-            overTop = false;
-            overBottom = false;
-            overAccum = 0f;
-            activePointerId = -1;
-            releaseVt();
-            vt = VelocityTracker.obtain();
-            rowDragLastRawY = rawY;
-            MotionEvent down = MotionEvent.obtain(ev);
-            down.setAction(MotionEvent.ACTION_DOWN);
-            onTouchEvent(down);
-            down.recycle();
-            if (vt != null) vt.addMovement(ev);
-        }
-        if (action == MotionEvent.ACTION_CANCEL) {
-            TouchTrace.ev("BSV_ROW_CANCEL", "trans=" + TouchTrace.fmt(contentTranslationY())
-                    + " overTop=" + overTop + " overBottom=" + overBottom);
-            rowDragActive = false;
-            rowDragLastRawY = Integer.MIN_VALUE;
-            releaseVt();
-            activePointerId = -1;
-            resetOver();
-            if (getParent() != null) getParent().requestDisallowInterceptTouchEvent(false);
-            if (Math.abs(contentTranslationY()) > 0.5f) {
-                cancelAnim();
-                springBack(0f);
-            }
-            return;
-        }
-        onTouchEvent(ev);
-        if (action == MotionEvent.ACTION_UP) {
-            rowDragActive = false;
-            rowDragLastRawY = Integer.MIN_VALUE;
-        }
-    }
-
     @Override
     public boolean onInterceptTouchEvent(MotionEvent ev) {
         int action = ev.getActionMasked();
-        // 新手势一定不是上一手势的“卡片纵向转交”续接。若上一次拖动所在的行/分组在动画或
-        // 列表重建中被移除，系统可能没送到 UP/CANCEL；残留的 rowDragActive 会让本层永久
-        // 不拦截触摸，表现为从分组标题栏等非 TreeRow 区域起手无法拖动列表。
-        if (action == MotionEvent.ACTION_DOWN && rowDragActive) {
-            Log.w(MergeShadeModule.TAG, "clear stale rowDragActive on new gesture");
-            rowDragActive = false;
-            rowDragLastRawY = Integer.MIN_VALUE;
-        }
-        if (rowDragActive) {
-            // 卡片上的纵向拖动已经由 TreeRow 通过 handleRowDragDown/Event 手动转交给本 ScrollView。
-            // 这里若再让 super 判断拦截并返回 true，父 ViewGroup 会给 TreeRow 发 ACTION_CANCEL，
-            // TreeRow 的手动转交状态随 CANCEL 复位，而手指还在继续拖 →
-            // 表现为越界一段后卡住/回弹。因此手动转交期间禁止本层 intercept。
-            TouchTrace.ev("BSV_INTERCEPT", TouchTrace.motion(ev)
-                    + " result=false rowDragActive=true forcedRelease=true");
-            return false;
-        }
         if (action == MotionEvent.ACTION_DOWN) {
             if (disallowParentIntercept && getParent() != null) {
                 getParent().requestDisallowInterceptTouchEvent(true);
@@ -494,6 +420,8 @@ final class BounceScrollView extends ScrollView {
             resetOver();
             activePointerId = ev.getPointerId(0);
             lastY = ev.getRawY();
+            verticalOwnerDownX = ev.getRawX();
+            verticalOwnerDownY = ev.getRawY();
             releaseVt();
             vt = VelocityTracker.obtain();
             vt.addMovement(ev);
@@ -501,12 +429,26 @@ final class BounceScrollView extends ScrollView {
             vt.addMovement(ev);
         }
         boolean intercepted = super.onInterceptTouchEvent(ev);
+        if (!intercepted && nsslVerticalOwner && action == MotionEvent.ACTION_MOVE
+                && activePointerId != -1
+                && ev.findPointerIndex(activePointerId) >= 0) {
+            float dx = ev.getRawX() - verticalOwnerDownX;
+            float dy = ev.getRawY() - verticalOwnerDownY;
+            if (Math.abs(dy) > verticalSlop && Math.abs(dy) >= Math.abs(dx)) {
+                // NSSL 的纵向 owner：不再等 TreeRow 判定后合成 DOWN 转交；同一段原始
+                // MotionEvent 从本层开始处理。起点对齐当前点，避免把 slop 量堆成首帧位移。
+                lastY = ev.getRawY();
+                if (getParent() != null) {
+                    getParent().requestDisallowInterceptTouchEvent(true);
+                }
+                intercepted = true;
+            }
+        }
         TouchTrace.ev("BSV_INTERCEPT", TouchTrace.motion(ev) + " result=" + intercepted
-                + " rowDragActive=" + rowDragActive);
+                + " nsslVerticalOwner=" + nsslVerticalOwner);
         return intercepted;
     }
 
-    /** 列表可滚范围：用 ScrollView 自己算的 mScrollRange（含 padding），兜底 child+padding-height。 */
     private int scrollRangeCompat() {
         if (getChildCount() == 0) return 0;
         int range = computeVerticalScrollRange() - computeVerticalScrollExtent();
@@ -657,7 +599,7 @@ final class BounceScrollView extends ScrollView {
     @Override
     public boolean onTouchEvent(MotionEvent ev) {
         int action = ev.getActionMasked();
-        TouchTrace.ev("BSV_TOUCH", TouchTrace.motion(ev) + " rowDragActive=" + rowDragActive);
+        TouchTrace.ev("BSV_TOUCH", TouchTrace.motion(ev));
         switch (action) {
             case MotionEvent.ACTION_DOWN: {
                 if (disallowParentIntercept && getParent() != null) {
@@ -709,6 +651,10 @@ final class BounceScrollView extends ScrollView {
                 if (getParent() != null) getParent().requestDisallowInterceptTouchEvent(false);
                 if (wasOver || Math.abs(contentTranslationY()) > 0.5f) {
                     cancelAnim();
+                    // ScrollView 只在收到自己的 UP/CANCEL 时才清 mIsBeingDragged。
+                    // 之前这里直接 return，会让下一次普通点击的 MOVE 被 super 误判成拖动而拦截。
+                    super.onTouchEvent(ev);
+                    scStop();
                     springBack(vy);
                     return true;
                 }
@@ -728,6 +674,8 @@ final class BounceScrollView extends ScrollView {
                 if (getParent() != null) getParent().requestDisallowInterceptTouchEvent(false);
                 if (wasOver || Math.abs(contentTranslationY()) > 0.5f) {
                     cancelAnim();
+                    super.onTouchEvent(ev);
+                    scStop();
                     springBack(0f);
                     return true;
                 }
