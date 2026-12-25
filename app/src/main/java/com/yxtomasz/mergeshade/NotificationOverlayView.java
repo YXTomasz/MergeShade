@@ -1026,6 +1026,12 @@ public final class NotificationOverlayView extends FrameLayout {
                 return buildMinimalMediaContentView(item);
             }
 
+            @Override public View createMiuiMediaBody(DataStore.Item item) {
+                // 小米原生媒体样式迁入 TreeRow：正文沿用既有小米原生 builder，
+                // 但不自带卡片背景，交给 TreeRow 的玻璃卡片容器负责。
+                return buildMiuiMediaBody(item);
+            }
+
             @Override public int style() { return mediaControlStyle; }
                     @Override public boolean useLegacyRow(DataStore.Item item) {
                         return !useNativeTemplateCard(item);
@@ -4194,8 +4200,9 @@ public final class NotificationOverlayView extends FrameLayout {
                 ImageView iv = new ImageView(getContext());
                 iv.setImageDrawable(appIcon);
                 iv.setScaleType(ImageView.ScaleType.FIT_CENTER);
-                // APP 自定义功能键放大到 40dp，和三个原生播放图标的可见大小相近。
-                FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(dp(40), dp(40));
+                // 自定义功能键基准 25dp：按用户画的 size-time 图，正常大小约为初始的
+                // 63%（40dp × 0.63 ≈ 25dp）；松手后不能回到 40dp 的异常大小。
+                FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(dp(25), dp(25));
                 lp.gravity = Gravity.CENTER;
                 cell.addView(iv, lp);
             } else {
@@ -4215,17 +4222,7 @@ public final class NotificationOverlayView extends FrameLayout {
         }
         if (role == MEDIA_ROLE_CUSTOM) {
             cell.setOnClickListener(v -> {
-                if (action == null) return;
-                Integer alternate = alternateMediaActionIconId(item, action);
-                onActionClick(item, action);
-                if (alternate != null) {
-                    Drawable next = loadMediaActionIconById(item, alternate, onColor);
-                    if (next != null) {
-                        if (item.mediaCustomActionIcons == null) item.mediaCustomActionIcons = new HashMap<>();
-                        item.mediaCustomActionIcons.put(actionTitle(action), alternate);
-                        animateMiuiCustomIconSwap(cell, next, alternate);
-                    }
-                }
+                if (action != null) onActionClick(item, action);
             });
         } else if (role == MEDIA_ROLE_PLAY_PAUSE) {
             cell.setOnClickListener(v -> {
@@ -4240,6 +4237,8 @@ public final class NotificationOverlayView extends FrameLayout {
         } else {
             cell.setOnClickListener(v -> onMediaTransportClick(item, action, role));
         }
+        // 自定义键的基准已按用户 size-time 图缩小到正常大小；再叠加按压/切换缩放
+        // 会显得异常小。自定义键保持 25dp 恒定，图标切换只做淡入淡出。
         cell.setOnTouchListener(new MediaPressFeedback());
         return cell;
     }
@@ -4436,36 +4435,6 @@ public final class NotificationOverlayView extends FrameLayout {
         } catch (Throwable ignored) {
         }
         return null;
-    }
-
-    /** 点击自定义动作后立即切换图标：旧图标缩小淡出，新图标淡入放大，同时外层按钮回弹。 */
-    private void animateMiuiCustomIconSwap(final FrameLayout cell, Drawable nextDrawable, int resId) {
-        if (cell == null || nextDrawable == null || cell.getChildCount() != 1) return;
-        final View oldIcon = cell.getChildAt(0);
-        ImageView next = new ImageView(getContext());
-        next.setImageDrawable(nextDrawable);
-        next.setScaleType(ImageView.ScaleType.FIT_CENTER);
-        FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(dp(40), dp(40));
-        lp.gravity = Gravity.CENTER;
-        next.setLayoutParams(lp);
-        next.setPivotX(dp(40) / 2f);
-        next.setPivotY(dp(40) / 2f);
-        next.setAlpha(0f);
-        next.setScaleX(0.58f);
-        next.setScaleY(0.58f);
-        cell.addView(next);
-        oldIcon.setPivotX(oldIcon.getWidth() / 2f);
-        oldIcon.setPivotY(oldIcon.getHeight() / 2f);
-        oldIcon.animate().alpha(0f).scaleX(0.58f).scaleY(0.58f)
-                .setDuration(150).setInterpolator(new AccelerateInterpolator(1.2f))
-                .withEndAction(() -> {
-                    if (oldIcon.getParent() == cell) cell.removeView(oldIcon);
-                }).start();
-        next.animate().alpha(1f).scaleX(1f).scaleY(1f)
-                .setDuration(220).setStartDelay(40)
-                .setInterpolator(new DecelerateInterpolator(1.35f)).start();
-        Log.i(MergeShadeModule.TAG, "media custom icon optimistic switch res="
-                + Integer.toHexString(resId));
     }
 
     private LinearLayout.LayoutParams centeredLp(int sideMarginDp) {
@@ -4754,6 +4723,13 @@ public final class NotificationOverlayView extends FrameLayout {
      * 安卓原生：沿用同一套布局与按钮，但不显示专辑图和 APP 图；卡片渐变、文字、图标与进度
      * 都取自专辑封面的主色，采用 Material 3 的大圆角动态色卡片语言。
      */
+    /** 小米原生媒体正文，供 TreeRow 的玻璃卡片容器包裹；背景/圆角/触摸由容器负责。 */
+    private View buildMiuiMediaBody(final DataStore.Item item) {
+        View body = createMediaCard(item, false);
+        body.setBackground(null);
+        return body;
+    }
+
     private View createMediaCard(final DataStore.Item item, final boolean androidStyle) {
         final Context ctx = getContext();
         final LinearLayout card = new LinearLayout(ctx);

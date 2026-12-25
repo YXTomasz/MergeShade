@@ -76,7 +76,7 @@
 
 ### 当前仍需要 `SpecialRow` 的节点（2026-12-25 代码核对）
 
-- [ ] **媒体样式 = 小米原生 `MEDIA_STYLE_MIUI`（0）**：`module-media` 走 `mediaCards.create` 的旧自绘全媒体卡。
+- [x] **媒体样式 = 小米原生 `MEDIA_STYLE_MIUI`（0）**：已迁入 TreeRow 新卡片正文（`createMiuiMediaBody`，内容沿用小米原生 builder 但不带旧卡片背景，由 TreeRow 的玻璃卡片容器包裹）。点击自定义键不再叠加自绘切换动画，交给既有调用链；自定义键基准尺寸为 25dp（40dp×图上约 63%），图标切换只由既有链路处理。用户确认大小与切换动画正常（PID 26141）。
 - [ ] **媒体样式 = 安卓原生 `MEDIA_STYLE_ANDROID`（1）**：同上。
 - [ ] **媒体样式 = 无元素 `MEDIA_STYLE_NONE`（3）**：同上。
 - [ ] **媒体样式 = 系统模板 `MEDIA_STYLE_TEMPLATE`（4）**：同上。
@@ -144,7 +144,7 @@
 ## 阶段 6（最终）：取出 `SpecialRow`
 
 - [x] 已放弃 section 分区标题：`NativeListBridge` 不再接纳 `SectionHeaderNodeControllerImpl`，`SpecialRow` 的 section/`sectionLabel` 分支已删除；不再迁移。
-- [ ] 将小米原生 / 安卓原生 / 无元素 / 系统模板四种媒体样式逐一迁入 TreeRow 新卡片正文，并分别真机验证。
+- [x] 小米原生 `MEDIA_STYLE_MIUI` 已迁入 TreeRow 新卡片正文并真机确认（PID 26141）；还剩下安卓原生 / 无元素 / 系统模板三种媒体样式逐迁入 TreeRow 并分别真机验证。
 - [ ] 删除 `submitTree` 中的 `SpecialRow` 选择与类型切换分支（`wantTreeRow` / `moduleMediaNewCard` / `instanceof SpecialRow` 的 release/remove 路径）。
 - [ ] 删除 `SpecialRow` 类及其 `mediaCard` / `boundMedia` / `boundStyle` / `sectionLabel` 字段与 `bind` / `release` 实现。
 - [ ] 确认 `SpecialRow` 引用清零：全仓搜索无残留，`MediaCards` 只保留新卡片正文接口；构建、单测、真机回归通过后提交。
@@ -215,7 +215,7 @@
 ### 7.4 其它列表会触发的交互
 
 - [x] RemoteViews 通知：布局显示、原生外边距、长按进入模态（包括模态原布局/增高）、按钮 PendingIntent、横滑、删除、更新均已真机验证；完整 `MiuiNotificationCustomViewWrapper` 仍未搬。
-- [ ] 其它媒体样式：小米原生、安卓原生、无元素、系统模板四种媒体仍是旧 `SpecialRow/MediaCards.create`；只有最简媒体迁入 TreeRow。媒体图标变化、删除释放、样式切换重建还未单独验证。
+- [ ] 其它媒体样式：安卓原生、无元素、系统模板三种仍是旧 `SpecialRow/MediaCards.create`；小米原生与最简媒体已迁入 TreeRow。媒体图标变化、删除释放、样式切换重建还未单独验证。
 - [ ] “不重要通知”：当前是临时并回主列表，不是原生 Fold 页面；原生聚合入口 / `showingFold` 页面未实现，这部分不属于触摸动画，但会影响列表行为。
 - [ ] QuickSettings 的 notification bounds 360ms 裁剪动画：尚未搬；我们左侧列表没有 QS 部分，所以之前没有做，但它不属于 NSSL 行动画本身。
 

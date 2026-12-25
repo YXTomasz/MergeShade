@@ -29,6 +29,7 @@ final class NotificationStackHostPort extends ViewGroup {
 interface MediaCards {
     View create(DataStore.Item item);
     View createMinimalMediaBody(DataStore.Item item);
+    View createMiuiMediaBody(DataStore.Item item);
     void release(View card);
         int style();
         /** False where v1.1.5 kept its module-owned BigPicture/RemoteInput/media path. */
@@ -82,6 +83,14 @@ interface MediaCards {
         addView(empty, new LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT));
     }
 
+    /** Media styles rendered as a body inside the common TreeRow card. */
+    private boolean mediaUsesTreeRow() {
+        if (mediaCards == null) return false;
+        int style = mediaCards.style();
+        return style == ConfigStore.MEDIA_STYLE_MINIMAL
+                || style == ConfigStore.MEDIA_STYLE_MIUI;
+    }
+
     void submitTree(List<StackEntryModel> entries) {
         int previousContentHeight = lastContentHeight;
         // A tree replacement normally ends an active group transition. A
@@ -97,9 +106,7 @@ interface MediaCards {
             if (entry == null || entry.key == null || next.containsKey(entry.key)) continue;
             if (entry.special != null && !entry.special.visible) continue;
             StackNodePort node = byKey.get(entry.key);
-            boolean moduleMediaNewCard = entry.isModuleMedia()
-                    && mediaCards != null
-                    && mediaCards.style() == ConfigStore.MEDIA_STYLE_MINIMAL;
+            boolean moduleMediaNewCard = entry.isModuleMedia() && mediaUsesTreeRow();
             boolean wantTreeRow = entry.special == null
                     && (!entry.isModuleMedia() || moduleMediaNewCard);
             if (node != null && (node.view instanceof TreeRow) != wantTreeRow) {
@@ -221,7 +228,7 @@ interface MediaCards {
      * TreeRow card; the content itself never reads this prototype.
      */
     private NativeRowStatePort findMediaCardTemplate(List<StackEntryModel> entries) {
-        if (mediaCards == null || mediaCards.style() != ConfigStore.MEDIA_STYLE_MINIMAL) return null;
+        if (!mediaUsesTreeRow()) return null;
         NativeRowStatePort fallback = null;
         for (StackEntryModel entry : entries) {
             if (entry == null || entry.special != null || entry.isModuleMedia()
@@ -1512,8 +1519,15 @@ interface MediaCards {
         }
         if (mediaCards != null && mediaCards.useLegacyRow(item)) {
             try {
-                View legacy = moduleMedia && mediaCards.style() == ConfigStore.MEDIA_STYLE_MINIMAL
-                        ? mediaCards.createMinimalMediaBody(item) : null;
+                View legacy = null;
+                if (moduleMedia) {
+                    int style = mediaCards.style();
+                    if (style == ConfigStore.MEDIA_STYLE_MINIMAL) {
+                        legacy = mediaCards.createMinimalMediaBody(item);
+                    } else if (style == ConfigStore.MEDIA_STYLE_MIUI) {
+                        legacy = mediaCards.createMiuiMediaBody(item);
+                    }
+                }
                 if (legacy == null) legacy = mediaCards.create(item);
                 if (legacy != null) {
                         Log.i(MergeShadeModule.TAG, "experimental legacy row selected pkg="
