@@ -60,6 +60,19 @@ final class StackMotionPort {
         return pending || animation != null;
     }
 
+    /**
+     * Public ScrollView applies scroll before drawing, while our row states
+     * use content coordinates. When the scroll offset is clamped during a
+     * transition, shift the captured from-states by the scroll delta so the
+     * first animated frame stays at the previous screen position.
+     */
+    void shiftFromY(float deltaY) {
+        if (deltaY == 0f) return;
+        for (ExpandableViewStatePort state : from.values()) {
+            state.yTranslation += deltaY;
+        }
+    }
+
     /** True only for the group expand/collapse transition, never for gap refill. */
     boolean isGroupTransition() {
         return isBusy() && !reflow;

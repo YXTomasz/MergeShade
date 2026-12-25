@@ -52,6 +52,12 @@
 - [x] 修复：`applyContentLayerState` 在 `setScaleX/Y` 之后调用 `setSuperScaleX/Y`。用户用临时彩色层级边界线确认玻璃边界现在与 content 边界一起缩放；临时彩线/边界日志已删除。
 - [ ] 该修复依赖本机 `PropertiesFrameLayout` 的 super setter；若设备无该方法会回退普通 View scale。未验证其他 ROM。
 
+### 组收起时内容高度变化夹紧滚动（2026-12-25 真机确认）
+
+- [x] 按原生 `onChildHeightChanged → updateContentHeight → clampScrollPosition → setOwnScrollY → 同一轮 StackStateAnimator` 的时序，在 `NotificationStackHostPort.onMeasure` 首次算完目标 `ambient.contentHeight` 后调用 `BounceScrollView.scrollRangeForContentHeight()`：若 `scrollY > 新 range`，同步 `scrollTo(range)`（此场景为 0），随后重新 `readViewport()` 并重算 `resetViewStates / calculateTargetClipping`。
+- [x] 关键坐标修正：我们的 `viewState.yTranslation` 是内容绝对坐标（外层 ScrollView 负责减 scroll），必须把 `motion.from` 全部 `yTranslation` 平移 `newScroll - oldScroll`，动画首帧才保持旧屏幕位置；否则 scrollY 夹到 0 会瞬间跳顶。用户实测首版确认“瞬间回顶”，补上 from 平移后确认“平滑同步”。
+- [x] 未改原生 NSSL 继承/字段、未引入父类冲突；未搬 QuickSettings 的 `mAnimateNextNotificationBounds` 360ms 裁剪 bounds 动画（本列表无 QS 部分）。
+
 ### 清理原生通知中心的动画追踪（2026-12-25）
 
 - [x] 删除注入 SystemUI 的 `GroupTraceProbe`：GroupExpansion/StackStateAnimator/NotificationContentView/PropertyAnimator/ViewState/TransformState 上的只读拦截、Choreographer 逐帧采样与日志。

@@ -515,6 +515,12 @@ final class BounceScrollView extends ScrollView {
         return Math.max(0, content - getHeight());
     }
 
+    /** Scroll range for a content height about to be applied by a measure pass. */
+    int scrollRangeForContentHeight(int contentHeight) {
+        int viewport = getHeight() - getPaddingTop() - getPaddingBottom();
+        return Math.max(0, contentHeight - Math.max(0, viewport));
+    }
+
     // ------------------------------------------------------------------ 自管 fling（仿 NSSL.setOwnScrollY）
 
     /** 把 ScrollView 自己的 mScroller 停掉（不再让它替我们 scrollTo）。 */

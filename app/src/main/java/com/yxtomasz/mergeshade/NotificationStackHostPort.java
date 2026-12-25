@@ -46,6 +46,7 @@ interface MediaCards {
     private final TextView empty;
     private boolean loggedViewport;
     private int lastContentHeight;
+    private boolean scrollClampInProgress;
     private int lastTreeRoots = -1;
     private int lastTreeNodes = -1;
     private int lastTreeBranches = -1;
@@ -381,6 +382,11 @@ interface MediaCards {
         readViewport();
         algorithm.resetViewStates(nodes, ambient);
         algorithm.calculateTargetClipping(nodes, ambient);
+        if (clampScrollToContentHeight(ambient.contentHeight)) {
+            readViewport();
+            algorithm.resetViewStates(nodes, ambient);
+            algorithm.calculateTargetClipping(nodes, ambient);
+        }
         for (StackNodePort node : nodes) {
             if (node.view instanceof TreeRow) ((TreeRow) node.view).prepareGroupLayerTargets(node.state);
         }
@@ -419,9 +425,43 @@ interface MediaCards {
     }
 
     void onViewportChanged() {
+        if (scrollClampInProgress) return;
         if (readViewport() && !nodes.isEmpty()) {
             layoutAndApply(getWidth(), false);
         }
+    }
+
+    /**
+     * Mirrors NSSL.clampScrollPosition: after content height shrinks, clamp
+     * ownScrollY to the new range in the same pass. This is not a separate
+     * scroll animation; the existing StackMotion from-state runs to the
+     * targets recomputed with the clamped viewport.
+     */
+    private boolean clampScrollToContentHeight(int contentHeight) {
+        if (getParent() == null) return false;
+        android.view.ViewParent parent = getParent();
+        BounceScrollView scroll = null;
+        while (parent instanceof android.view.View) {
+            if (parent instanceof BounceScrollView) {
+                scroll = (BounceScrollView) parent;
+                break;
+            }
+            parent = ((android.view.View) parent).getParent();
+        }
+        if (scroll == null) return false;
+        int range = scroll.scrollRangeForContentHeight(contentHeight);
+        if (scroll.getScrollY() <= range) return false;
+        int oldScroll = scroll.getScrollY();
+        scrollClampInProgress = true;
+        try {
+            scroll.scrollTo(scroll.getScrollX(), range);
+        } finally {
+            scrollClampInProgress = false;
+        }
+        if (motion.isBusy()) motion.shiftFromY(range - oldScroll);
+        Log.i(MergeShadeModule.TAG, "scroll clamp on content-height change: scrollY "
+                + oldScroll + " -> " + range + " content=" + contentHeight);
+        return true;
     }
 
     /**
