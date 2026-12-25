@@ -23,6 +23,9 @@ final class MiuiClassicTemplateFactory {
     private static final String SYSTEMUI_PKG = "com.android.systemui";
     private static Object sInjector;
     private static Context sSystemUiContext;
+    /** Standard classic template: the RemoteViews last applied to each content view. */
+    private static final java.util.Map<View, RemoteViews> sBuiltRemoteViews
+            = new java.util.WeakHashMap<>();
 
     private MiuiClassicTemplateFactory() {
     }
@@ -170,12 +173,43 @@ final class MiuiClassicTemplateFactory {
             }
             FrameLayout parent = new FrameLayout(sysui);
             View v = ((RemoteViews) rv).apply(sysui, parent);
+            sBuiltRemoteViews.put(v, (RemoteViews) rv);
             return v;
         } catch (Throwable t) {
             Log.w(TAG, "miui classic build failed pkg=" + item.pkg + " big=" + big, t);
         return null;
     }
 }
+
+    /**
+     * 原生 NotificationRowContentBinderImpl.canReapplyRemoteView + applyRemoteView 的轻量对应：
+     * 同样 package、同样 layoutId、且新 RemoteViews 未禁用 reapply 时，直接 reapply 旧 content view。
+     */
+    static boolean reapplyBuilt(View oldView, View newView) {
+        if (oldView == null || newView == null || oldView == newView) return false;
+        RemoteViews oldRv = sBuiltRemoteViews.get(oldView);
+        RemoteViews newRv = sBuiltRemoteViews.get(newView);
+        if (oldRv == null || newRv == null) return false;
+        try {
+            Object oldPkg = RemoteViews.class.getMethod("getPackage").invoke(oldRv);
+            Object newPkg = RemoteViews.class.getMethod("getPackage").invoke(newRv);
+            if (!java.util.Objects.equals(oldPkg, newPkg)) return false;
+            Object oldLayout = RemoteViews.class.getMethod("getLayoutId").invoke(oldRv);
+            Object newLayout = RemoteViews.class.getMethod("getLayoutId").invoke(newRv);
+            if (!java.util.Objects.equals(oldLayout, newLayout)) return false;
+            Object noReapply = RemoteViews.class.getMethod("hasFlags", int.class)
+                    .invoke(newRv, 1);
+            if (Boolean.TRUE.equals(noReapply)) return false;
+            Context sysui = systemUiContext(oldView.getContext());
+            if (sysui == null) return false;
+            newRv.reapply(sysui, oldView);
+            sBuiltRemoteViews.put(oldView, newRv);
+            return true;
+        } catch (Throwable t) {
+            Log.w(TAG, "miui classic reapply failed", t);
+            return false;
+        }
+    }
 
     /** 可回复通知的展示副本：把第一个自由输入回复 action 设成原生右侧 miui_action 的来源。 */
     static Notification displayNotification(DataStore.Item item) {

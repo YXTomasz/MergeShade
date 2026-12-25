@@ -1562,6 +1562,13 @@ interface MediaCards {
             try {
                 View nativeContent = NativeCardFactory.buildContent(getContext(), item);
                 if (nativeContent != null) {
+                    View oldNativeContent = nativeRow == null ? null
+                            : nativeRow.getListContentView();
+                    if (oldNativeContent != null
+                            && MiuiClassicTemplateFactory.reapplyBuilt(oldNativeContent, nativeContent)) {
+                        nativeContent = oldNativeContent;
+                        Log.i(MergeShadeModule.TAG, "experimental native content reapply pkg=" + item.pkg);
+                    }
                     if (mediaCards != null) mediaCards.decorateNativeContent(nativeContent, item);
                     attachExpandButtonToManage(nativeContent);
                     NativeViewWrapperLite wrapper = NativeViewWrapperLite.wrap(nativeContent, item);

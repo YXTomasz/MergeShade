@@ -28,13 +28,17 @@ final class ListNotificationRow extends ModalNotificationRow {
     void setListContent(View content, NativeViewWrapperLite wrapper) {
         ModalContentView cv = getPrivateLayout();
         View old = cv.getContractedChild();
-        if (old != null && old != content) {
-            cv.removeView(old);
-        }
-        mListContentView = content;
-        mListContentWrapper = wrapper;
-        if (content != null) {
-            cv.setContractedChild(content);
+        if (old != content) {
+            if (old != null) cv.removeView(old);
+            mListContentView = content;
+            mListContentWrapper = wrapper;
+            if (content != null) {
+                cv.setContractedChild(content);
+            }
+        } else {
+            // 同模板原地更新（RemoteViews.reapply）：保留现有 content child，只更新 wrapper。
+            mListContentView = content;
+            mListContentWrapper = wrapper;
         }
         cv.setContractedWrapper(wrapper);
         cv.setIsContentExpandable(false);
