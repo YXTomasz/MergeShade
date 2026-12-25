@@ -132,11 +132,22 @@ final class MiuiClassicTemplateFactory {
             // （notification_2025_template_collapsed_media / expanded_media，根是
             //  com.android.internal.widget.MediaNotificationView，tag "media" / "bigMediaNarrow"）。
             // 只在“媒体控件样式=系统模板”时 useNativeTemplateCard 才会放行到这里。
-            boolean media = (tpl != null && tpl.contains("MediaStyle")) || item.isMedia;
-            if (media) {
-                return buildMessagingView(sysui, n, big, item);
+        boolean media = (tpl != null && tpl.contains("MediaStyle")) || item.isMedia;
+        if (media) {
+            return buildMessagingView(sysui, n, big, item);
+        }
+        boolean bigPicture = tpl != null && tpl.contains("BigPictureStyle");
+        if (bigPicture && big) {
+            try {
+                View pictureView = buildBigPictureView(sysui, inj, n, item);
+                if (pictureView != null) return pictureView;
+            } catch (Throwable t) {
+                Log.w(TAG, "miui classic big picture build failed pkg=" + item.pkg, t);
             }
-            // InboxStyle：expanded 用 miui_notification_template_material_inbox（原生
+            Log.w(TAG, "miui classic big picture build null pkg=" + item.pkg
+                    + "; fallback bigBase");
+        }
+        // InboxStyle：expanded 用 miui_notification_template_material_inbox（原生
             // NotificationRowContentBinderImpl$Companion 里内联构建，没有单独公开方法，这里
             // 按同一 smali 序列用反射重建）。contracted 仍是 buildBaseContent。
             if (big && inbox) {
@@ -160,11 +171,112 @@ final class MiuiClassicTemplateFactory {
             return v;
         } catch (Throwable t) {
             Log.w(TAG, "miui classic build failed pkg=" + item.pkg + " big=" + big, t);
-            return null;
+        return null;
+    }
+}
+
+// ------------------------------------------------------------------ BigPicture 模板
+
+    /**
+    * 复刻 NotificationRowContentBinderImpl$Companion 的 BigPictureStyle 分支：
+    * BuilderRemoteViews(appInfo, miui_notification_template_material_big_picture)
+    * -> resetStandardTemplateWithActions -> handleProgressBar
+    * -> [无进度] handleChronometerAndTime -> handleBigContentTitle -> handleText
+    * -> summaryText -> setImageViewIcon -> pictureContentDescription
+    * -> handleActions -> handleAppIconInternal -> handleBackground。
+    */
+    private static View buildBigPictureView(Context sysui, Object inj, Notification n,
+    DataStore.Item item) throws Throwable {
+        Notification.Builder builder = Notification.Builder.recoverBuilder(sysui, n);
+        Notification.Style style = builder.getStyle();
+        if (!(style instanceof Notification.BigPictureStyle)) return null;
+        android.graphics.drawable.Icon picture = null;
+        try {
+            Object value = style.getClass().getMethod("getBigPicture").invoke(style);
+            if (value instanceof android.graphics.drawable.Icon) {
+                picture = (android.graphics.drawable.Icon) value;
+            }
+        } catch (ReflectiveOperationException | RuntimeException ignored) { }
+        if (picture == null && item.bigPicture == null) return null;
+
+        ClassLoader cl = sysui.getClassLoader();
+        Class<?> impl = Class.forName(
+        "com.android.systemui.statusbar.notification.row.NotificationRowContentBinderInjectorImpl",
+        false, cl);
+        Class<?> brvCls = Class.forName(
+        "com.android.systemui.statusbar.notification.row.NotificationRowContentBinderInjectorImpl$BuilderRemoteViews",
+        false, cl);
+        int layoutId = sysui.getResources().getIdentifier(
+        "miui_notification_template_material_big_picture", "layout", "com.android.systemui");
+        if (layoutId == 0) return null;
+        java.lang.reflect.Constructor<?> ctor =
+        brvCls.getDeclaredConstructor(android.content.pm.ApplicationInfo.class, int.class);
+        ctor.setAccessible(true);
+        Object brv = ctor.newInstance(sysui.getApplicationInfo(), layoutId);
+        if (!(brv instanceof RemoteViews)) return null;
+        RemoteViews rv = (RemoteViews) brv;
+
+        callStatic(impl, "resetStandardTemplateWithActions", new Class<?>[]{brvCls}, brv);
+        Object hp = callStatic(impl, "handleProgressBar",
+        new Class<?>[]{Notification.class, brvCls}, n, brv);
+        boolean hasProgress = Boolean.TRUE.equals(hp);
+        if (!hasProgress) {
+            callStatic(impl, "handleChronometerAndTime",
+            new Class<?>[]{brvCls, Notification.class, Context.class}, brv, n, sysui);
         }
+        callStatic(impl, "handleBigContentTitle",
+        new Class<?>[]{brvCls, Notification.class, boolean.class, Context.class},
+        brv, n, hasProgress, sysui);
+        callStatic(impl, "handleText",
+        new Class<?>[]{brvCls, Notification.class, boolean.class, Context.class},
+        brv, n, hasProgress, sysui);
+
+        if (n.extras != null && n.extras.containsKey("android.summaryText")) {
+            CharSequence summary = n.extras.getCharSequence("android.summaryText");
+            try {
+                Object span = callStatic(impl, "processTextSpans",
+                new Class<?>[]{Context.class, CharSequence.class}, sysui, summary);
+                if (span instanceof CharSequence) summary = (CharSequence) span;
+            } catch (Throwable ignored) {
+            }
+            int textId = sysui.getResources().getIdentifier("text", "id", "com.android.systemui");
+            if (textId != 0 && summary != null) {
+                rv.setTextViewText(textId, summary);
+                rv.setViewVisibility(textId, View.VISIBLE);
+            }
+        }
+
+        int pictureId = sysui.getResources().getIdentifier(
+        "big_picture", "id", "com.android.systemui");
+        if (pictureId == 0) return null;
+        if (picture != null) {
+            rv.setImageViewIcon(pictureId, picture);
+        } else {
+            rv.setImageViewBitmap(pictureId, item.bigPicture);
+        }
+        if (n.extras != null) {
+            CharSequence desc = n.extras.getCharSequence("android.pictureContentDescription");
+            if (desc != null && !android.text.TextUtils.isEmpty(desc)) {
+                rv.setContentDescription(pictureId, desc);
+            }
+        }
+
+        callStatic(impl, "handleActions",
+        new Class<?>[]{brvCls, Notification.class, Context.class}, brv, n, sysui);
+        Method appIcon = inj.getClass().getMethod("handleAppIconInternal",
+        RemoteViews.class, Notification.class, Context.class, boolean.class);
+        appIcon.setAccessible(true);
+        appIcon.invoke(inj, rv, n, sysui, true);
+        callStatic(impl, "handleBackground",
+        new Class<?>[]{Notification.class, brvCls}, n, brv);
+
+        FrameLayout parent = new FrameLayout(sysui);
+        View v = rv.apply(sysui, parent);
+        Log.i(TAG, "miui classic bigpicture built pkg=" + item.pkg);
+        return v;
     }
 
-    // ------------------------------------------------------------------ Inbox 模板
+// ------------------------------------------------------------------ Inbox 模板
 
     private static Object callStatic(Class<?> cls, String name, Class<?>[] types, Object... args)
             throws Throwable {

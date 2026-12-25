@@ -3000,17 +3000,17 @@ public final class NotificationOverlayView extends FrameLayout {
      * 的模板依赖 MIUI wrapper 的额外 onContentUpdated 修正，暂时仍走原来的自绘实现。
      */
     private boolean useNativeTemplateCard(DataStore.Item item) {
-        // P2 迁移：除大图（BigPictureStyle）、媒体、RemoteInput 回复以外的通知类型
+        // P2 迁移：除媒体、RemoteInput 回复以外的通知类型
         // 全部走原生模板（普通文字/BigText/普通按钮/进度/Inbox/Messaging/IM 头像）。
-        // 大图、媒体、RemoteInput 回复仍按原自绘实现保留。
+        // BigPicture 也走原生模板（big 内容由 MiuiClassicTemplateFactory 的
+        // 原生 BigPicture 分支构造）；媒体、RemoteInput 回复按原自绘实现保留。
         if (item == null || item.sbn == null) return false;
         // 媒体：只有“媒体控件样式 = 系统模板”时才走原生模板（framework 2025 media 模板）；
         // 小米原生 / 安卓原生 / 基本功能 三个旧的自绘样式继续保留，由 createRow 的旧分支处理。
         if (isMediaNotification(item)) {
             return mediaControlStyle == ConfigStore.MEDIA_STYLE_TEMPLATE;
         }
-        if (item.bigPicture != null) return false;
-        if (hasFreeFormReply(item)) return false;
+		if (hasFreeFormReply(item)) return false;
         return true;
     }
 
