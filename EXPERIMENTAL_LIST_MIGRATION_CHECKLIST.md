@@ -45,6 +45,13 @@
 - [ ] 旧 `RowTouch` 在新列表路径中失效/移除。
 - [ ] 每种类型区分“原生已搬、近似、未搬”，不得以“看起来相似”代替完整结构复刻。
 
+### 组内子通知玻璃背景缩放（2026-12-25 真机确认）
+
+- [x] 问题：组展开/收起时，第二个子通知的图标/文字随缩放变窄，但玻璃卡片边界几乎不变。
+- [x] 根因：`NotificationBackgroundView` 继承 `PropertiesFrameLayout`，它的 `setScaleX/Y` 只写逻辑 `_scaleX/_scaleY`，`onPropertiesUpdate()` 为空，未写回 super View 的 scale；`getScaleX()` 看似 .95，但实际绘制/矩阵仍是 1。content 是普通 View，所以缩放生效。
+- [x] 修复：`applyContentLayerState` 在 `setScaleX/Y` 之后调用 `setSuperScaleX/Y`。用户用临时彩色层级边界线确认玻璃边界现在与 content 边界一起缩放；临时彩线/边界日志已删除。
+- [ ] 该修复依赖本机 `PropertiesFrameLayout` 的 super setter；若设备无该方法会回退普通 View scale。未验证其他 ROM。
+
 ### 当前仍需要 `SpecialRow` 的节点（2026-12-25 代码核对）
 
 - [ ] **媒体样式 = 小米原生 `MEDIA_STYLE_MIUI`（0）**：`module-media` 走 `mediaCards.create` 的旧自绘全媒体卡。

@@ -1345,10 +1345,23 @@ interface MediaCards {
             NativeRowBackgroundPort surface = (NativeRowBackgroundPort) fullSurface;
             surface.background.setScaleX(state.layerBackgroundScaleX);
             surface.background.setScaleY(state.layerBackgroundScaleY);
+            applySuperScale(surface.background, state.layerBackgroundScaleX, state.layerBackgroundScaleY);
             surface.background.setAlpha(clamp01(state.layerBackgroundAlpha));
             surface.content.setScaleX(state.layerContentScaleX);
             surface.content.setScaleY(state.layerContentScaleY);
             surface.content.setAlpha(clamp01(state.layerContentAlpha));
+        }
+
+        /**
+         * NotificationBackgroundView extends PropertiesFrameLayout, whose
+         * setScaleX() only writes the logical _scaleX field. Rendering and matrix
+         * transforms use the super View scale, so the super setter is required.
+         */
+        private void applySuperScale(View view, float sx, float sy) {
+            try {
+                view.getClass().getMethod("setSuperScaleX", float.class).invoke(view, sx);
+                view.getClass().getMethod("setSuperScaleY", float.class).invoke(view, sy);
+            } catch (ReflectiveOperationException | RuntimeException ignored) { }
         }
 
         private float clamp01(float value) {
