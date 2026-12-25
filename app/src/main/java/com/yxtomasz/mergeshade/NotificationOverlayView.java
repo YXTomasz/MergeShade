@@ -400,10 +400,8 @@ public final class NotificationOverlayView extends FrameLayout {
     private View.OnTouchListener managedOriginTouch;
     /**
      * 当前这一代行的触摸监听器。必须用强引用映射并在 rebuild 时清空：
-     * RowTouch 强引用整行 View，若作为 WeakHashMap 的 value 反向持有 key，弱 key 永远无法回收，
      * 每次重建都会把整棵旧卡片 View 树留在堆里（曾导致 SystemUI Java 堆 OOM）。
      */
-    private final Map<View, View.OnTouchListener> rowTouchMap = new java.util.IdentityHashMap<>();
     private boolean managedOriginClickable;
     private boolean managedOriginFocusable;
     private View managedPlaceholder;
@@ -799,7 +797,7 @@ public final class NotificationOverlayView extends FrameLayout {
     private View firstVisibleNotificationCard(View v) {
         if (v == null || v.getVisibility() != View.VISIBLE
                 || v.getWidth() <= 0 || v.getHeight() <= 0) return null;
-        if (v != listContainer && (rowTouchMap.containsKey(v) || rowItems.containsKey(v))) return v;
+        if (v != listContainer && rowItems.containsKey(v)) return v;
         if (v instanceof ViewGroup) {
             ViewGroup g = (ViewGroup) v;
             for (int i = 0; i < g.getChildCount(); i++) {
@@ -1016,7 +1014,6 @@ public final class NotificationOverlayView extends FrameLayout {
                     @Override public View create(DataStore.Item item) {
                         View card = createRow(item, false);
                         // Do not attach the old notification-row gesture handler to the new host.
-                        rowTouchMap.remove(card);
                         card.setOnTouchListener(null);
                 return card;
             }
@@ -1035,7 +1032,6 @@ public final class NotificationOverlayView extends FrameLayout {
                         applyImAvatarDisplayModeToNative(content, item);
                     }
                     @Override public void release(View card) {
-                        rowTouchMap.remove(card);
                         mediaRefs.removeIf(ui -> isDescendantOf(ui.elapsed, card));
                         rowTitleViews.remove(card);
                         rowBodyViews.remove(card);
@@ -1304,7 +1300,6 @@ public final class NotificationOverlayView extends FrameLayout {
                     || x.progressMax != y.progressMax
                     || x.progressIndeterminate != y.progressIndeterminate;
             if (!liveDiff && !timeDiff) continue;
-            // RowTouch / 按钮回调持有的是建行时的旧 Item；同步这些实时字段，避免回调看到过期标题或进度。
             x.time = y.time;
             x.title = y.title;
             x.text = y.text;
@@ -1415,8 +1410,6 @@ public final class NotificationOverlayView extends FrameLayout {
                         ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
                 h.setOnClickListener(v -> listener.onClick(it));
             }
-            View.OnTouchListener otl = rowTouchMap.get(holder);
-            if (otl instanceof RowTouch) ((RowTouch) otl).updateItem(item);
             rowItems.put(holder, item);
             holder.requestLayout();
             return true;
@@ -1619,8 +1612,6 @@ public final class NotificationOverlayView extends FrameLayout {
         richRefs.clear();
         progressRefs.clear();
         rowActions.clear();
-        // RowTouch.value 强引用已移除的旧行；不清理会让 WeakHashMap 退化成“永久强持有所有历史卡片”。
-        rowTouchMap.clear();
         stopMediaTicker();
         mediaRefs.clear();
 
@@ -1916,12 +1907,6 @@ public final class NotificationOverlayView extends FrameLayout {
         }
         groupItem.clearable = groupClearable;
         // 单击/长按都展开分组，左右滑动删除整组（不可删时回弹）
-        RowTouch summaryTouch = new RowTouch(summaryCard, groupItem, true,
-                () -> toggleGroup(pkg, block, chevron),
-                () -> toggleGroup(pkg, block, chevron),
-                true);
-        rowTouchMap.put(summaryCard, summaryTouch);
-        summaryCard.setOnTouchListener(summaryTouch);
         LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         slp.bottomMargin = 0;
@@ -1955,7 +1940,6 @@ public final class NotificationOverlayView extends FrameLayout {
         }
 
         header.setOnClickListener(v -> toggleGroup(pkg, block, chevron));
-        // 标题栏自身只有点击处理、没有 RowTouch。正常情况下 ScrollView 会拦截纵向拖动；
         // 但折叠动画后曾出现拦截不生效，起手在标题栏就无法滚动。这里像卡片一样补一条
         // 纯纵向的手势转交：没超过阈值时不消费，点击展开/折叠保持原样。
         header.setOnTouchListener(new GroupHeaderDragTouch());
@@ -2249,9 +2233,6 @@ public final class NotificationOverlayView extends FrameLayout {
                     // 原生 NotificationContentView 会给它 set mExpandClickListener（点击展开通知）。
                     // 本工程把“展开”映射为进入模态 → 箭头点击 = 长按进入模态（beginManagePress）。
                     attachNativeExpandButtonClick(nativeView, holder, item);
-                    RowTouch touch = new RowTouch(holder, item, true);
-                    rowTouchMap.put(holder, touch);
-                    holder.setOnTouchListener(touch);
                     return holder;
                 }
             } catch (Throwable t) {
@@ -2437,9 +2418,6 @@ public final class NotificationOverlayView extends FrameLayout {
         }
 
         // 常驻/不可清除的通知也允许左右滑动，只是松手必定回弹
-        RowTouch touch = new RowTouch(row, item, true);
-        rowTouchMap.put(row, touch);
-        row.setOnTouchListener(touch);
         return row;
     }
 
@@ -4918,9 +4896,6 @@ public final class NotificationOverlayView extends FrameLayout {
                 theme != null ? theme.playBg : 0x33FFFFFF);
         addMediaProgressSection(card, item, androidStyle, padH, onColor);
 
-        final RowTouch touch = new RowTouch(card, item, true);
-        rowTouchMap.put(card, touch);
-        card.setOnTouchListener(touch);
         return card;
     }
 
@@ -4930,9 +4905,6 @@ public final class NotificationOverlayView extends FrameLayout {
         row.setBackground(cardBackground());
         row.setClickable(true);
         row.setFocusable(true);
-        final RowTouch touch = new RowTouch(row, item, true);
-        rowTouchMap.put(row, touch);
-        row.setOnTouchListener(touch);
         return row;
     }
 
@@ -5219,439 +5191,8 @@ public final class NotificationOverlayView extends FrameLayout {
 
     private static final float PULL_TO_DISMISS_FRACTION = 0.42f; // 越界超过 maxOver 的比例 → 收起
 
-    /** 列表滚动时卡片不进入按压/长按/滑删：清掉所有卡片上挂着的长按计时并恢复按压缩放。 */
-    private void cancelRowPressForScroll() {
-        for (View.OnTouchListener l : rowTouchMap.values()) {
-            if (l instanceof RowTouch) ((RowTouch) l).cancelPress();
-        }
-    }
 
     // ---------------------------------------------------------------- 手势：跟手滑删 / 点击 / 长按
-
-    private final class RowTouch implements View.OnTouchListener {
-        private final View row;
-        private DataStore.Item item;
-        private final boolean swipeEnabled;
-        private final Runnable tapAction;
-        private final Runnable longPressAction;
-        private final boolean dismissGroup;
-        private final float slop;
-        private final int longPressTimeout;
-        private final float density;
-
-        private float downX;
-        private float downY;
-        private boolean dragging;
-        private boolean decided;
-        private boolean counted;
-        private boolean longPressed;
-        private boolean cancelled;
-        private VelocityTracker vt;
-        private int moveCount;
-        private float lastSampleX;
-        private long lastSampleT;
-        private float lastSampleVx;
-        // 纵向拖动（不管列表能否滚动）整段交给 scrollView：滚动/越界/回弹都在 scrollView 里
-        private boolean vDragging;
-
-        // 长按计时自己维护，位移全部用 raw 屏幕坐标判断。
-        // 不能用 GestureDetector 的局部坐标：按下后卡片缩到 0.94，父容器逆变换会把
-        // MOVE 的局部坐标按 1/0.94 放大，离中心越远偏移越大（卡片右侧时间区域会超出
-        // touch slop），长按计时就会被误判成滑动而取消，表现成「只有按压动画不进管理」。
-        private final Runnable longPressTask = new Runnable() {
-            @Override
-            public void run() {
-                if (dragging || longPressed || cancelled || isManaging() || vDragging) return;
-                if (externalExiting > 0 || row.getParent() == null || row.getWindowToken() == null) return;
-                longPressed = true;
-                TouchTrace.ev("ROW_LONG_PRESS", "pkg=" + item.pkg + " longPressAction="
-                        + (longPressAction != null));
-                row.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS);
-                if (longPressAction != null) {
-                    resetPressScale();
-                    longPressAction.run();
-                } else {
-                    beginManagePress(row, item);
-                }
-            }
-        };
-
-        RowTouch(final View row, final DataStore.Item item, boolean swipeEnabled) {
-            this(row, item, swipeEnabled, null, null, false);
-        }
-
-        /** 原位 content 重绑后把旧快照换成新快照（同一 row 对象的 RowTouch，不重建触摸状态）。 */
-        void updateItem(DataStore.Item newItem) {
-            this.item = newItem;
-        }
-
-        /** 列表滚动接管时：取消本次按压（停掉长按计时并恢复缩放）。 */
-        void cancelPress() {
-            if (longPressed || dragging || cancelled) return;
-            cancelled = true;
-            decided = true;
-            row.removeCallbacks(longPressTask);
-            resetPressScale();
-        }
-
-        /**
-         * tapAction 非空时点击回调它（分组摘要卡点按=展开），否则打开通知。
-         * longPressAction 非空时长按回调它（分组摘要卡长按=展开），否则进入通知管理。
-         * dismissGroup 为 true 时滑掉后按包名清除整组（分组摘要卡），否则只清除当前条目。
-         */
-        RowTouch(final View row, final DataStore.Item item, boolean swipeEnabled,
-                 Runnable tapAction, Runnable longPressAction, boolean dismissGroup) {
-            this.row = row;
-            this.item = item;
-            this.swipeEnabled = swipeEnabled;
-            this.tapAction = tapAction;
-            this.longPressAction = longPressAction;
-            this.dismissGroup = dismissGroup;
-            Context ctx = row.getContext();
-            // SwipeHelper 构造：mPagingTouchSlop = getScaledPagingTouchSlop()；
-            // mLongPressTimeout = getLongPressTimeoutMillis() * 1.5。
-            this.slop = ViewConfiguration.get(ctx).getScaledPagingTouchSlop();
-            this.longPressTimeout = Math.round(ViewConfiguration.getLongPressTimeout() * 1.5f);
-            this.density = ctx.getResources().getDisplayMetrics().density;
-        }
-
-        @Override
-        public boolean onTouch(View v, MotionEvent ev) {
-            TouchTrace.ev("ROW_TOUCH", TouchTrace.motion(ev) + " pkg=" + item.pkg
-                    + " key=" + item.key + " vDragging=" + vDragging + " dragging=" + dragging
-                    + " longPressed=" + longPressed + " decided=" + decided + " cancelled=" + cancelled
-                    + " tapAction=" + (tapAction != null));
-            switch (ev.getActionMasked()) {
-                case MotionEvent.ACTION_DOWN:
-                    downX = ev.getRawX();
-                    downY = ev.getRawY();
-                    dragging = false;
-                    decided = false;
-                    // 上一次失败的 snap-back 若还没结束就被新的 DOWN 取消，它的
-                    // withEndAction 不会执行；这里必须先归还 busyRows，否则永久 isBusy()
-                    // 会让 refreshNow 一直只 postDelayed 80ms，删除后不补位、新通知也不刷新。
-                    if (counted) {
-                        counted = false;
-                        setRowBusy(-1);
-                    }
-                    longPressed = false;
-                    cancelled = false;
-                    vDragging = false;
-                    recycle();
-                    vt = VelocityTracker.obtain();
-                    trackVelocity(ev);
-                    moveCount = 0;
-                    lastSampleX = ev.getRawX();
-                    lastSampleT = ev.getEventTime();
-                    lastSampleVx = 0f;
-                    // 按压缩小反馈从手指按下就开始
-                    row.animate().cancel();
-                    row.setTranslationX(0f);
-                    setSwipeContentAlpha(row, 1f);
-                    // 原生 STATE_TOUCH_DOWN：scaleX/scaleY = 0.9，使用 miuix 物理弹簧 touchEase。
-                    float touchDownAmp = Math.max(Math.abs(row.getScaleX() - 0.9f),
-                            Math.abs(row.getScaleY() - 0.9f));
-                    MiuixSpringEase.Spring touchDownEase = MiuixSpringEase.pressDown(
-                            touchDownAmp, MiuixSpringEase.MIN_VISIBLE_SCALE);
-                    row.animate().scaleX(0.9f).scaleY(0.9f)
-                            .setDuration(touchDownEase.durationMs())
-                            .setInterpolator(touchDownEase)
-                            .start();
-                    row.removeCallbacks(longPressTask);
-                    row.postDelayed(longPressTask, longPressTimeout);
-                    return true;
-
-                case MotionEvent.ACTION_MOVE: {
-                    if (vDragging) {
-                        // 纵向拖动整段归 scrollView（含长按之后才开始的拖动）
-                        scrollView.handleRowDragEvent(ev);
-                        return true;
-                    }
-                    if (longPressed) {
-                        // 已进入管理态（长按菜单），卡片不再自己处理
-                        return true;
-                    }
-                    float dx = ev.getRawX() - downX;
-                    float dy = ev.getRawY() - downY;
-                    trackVelocity(ev);
-                    long sampleDt = ev.getEventTime() - lastSampleT;
-                    if (sampleDt > 0) {
-                        lastSampleVx = (ev.getRawX() - lastSampleX) * 1000f / sampleDt;
-                        lastSampleX = ev.getRawX();
-                        lastSampleT = ev.getEventTime();
-                        moveCount++;
-                    }
-                    // SwipeHelper.onInterceptTouchEvent：ambiguous gesture 时 paging slop
-                    // 乘以 ViewConfiguration.getAmbiguousGestureMultiplier()。
-                    float effectiveSlop = slop;
-                    if (ev.getClassification()
-                            == MotionEvent.CLASSIFICATION_AMBIGUOUS_GESTURE) {
-                        effectiveSlop *= ViewConfiguration.getAmbiguousGestureMultiplier();
-                    }
-                    if (!decided && (Math.abs(dx) > effectiveSlop
-                            || Math.abs(dy) > effectiveSlop)) {
-                        if (Math.abs(dy) >= Math.abs(dx)) {
-                            // 纵向拖动（无论列表能否滚动、是否在边界）：交给 scrollView 处理。
-                            // 注意：长按计时不清——按住不动超时仍进长按；长按后继续纵向拖动也走这里，
-                            // 文档说“无缝衔接”：已进入管理态就先退出管理态，再把这段拖动交给列表。
-                            vDragging = true;
-                            decided = true;
-                            TouchTrace.ev("ROW_VERTICAL_START", "dy=" + TouchTrace.fmt(dy)
-                                    + " dx=" + TouchTrace.fmt(dx) + " pkg=" + item.pkg);
-                            row.animate().cancel();
-                            row.setScaleX(1f);
-                            row.setScaleY(1f);
-                            if (longPressed) {
-                                // 长按后未松手直接纵向拖动：撤销管理态，手势无缝交给列表滚动
-                                exitManageMode(false);
-                                longPressed = false;
-                                row.removeCallbacks(longPressTask);
-                            }
-                            scrollView.handleRowDragDown();
-                            // 用手指当前点合成 DOWN：起始坐标就是当前触点（之前的长按期间手指没动）
-                            scrollView.handleRowDragEvent(ev);
-                            return true;
-                        }
-                        decided = true;
-                        // 水平滑动才算“滑动”：取消长按，进入滑删
-                        row.removeCallbacks(longPressTask);
-                        if (swipeEnabled && !longPressed) {
-                            dragging = true;
-                            counted = true;
-                            TouchTrace.ev("ROW_HORIZONTAL_START", "dx=" + TouchTrace.fmt(dx)
-                                    + " dy=" + TouchTrace.fmt(dy) + " pkg=" + item.pkg);
-                            row.animate().cancel();
-                            row.setScaleX(1f);
-                            row.setScaleY(1f);
-                            setRowBusy(+1);
-                            ViewGroup parent = (ViewGroup) row.getParent();
-                            if (parent != null) parent.requestDisallowInterceptTouchEvent(true);
-                        }
-                    }
-                    if (dragging) {
-                        int w = Math.max(1, row.getMeasuredWidth());
-                        // SwipeHelper.onTouchEvent 的非可删除项约束：
-                        // 超过宽度后封顶到 0.3 * width；未超过宽度时按
-                        // sign(dx) * 0.3 * width * sin(|dx| / width * π/2) 施加阻力。
-                        float translation = dx;
-                        if (!item.clearable) {
-                            float absDx = Math.abs(dx);
-                            float sign = dx < 0 ? -1f : (dx > 0 ? 1f : 0f);
-                            float constrainedMax = w * 0.3f;
-                            if (absDx >= w) {
-                                translation = sign * constrainedMax;
-                            } else {
-                                double ratio = absDx / (float) w;
-                                translation = sign * (float) (constrainedMax
-                                        * Math.sin(ratio * Math.PI / 2.0));
-                            }
-                        }
-                        row.setTranslationX(translation);
-                        float p = Math.max(0f, Math.min(1f, Math.abs(translation) / w));
-                        setSwipeContentAlpha(row, 1f - p);
-                        return true;
-                    }
-                    return true;
-                }
-
-                case MotionEvent.ACTION_UP: {
-                    row.removeCallbacks(longPressTask);
-                    if (vDragging) {
-                        TouchTrace.ev("ROW_DRAG_UP", "pkg=" + item.pkg + " dy="
-                                + TouchTrace.fmt(ev.getRawY() - downY));
-                        // 必须把松手事件交回 scrollView：否则它收不到 ACTION_UP，overTop/overAccum
-                        // 不会复位，也不会启动回弹，通知列表就会停在越界位置（下次从卡片拖动还会续接旧状态）。
-                        scrollView.handleRowDragEvent(ev);
-                        vDragging = false;
-                        longPressed = false;
-                        recycle();
-                        return true;
-                    }
-                    trackVelocity(ev);
-                    if (dragging) {
-                        if (vt != null) {
-                            vt.computeCurrentVelocity(1000, SWIPE_MAX_VELOCITY * density);
-                        }
-                        float vx = vt != null ? vt.getXVelocity() : 0f;
-                        if (vx == 0f && moveCount >= 2) {
-                            // 少数触摸序列的 VelocityTracker 在 UP 时给 0；保底用最后两次采样的
-                            // 瞬时速度，避免快速短滑被误判成慢拖。
-                            vx = lastSampleVx;
-                        }
-                        finishSwipe(row.getTranslationX(), vx);
-                    } else if (!longPressed && !cancelled) {
-                        float dx = ev.getRawX() - downX;
-                        float dy = ev.getRawY() - downY;
-                        boolean tap = !decided
-                                && Math.abs(dx) <= slop && Math.abs(dy) <= slop;
-                        resetPressScale();
-                        if (tap) {
-                            TouchTrace.ev("ROW_TAP", "pkg=" + item.pkg + " tapAction="
-                                    + (tapAction != null) + " longPressed=" + longPressed);
-                            if (tapAction != null) tapAction.run();
-                            else listener.onClick(item);
-                        }
-                    }
-                    vDragging = false;
-                    recycle();
-                    return true;
-                }
-
-                case MotionEvent.ACTION_CANCEL:
-                    row.removeCallbacks(longPressTask);
-                    cancelled = true;
-                    TouchTrace.ev("ROW_CANCEL", "pkg=" + item.pkg + " vDragging=" + vDragging
-                            + " dragging=" + dragging + " longPressed=" + longPressed);
-                    if (vDragging) {
-                        vDragging = false;
-                        MotionEvent c = MotionEvent.obtain(ev);
-                        scrollView.handleRowDragEvent(c);
-                        c.recycle();
-                        recycle();
-                        return true;
-                    }
-                    try {
-                        trackVelocity(ev);
-                    } catch (Throwable ignored) {
-                    }
-                    if (!longPressed) resetPressScale();
-                    if (dragging) {
-                        finishSwipe(row.getTranslationX(), 0f);
-                    }
-                    recycle();
-                    return true;
-
-                default:
-                    return false;
-            }
-        }
-
-        private void finishSwipe(float dx, float vx) {
-            dragging = false;
-            int w = row.getMeasuredWidth();
-            if (w <= 0) w = dp(320);
-            float threshold = w * DISMISS_FRACTION;
-            boolean far = Math.abs(dx) > threshold;
-            boolean fast = Math.abs(vx) > DISMISS_ESCAPE_VELOCITY * density
-                    && Math.signum(vx) == Math.signum(dx);
-            boolean dismiss = item.clearable && (far || fast);
-            Log.i(MergeShadeModule.TAG, "row swipe up pkg=" + item.pkg + " dx=" + dx
-                    + " w=" + w + " vx=" + vx + " far=" + far + " fast=" + fast
-                    + " clearable=" + item.clearable + " dismiss=" + dismiss
-                    + " escapeV=" + (DISMISS_ESCAPE_VELOCITY * density)
-                    + " moves=" + moveCount + " lastSampleVx=" + lastSampleVx);
-            if (dismiss) {
-                float dir = (float) (fast ? Math.signum(vx) : Math.signum(dx));
-                if (dir == 0f) dir = dx >= 0 ? 1f : -1f;
-                // MiuiNotificationSwipeCallback.getTotalTranslationLength：screen width。
-                float target = dir * getResources().getDisplayMetrics().widthPixels;
-                // NotificationSwipeHelper.dismissChild(view, velocity, !swipedFastEnough)。
-                // 快速轻甩走 fling dismiss；够远但慢的走 ACCELERATE_DECELERATE，时长
-                // min(100, |target - translation| * 1000 / |velocity|)。
-                android.animation.TimeInterpolator interpolator;
-                long duration;
-                if (fast) {
-                    interpolator = new DecelerateInterpolator(1.6f);
-                    duration = 180;
-                } else {
-                    interpolator = new android.view.animation.AccelerateDecelerateInterpolator();
-                    long byVelocity = Math.round(Math.abs(target - dx) * 1000f
-                            / Math.max(1f, Math.abs(vx)));
-                    duration = Math.min(100L, byVelocity);
-                }
-                row.animate().translationX(target).alpha(0f)
-                        .setDuration(duration)
-                        .setInterpolator(interpolator)
-                        .withEndAction(() -> {
-                            // 不再直接 setVisibility(GONE)：让 setItems 的 startExternalExit 通过
-                            // animateCollapse 把这一行高度平滑收成 0，下方行跟着滑上来（原生补位逻辑）。
-                            // 只把触摸/点击关掉，避免动画期间被点到。
-                            row.setOnTouchListener(null);
-                            row.setClickable(false);
-                            if (counted) {
-                                counted = false;
-                                setRowBusy(-1);
-                            }
-                            if (dismissGroup) listener.onDismissPackage(item.pkg);
-                            else listener.onDismiss(item);
-                        }).start();
-            } else {
-                // 没滑够：SwipeHelper.snapChild → PhysicsAnimator δ
-                // mSnapBackSpringConfig(stiffness 550, damping 0.52)；这里用同参数的 Miuix spring 等效步进。
-                float startTranslation = row.getTranslationX();
-                float startContentAlpha = row instanceof ListNotificationRow
-                        ? ((ListNotificationRow) row).getSwipeContentAlpha() : row.getAlpha();
-                MiuixSpringEase.Spring snapBack = MiuixSpringEase.swipeSnapBack(
-                        startTranslation, MiuixSpringEase.MIN_VISIBLE_PIXELS);
-                row.animate().translationX(0f).alpha(1f)
-                        .setDuration(snapBack.durationMs())
-                        .setInterpolator(snapBack)
-                        .withEndAction(() -> {
-                            if (counted) {
-                                counted = false;
-                                setRowBusy(-1);
-                            }
-                            setSwipeContentAlpha(row, 1f);
-                        }).start();
-                if (row instanceof ListNotificationRow) {
-                    android.animation.ValueAnimator contentAlpha = android.animation.ValueAnimator
-                            .ofFloat(startContentAlpha, 1f);
-                    contentAlpha.setDuration(snapBack.durationMs());
-                    contentAlpha.setInterpolator(snapBack);
-                    contentAlpha.addUpdateListener(a -> setSwipeContentAlpha(
-                            row, Math.max(0f, Math.min(1f, (float) a.getAnimatedValue()))));
-                    contentAlpha.start();
-                }
-            }
-        }
-
-        private void resetPressScale() {
-            row.animate().cancel();
-            float scaleUpAmp = Math.max(Math.abs(1f - row.getScaleX()),
-                    Math.abs(1f - row.getScaleY()));
-            MiuixSpringEase.Spring pressUpEase = MiuixSpringEase.pressUp(
-                    scaleUpAmp, MiuixSpringEase.MIN_VISIBLE_SCALE);
-            row.animate().scaleX(1f).scaleY(1f).setDuration(pressUpEase.durationMs())
-                    .setInterpolator(pressUpEase).start();
-        }
-
-        /** SwipeHelper.updateSwipeProgressFromOffset → ExpandableNotificationRow.setContentAlpha。 */
-        private void setSwipeContentAlpha(View target, float alpha) {
-            if (target instanceof ListNotificationRow) {
-                ((ListNotificationRow) target).setSwipeContentAlpha(alpha);
-            } else {
-                target.setAlpha(alpha);
-            }
-        }
-
-        /**
-         * SwipeHelper 在 NotificationStackScrollLayout 的稳定坐标空间里喂 VelocityTracker。
-         * 本工程的 OnTouchListener 挂在会被按下动画缩到 0.9 的行上，ev 是行局部坐标
-         * （ViewGroup 会按行的 inverse matrix 变换）；直接喂给 VelocityTracker 会让速度
-         * 随缩放动画畸变甚至反向。这里复制事件并把位置改成 raw（屏幕稳定坐标）后再采样。
-         */
-        private void trackVelocity(MotionEvent ev) {
-            if (vt == null) return;
-            try {
-                MotionEvent stable = MotionEvent.obtain(ev);
-                stable.setLocation(ev.getRawX(), ev.getRawY());
-                vt.addMovement(stable);
-                stable.recycle();
-            } catch (Throwable t) {
-                try {
-                    vt.addMovement(ev);
-                } catch (Throwable ignored) {
-                }
-            }
-        }
-
-        private void recycle() {
-            if (vt != null) {
-                vt.recycle();
-                vt = null;
-            }
-        }
-    }
 
     private void setRowBusy(int delta) {
         busyRows = Math.max(0, busyRows + delta);
@@ -5764,7 +5305,6 @@ public final class NotificationOverlayView extends FrameLayout {
                 creatingModalCopy = false;
             }
             if (inner != null) {
-                rowTouchMap.remove(inner);
                 inner.setOnTouchListener(null);
                 inner.setClickable(false);
                 inner.setFocusable(false);
@@ -5821,7 +5361,6 @@ public final class NotificationOverlayView extends FrameLayout {
         } finally {
             creatingModalCopy = false;
         }
-        rowTouchMap.remove(copy);
         copy.setOnTouchListener(null);
         copy.setClickable(false);
         copy.setFocusable(false);

@@ -21,7 +21,7 @@ import java.util.concurrent.TimeUnit;
  * 触摸测试记录器（只在 App 设置打开「触摸测试记录」时才会在通知标题旁出现录制按钮）。
  *
  * 录制内容：每个 MotionEvent 的原始坐标/压力/指针、关键状态快照、触摸传导层
- * （Overlay dispatch → 子 View / RowTouch → BounceScrollView intercept/touch → handleMove）、
+ * （Overlay dispatch → 子 View / TreeRow → BounceScrollView intercept/touch → handleMove）、
  * 关键帧（拖动每帧 translation/scroll/overTop/overAccum、回弹每帧 pos/vel）、
  * 函数激活标记（分组展开/折叠、rowDrag、springBack 等）。
  *

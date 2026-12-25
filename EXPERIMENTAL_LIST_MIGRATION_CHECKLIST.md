@@ -50,7 +50,7 @@
 - [x] RemoteViews 交互已验证：点击按钮 PendingIntent、横滑、删除、更新、长按进入模态；并确认不误伤普通通知。
 - [ ] 原生“不重要通知”独立页仍未实现：当前只是临时的并回主列表方案，非原生 Fold 页面/聚合入口；后续按 `FoldNotifManagerImpl.isShowingFold` + `FoldNotificationHeaderController` 迁。
 - [ ] RemoteViews 目前只是基础接入，尚未搬 `MiuiNotificationCustomViewWrapper` 的完整 wrapper 逻辑（颜色、边界、布局更新等），不得称为完整原生复刻。
-- [ ] 旧 `RowTouch` 在新列表路径中失效/移除。
+- [x] 旧 `RowTouch` 已移除：删除 `NotificationOverlayView` 中的 RowTouch 类、`rowTouchMap`、旧触摸挂接/清理与 `cancelRowPressForScroll`；活跃 TreeRow 路径不再依赖它。空区域滑动后首击无效是既有 BounceScrollView 问题，另行处理。
 - [ ] 每种类型区分“原生已搬、近似、未搬”，不得以“看起来相似”代替完整结构复刻。
 
 ### 组内子通知玻璃背景缩放（2026-12-25 真机确认）

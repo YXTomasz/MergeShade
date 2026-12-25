@@ -119,7 +119,7 @@ App 发起检测后，SystemUI 模块在面板完全展开时测量：
   `/data/user/0/com.yxtomasz.mergeshade/files/touch_logs/touch_yyyyMMdd_HHmmss_SSS.log`
 - 记录内容：
   - 每个 `MotionEvent` 的 action、pointerId、raw/x/y 坐标、压力、size、toolType、edge/flags、downTime/eventTime
-  - 逐层触摸传导：`OverlayController.interceptManageTouch` → `NotificationOverlayView.dispatchTouchEvent` → 子 View / `RowTouch.onTouch` → `BounceScrollView.onInterceptTouchEvent` → `onTouchEvent` / `handleMove`
+  - 逐层触摸传导：`OverlayController.interceptManageTouch` → `NotificationOverlayView.dispatchTouchEvent` → 子 View / `TreeRow.onInterceptTouchEvent`/`onTouchEvent` → `BounceScrollView.onInterceptTouchEvent` → `onTouchEvent` / `handleMove`
   - 关键帧：每次拖动位移 `d`、scrollY、translationY、overTop/overBottom、overAccum、速度、弹簧位置/速度；展开/折叠动画、面板 expansion/appearance、列表缩进对齐事件。连续关键帧 `BSV_MOVE` / `BSV_DRAG` / `BSV_SPRING_FRAME` / `BSV_FLING_FRAME` 统一限流到 **约 15fps（66ms 间隔）**，离散的传导层/函数激活事件仍逐条保留
   - 函数激活点：`ROW_VERTICAL_START`、`BSV_ROW_DOWN`、`BSV_OVER_START`、`BSV_SPRING_BACK`、`GROUP_TOGGLE`、`GROUP_ANIM_END` 等，并附带触摸后的 `BounceScrollView.traceState()` 状态快照
 - 日志读取：
@@ -167,9 +167,9 @@ MergeShade/
 | --- | --- |
 | `MergeShadeModule.java` | Xposed 入口。Hook `MiuiNotificationListener`、监视插件 ClassLoader；在 `ControlCenterWindowViewImpl` 挂载时启动控制层；监听器连接时提前注册 `ACTION_PING`/重启广播接收器，使 SystemUI 重启后无需先展开控制中心即可完成权限探测；Hook `ControlCenterEventHandlerImpl.getCtrlHotZoneShare()` 支持整条状态栏下滑进入控制中心 |
 | `OverlayController.java` | 控制中心通知层的挂载、布局跟随、启动配置固定、边距检测（持续轮询/稳定门/取消）与时间戳回写、磁贴稳定对齐、管理态外部触摸拦截、重启/探测广播处理 |
-| `NotificationOverlayView.java` | 通知层核心 UI（最大文件）：自绘列表容器/分组折叠/滚动/拖拽/滑删 + 原生模板卡片与过渡、长按管理模态、富样式正文与动作区、回复键盘跟随；左上角 HH:mm 实时时钟与可选数量；五种媒体控件样式、媒体按钮动效、平滑媒体时钟、新通知入场与旧行让位动画；标题旁触摸记录按钮、RowTouch 手势日志 |
+| `NotificationOverlayView.java` | 通知层核心 UI（最大文件）：自绘列表容器/分组折叠/滚动/拖拽/滑删 + 原生模板卡片与过渡、长按管理模态、富样式正文与动作区、回复键盘跟随；左上角 HH:mm 实时时钟与可选数量；五种媒体控件样式、媒体按钮动效、平滑媒体时钟、新通知入场与旧行让位动画；标题旁触摸记录按钮 |
 | `DataStore.java` | 通知数据源：经通知监听器读取活跃通知，点击/清除/忽略，`fireAction` 触发按钮与 RemoteInput 回复；读取 `MediaSession` 元数据/播放态/自定义动作图标，媒体通知置顶，发出播放、切歌与 seek 控制 |
-| `BounceScrollView.java` | 滚动 & 越界回弹容器。普通模式：可调线性拖动阻尼 + 自写弹簧（原生 damping/response 参数，可调拖动系数）；Miuix 页面模式：`overScrollVertical` 阻尼曲线、临界阻尼弹簧（0.4s/高初速 0.55s）、初速处理，供 App 各页面使用。手动 RowTouch 转交期间禁止本层 intercept；`traceState()` 供触摸日志快照 |
+| `BounceScrollView.java` | 滚动 & 越界回弹容器。普通模式：可调线性拖动阻尼 + 自写弹簧（原生 damping/response 参数，可调拖动系数）；Miuix 页面模式：`overScrollVertical` 阻尼曲线、临界阻尼弹簧（0.4s/高初速 0.55s）、初速处理，供 App 各页面使用。TreeRow 手动纵向拖动转交期间禁止本层 intercept；`traceState()` 供触摸日志快照 |
 | `MainActivity.java` | App 三页流程与全部设置：权限检测、边距引导/运行检测程序（三格并排、绿色呼吸框、锁定开关、逐方向填值/Toast/自动重启）、导入/导出、五种媒体控件样式、Miuix 折叠标题与渐变模糊、重启菜单动画、深色/浅色切换；触摸测试开关与边距锁（会话内、不写 JSON） |
 | `UiKit.java` | 原生 Miuix/HyperOS 风格基础：按系统深/浅色配置主题色、dp、圆角/描边 drawable、标题/副标题/卡片/按钮/徽章/配置行/分割线辅助 |
 | `HyperSwitch.java` | 自绘胶囊开关（160ms 滑块动画，支持禁用灰显） |
