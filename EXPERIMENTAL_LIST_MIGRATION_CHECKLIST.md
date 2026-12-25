@@ -130,6 +130,17 @@
 - [ ] 更新迁移文档、README/设置文案（如仍提到旧列表）。
 - [ ] 全量单测 + 构建 + 真机触摸回归后提交。
 
+### 5.1 模态旧 ManageLayer 路径清理（2026-12-25 代码核对）
+
+现状：非分组 `ModalNotificationRow` 已统一走 ModalHost 的窗口级玻璃、长按续接与小窗 morph；`enterManageMode` 开头已把这类行早 return 到 `enterModalHostMode`。所有 `enterManageMode` 调用都传 `group=false`，`managedIsGroup` 只有赋值没有读取，`group=true` 没有入口；`useModalPort` 在 early return 之后恒为 false。
+
+- [ ] 删除 `enterManageMode` 早退之后的 `useModalPort` 变量、恒 false 的 `if (useModalPort) { ModalWindowViewPort.attach/setupNativeMenu/startEnterModalAnimation ... }` 整块和 `hasFreeFormReply(item) && useModalPort` 等不可达分支；`if (!useModalPort)` 随之变成恒真。
+- [ ] 删除 early return 之后仍判断 `row instanceof ModalNotificationRow` 的死块（如 `textGrow == 0 && ... && row instanceof ModalNotificationRow` 的模态展开块）。
+- [ ] 删除 `dispatchTouchEvent` 的 managing 分支中 `if (modalHost != null && managedModalPort != null)`：方法开头的 `if (modalHost != null) { ...; return true; }` 已让该处不可达。
+- [ ] 删除 `group` 参数、`managedIsGroup`（只写未读）、旧分组管理文案及 group 相关死分支。
+- [ ] 处理 `createModalCopy` 最后兜底：正常 custom-view / reply / media / native-template 四类都返回 `ModalNotificationRow`；若构造失败 fallback 到 `createRow(item,false)` 的非 ModalNotificationRow 仍会落入 ManageLayer。确认后把 `enterManageMode` 收口为 ModalHost-only（无 ModalNotificationRow 时记录日志并返回，或另行定义兜底），再删 `ManageLayer` 类、`manageLayer`、`managedPills`、旧 grow/exit 动画状态以及随之失去调用方的 `MiniWindowDragController` 等。
+- [ ] 全仓搜索 `useModalPort` / `manageLayer` / `MiniWindowDragController` / `managedIsGroup` 确认无残留；跑单测 + 构建 + 用户真机回归（长按、回复、媒体、小窗、退出）后提交。
+
 ## 阶段 6（最终）：取出 `SpecialRow`
 
 - [x] 已放弃 section 分区标题：`NativeListBridge` 不再接纳 `SectionHeaderNodeControllerImpl`，`SpecialRow` 的 section/`sectionLabel` 分支已删除；不再迁移。
