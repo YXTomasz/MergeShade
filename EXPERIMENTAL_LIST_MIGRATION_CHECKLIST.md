@@ -35,9 +35,12 @@
 
 ## 阶段 3：其它旧列表行工厂迁入实验列表
 
-- [ ] **进行中：** 把目前实验列表仍通过 `MediaCards.create`/旧 `createRow` 回调的行类型（BigPicture、回复/富样式等）逐一迁入 TreeRow 新卡片正文。BigPicture 已完成（见下），RemoteInput 回复/富样式仍是剩余项；其它媒体样式属阶段 5。
+- [x] 把目前实验列表仍通过 `MediaCards.create`/旧 `createRow` 回调的行类型（BigPicture、回复/富样式等）逐一迁入 TreeRow 新卡片正文。BigPicture、RemoteInput 回复已迁；`useNativeTemplateCard` 现在只对剩余媒体旧样式返回 false（属阶段 5）。
   - [x] BigPicture：`useNativeTemplateCard` 不再排除 `bigPicture`；`MiuiClassicTemplateFactory` 的 big 路径新增原生 BigPicture 构造（`miui_notification_template_material_big_picture`，按原生分支顺序处理 progress/title/text/summary/Icon/actions/appIcon/background）。日志 `miui classic bigpicture built pkg=com.yxtomasz.richnotiftest` 已确认走新路径，用户确认列表与模态均正常显示原生大图。
-  - [ ] RemoteInput 回复 / 富样式尚未迁出旧 `createRow`。
+  - [x] RemoteInput 回复：`useNativeTemplateCard` 不再排除 `hasFreeFormReply`，列表与模态正文都改用 native template。回复模态 contracted=`buildContent`、expanded=`buildBigContent` + 现有 `buildReplyRow` 的 `miui_remote_input` 输入框（隐藏模板自身 actions 容器）；继续走 `textGrow`/`ModalWindowViewPort` 展开动画。用户确认列表与模态原生正文、回复输入、列表原生“回复”按钮均正常。
+  - [x] 回复模态键盘跟随：ManageLayer + ModalWindowViewPort 回复模态启动 `managedImeTracking`；`updateManagedImePosition` 允许 `pills==null` 的 useModalPort 路径，按展开底边与 visible frame 移动 row topMargin（`managedExpandedHeight=layerH`）。用户确认键盘弹出上移、收起复位正常。
+  - [x] 回复发送时序：ManageLayer 发送也设置 `afterModalExitAction` 并走 `exitManageModeAnimated`；`finishManageExit` 在退出动画完成并刷新后执行发送，避免应用提前更新通知打断模态退场。用户确认先播完模态退出动画、APP 后才收到内容。
+  - [ ] 回复交互保真缺口：输入框/发送/键盘逻辑仍沿用旧 `buildReplyRow` 手动 inflate `miui_remote_input` 的实现，未搬原生 `RemoteInputViewController`/NotificationRemoteInputManager 的完整 RemoteInput 生命周期；阶段3的行工厂/正文迁移完成，但不能称为完整原生 RemoteInput 复刻。
 - [x] 接入 Android `RemoteViews` 应用自绘布局通知（基础）：按原生 `MiuiBaseNotifUtil.isCustomViewNotification` 同样条件（`contentView != null || bigContentView != null`）在 TreeRow 中原先于常规模板分支 apply 原始 RemoteViews（SystemUI 包 context），作为 `legacyFullContent` 交给 `showFullContent`，复用原生/通用玻璃背景与 TreeRow 触摸。代码已通过单测与构建并完成真机验证。
 - [x] 临时不重要通知并回：原生 `Fold` 过滤后 listener 快照仍保留条目，且无 `mIsFold`（`getActiveNotifications()` 只给 `StatusBarNotification`）。用“listener 有、NativeListBridge 主树没有”的 key 差集把唯一 Fold 项插回顶层，过滤 `miui_unimportant` 聚合入口；无 `nativeState` 的普通模板也走通用玻璃背景。真机日志 `unimportant notifications merged back=1`，百度网盘 RemoteViews 已恢复显示。
 - [x] RemoteViews 原生外边距：按 `MiuiNotificationCustomViewWrapper.getCustomViewMargin()`，给 applied RemoteView 外层加 `notification_custom_view_margin`（约 9.82dp）四边距；`miui.customHideBorder` / HighPriority whitelist 时为 0。用户确认百度网盘 RemoteViews 不再越出玻璃边框、布局/高度正常。

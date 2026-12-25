@@ -3000,17 +3000,17 @@ public final class NotificationOverlayView extends FrameLayout {
      * 的模板依赖 MIUI wrapper 的额外 onContentUpdated 修正，暂时仍走原来的自绘实现。
      */
     private boolean useNativeTemplateCard(DataStore.Item item) {
-        // P2 迁移：除媒体、RemoteInput 回复以外的通知类型
+        // P2 迁移：除媒体以外的通知类型
         // 全部走原生模板（普通文字/BigText/普通按钮/进度/Inbox/Messaging/IM 头像）。
         // BigPicture 也走原生模板（big 内容由 MiuiClassicTemplateFactory 的
-        // 原生 BigPicture 分支构造）；媒体、RemoteInput 回复按原自绘实现保留。
+        // 原生 BigPicture 分支构造）；RemoteInput 列表行也走原生模板，回复
+        // 输入模态仍复用 createModalCopy 的旧完整回复 UI。
         if (item == null || item.sbn == null) return false;
         // 媒体：只有“媒体控件样式 = 系统模板”时才走原生模板（framework 2025 media 模板）；
         // 小米原生 / 安卓原生 / 基本功能 三个旧的自绘样式继续保留，由 createRow 的旧分支处理。
         if (isMediaNotification(item)) {
             return mediaControlStyle == ConfigStore.MEDIA_STYLE_TEMPLATE;
         }
-		if (hasFreeFormReply(item)) return false;
         return true;
     }
 
@@ -3365,20 +3365,30 @@ public final class NotificationOverlayView extends FrameLayout {
      *  - 卡片与圆片一起上移，圆片会被键盘遮住（这是允许的），不与键盘比高度。
      */
     private void updateManagedImePosition() {
+        if (modalHost != null) {
+            updateModalHostImePosition();
+            return;
+        }
         final View row = managedRow;
         final LinearLayout pills = managedPills;
-        if (row == null || pills == null || manageLayer == null || manageExiting) return;
+        if (row == null || manageLayer == null || manageExiting) return;
         ViewGroup.LayoutParams rawR = row.getLayoutParams();
-        ViewGroup.LayoutParams rawP = pills.getLayoutParams();
-        if (!(rawR instanceof FrameLayout.LayoutParams) || !(rawP instanceof FrameLayout.LayoutParams)) return;
+        ViewGroup.LayoutParams rawP = pills == null ? null : pills.getLayoutParams();
+        if (!(rawR instanceof FrameLayout.LayoutParams)
+                || (rawP != null && !(rawP instanceof FrameLayout.LayoutParams))) return;
         FrameLayout.LayoutParams rlp = (FrameLayout.LayoutParams) rawR;
-        FrameLayout.LayoutParams plp = (FrameLayout.LayoutParams) rawP;
+        FrameLayout.LayoutParams plp = rawP instanceof FrameLayout.LayoutParams
+                ? (FrameLayout.LayoutParams) rawP : null;
         Rect visible = new Rect();
         row.getWindowVisibleDisplayFrame(visible);
 
         int wantedShift = 0;
         RowAction action = rowActions.get(row);
-        if (action != null && "r".equals(action.tag) && action.expanded) {
+        boolean replyExpanded = action != null && "r".equals(action.tag) && action.expanded;
+        if (!replyExpanded) {
+            replyExpanded = hasFreeFormReply(managedItem) && managedModalPort != null;
+        }
+        if (replyExpanded) {
             int restBottom = managedBaseRowTop - Math.round(managedLiftPx) + managedExpandedHeight;
             wantedShift = Math.max(0, restBottom + dp(12) - visible.bottom);
             // 不让卡片顶到窗口外：最多上移到距离窗口顶 12dp。
@@ -3387,9 +3397,34 @@ public final class NotificationOverlayView extends FrameLayout {
         if (wantedShift == managedImeShift) return;
         managedImeShift = wantedShift;
         rlp.topMargin = managedBaseRowTop - wantedShift;
-        plp.topMargin = managedBasePillsTop - wantedShift;
+        if (plp != null) plp.topMargin = managedBasePillsTop - wantedShift;
         row.requestLayout();
-        pills.requestLayout();
+        if (pills != null) pills.requestLayout();
+    }
+
+    /** 新模态的回复输入态：键盘出现时整层随软键盘高度上移，收起时回到原位置。 */
+    private void updateModalHostImePosition() {
+        final FrameLayout host = modalHost;
+        final FrameLayout frame = modalHostFrameLayer;
+        final ModalWindowViewPort port = managedModalPort;
+        if (host == null || frame == null || port == null || modalHostExiting) return;
+        if (!hasFreeFormReply(managedItem)) return;
+        ModalNotificationRow row = port.getModalRow();
+        if (row == null) return;
+        Rect visible = new Rect();
+        host.getWindowVisibleDisplayFrame(visible);
+        float baseBottom = frame.getTop() + row.getTop() + row.getTranslationY()
+                + row.getActualHeight();
+        int wanted = (int) Math.ceil(baseBottom + dp(12) - visible.bottom);
+        if (wanted < 0) wanted = 0;
+        int topLimit = (int) Math.ceil(frame.getTop() + row.getTop()
+                + row.getTranslationY() - dp(12));
+        if (topLimit < 0) topLimit = 0;
+        if (wanted > topLimit) wanted = topLimit;
+        float target = -wanted;
+        if (Math.abs(frame.getTranslationY() - target) > 0.5f) {
+            frame.setTranslationY(target);
+        }
     }
 
     /** 普通滚动列表中的回复卡片（备用路径）：滚到键盘上方的可见区域。 */
@@ -3643,12 +3678,11 @@ public final class NotificationOverlayView extends FrameLayout {
                             .getSystemService(Context.INPUT_METHOD_SERVICE);
             if (imm != null) imm.hideSoftInputFromWindow(input.getWindowToken(), 0);
             if (modalHost == null) setHostImeAllowed(false);
-            if (modalHost != null) {
-                // 先把模态收起（包含退出动画），等 hideModalHost 完全结束再发送文本。
+            if (modalHost != null || isManaging()) {
+                // 先收起模态，等退出动画完全结束再发送文本。
                 afterModalExitAction = () -> DataStore.fireAction(item, replyAct, replyInput, txt);
                 exitManageModeAnimated(true);
             } else {
-                if (isManaging()) exitManageMode(true);
                 DataStore.fireAction(item, replyAct, replyInput, txt);
             }
         };
@@ -3745,12 +3779,11 @@ public final class NotificationOverlayView extends FrameLayout {
                             .getSystemService(Context.INPUT_METHOD_SERVICE);
             if (imm != null) imm.hideSoftInputFromWindow(input.getWindowToken(), 0);
             if (modalHost == null) setHostImeAllowed(false);
-            // 先收起模态，再真正发送 RemoteInput 结果；避免应用先更新通知导致模态提前结束。
-            if (modalHost != null) {
+            if (modalHost != null || isManaging()) {
+                // 先收起模态，等退出动画完全结束再发送 RemoteInput 结果。
                 afterModalExitAction = () -> DataStore.fireAction(item, replyAct, replyInput, txt);
                 exitManageModeAnimated(true);
             } else {
-                if (isManaging()) exitManageMode(true);
                 DataStore.fireAction(item, replyAct, replyInput, txt);
             }
         };
@@ -5628,7 +5661,8 @@ public final class NotificationOverlayView extends FrameLayout {
         // 可交互通知长按：和原生通知中心一样，长按进入管理界面时就展开它的输入框/按钮；
         // 普通通知仍然只进入管理界面，不展开。
         // 长按进入管理态：可交互卡片同样展开输入框/按钮，但回复类型不自动弹软键盘。
-        enterManageMode(row, item, false, rowActions.containsKey(row), false);
+        enterManageMode(row, item, false,
+                rowActions.containsKey(row) || hasFreeFormReply(item), false);
     }
 
     /**
@@ -5665,32 +5699,46 @@ public final class NotificationOverlayView extends FrameLayout {
             }
         }
         if (!group && hasFreeFormReply(item)) {
-            creatingModalCopy = true;
-            View inner;
             try {
-                inner = createRow(item, false);
-            } finally {
-                creatingModalCopy = false;
-            }
-            if (inner != null) {
-                rowTouchMap.remove(inner);
-                inner.setOnTouchListener(null);
-                inner.setClickable(false);
-                inner.setFocusable(false);
-                ModalNotificationRow nr = new ModalNotificationRow(ctx);
-                ModalContentView cv = nr.getPrivateLayout();
-                cv.setContractedChild(inner);
-                cv.selectLayout(false, true);
-                RowAction replyAction = rowActions.get(inner);
-                if (replyAction != null) rowActions.put(nr, replyAction);
-                // 卡片背景必须画在 ModalNotificationRow（外层、高度随 setActualHeight 收缩）上。
-                // 若留在 inner 自绘 card 上，inner 的测量高度仍是回复展开高度，ModalContentView
-                // 只按 actualHeight 方角裁剪，退场最后几帧底部圆角不会跟着底边移动。
-                inner.setBackground(null);
-                nr.setBackground(cardBackground());
-                nr.setClickable(false);
-                nr.setFocusable(false);
-                return nr;
+                View contracted = NativeCardFactory.buildContent(ctx, item);
+                View expandedNative = NativeCardFactory.buildBigContent(ctx, item);
+                if (expandedNative == null) {
+                    expandedNative = NativeCardFactory.buildContent(ctx, item);
+                }
+                if (contracted != null && expandedNative != null) {
+                    applyImAvatarDisplayModeToNative(contracted, item);
+                    applyImAvatarDisplayModeToNative(expandedNative, item);
+                    // The native template rendered action buttons via handleActions.
+                    // Replace that action row with the existing RemoteInputView below.
+                    int actionsContainerId = expandedNative.getResources().getIdentifier(
+                            "actions_container", "id", "com.android.systemui");
+                    View actionContainer = actionsContainerId == 0 ? null
+                            : expandedNative.findViewById(actionsContainerId);
+                    if (actionContainer != null) actionContainer.setVisibility(View.GONE);
+                    View reply = buildReplyRow(item);
+                    if (reply != null) {
+                        LinearLayout box = new LinearLayout(ctx);
+                        box.setOrientation(LinearLayout.VERTICAL);
+                        box.addView(expandedNative, new LinearLayout.LayoutParams(
+                                ViewGroup.LayoutParams.MATCH_PARENT,
+                                ViewGroup.LayoutParams.WRAP_CONTENT));
+                        box.addView(reply, new LinearLayout.LayoutParams(
+                                ViewGroup.LayoutParams.MATCH_PARENT,
+                                ViewGroup.LayoutParams.WRAP_CONTENT));
+                        ModalNotificationRow nr = new ModalNotificationRow(ctx);
+                        ModalContentView cv = nr.getPrivateLayout();
+                        cv.setContractedChild(contracted);
+                        cv.setExpandedChild(box);
+                        cv.selectLayout(false, true);
+                        nr.setBackground(cardBackground());
+                        nr.setClickable(false);
+                        nr.setFocusable(false);
+                        Log.i(MergeShadeModule.TAG, "reply modal uses native template pkg=" + item.pkg);
+                        return nr;
+                    }
+                }
+            } catch (Throwable t) {
+                Log.w(MergeShadeModule.TAG, "reply native modal copy failed pkg=" + item.pkg, t);
             }
         }
         // 旧的自绘媒体样式（小米原生/安卓原生/基本功能）：外观仍用原来的 createMediaCard /
@@ -6403,7 +6451,7 @@ public final class NotificationOverlayView extends FrameLayout {
         managedLiftPx = dpF(34f);
         managedBaseRowTop = cardTop;
         managedCollapsedHeight = h;
-        managedExpandedHeight = layerH - textGrow;
+        managedExpandedHeight = layerH;
         managedPills = null;
         managedBasePillsTop = 0;
         managedImeShift = 0;
@@ -6493,6 +6541,7 @@ public final class NotificationOverlayView extends FrameLayout {
         // 挂 ModalWindowViewPort（外框层作为其 layer/menu slot 父容器），再按真实条件建原生菜单。
         ModalWindowViewPort port = ModalWindowViewPort.attach(frameLayer, row, bar, sourceRow);
         managedModalPort = port;
+        if (hasFreeFormReply(item)) startManagedImeTracking();
         port.setMiniWindowLaunchHandler((launchedItem, reason, velocity) ->
                 onModalMiniWindowLaunchRequested(port, launchedItem, reason, velocity));
         port.setupNativeMenu(item, newModalMenuHandler(item));
@@ -6540,11 +6589,15 @@ public final class NotificationOverlayView extends FrameLayout {
             sourceRow.setScaleX(1f);
             sourceRow.setScaleY(1f);
         });
-        if (autoKeyboard && modalReplyAction != null) {
-            final View replyWrap = modalReplyAction.wrap;
-            host.postDelayed(() -> {
-                if (modalHost == host) showReplyKeyboard(replyWrap);
-            }, 180);
+        if (autoKeyboard) {
+            final View replyWrap = modalReplyAction != null
+                    ? modalReplyAction.wrap
+                    : (row.findViewWithTag("reply_input") != null ? row : null);
+            if (replyWrap != null) {
+                host.postDelayed(() -> {
+                    if (modalHost == host) showReplyKeyboard(replyWrap);
+                }, 180);
+            }
         }
         } catch (Throwable t) {
             // 添加窗口之后任何异常都要把独立窗口连同 port/dialog/菜单清掉，否则会留下
@@ -7416,7 +7469,7 @@ public final class NotificationOverlayView extends FrameLayout {
         }
         managedBaseRowTop = cardTop;
         managedCollapsedHeight = h;
-        managedExpandedHeight = layerH - textGrow;
+        managedExpandedHeight = layerH;
         managedImeShift = 0;
 
         // ---- 小窗手势（复刻原生 heads_up_mini_window_bar）：底部短横线 + 下拉
@@ -7602,6 +7655,13 @@ public final class NotificationOverlayView extends FrameLayout {
                 final View wrapForIme = action.wrap;
                 wrapForIme.postDelayed(() -> {
                     if (manageLayer == layer && action.expanded) showReplyKeyboard(wrapForIme);
+                }, 180);
+            }
+        } else if (hasFreeFormReply(item) && useModalPort) {
+            startManagedImeTracking();
+            if (autoKeyboard) {
+                row.postDelayed(() -> {
+                    if (manageLayer == layer && modalHost == null) showReplyKeyboard(row);
                 }, 180);
             }
         }
@@ -7990,6 +8050,9 @@ public final class NotificationOverlayView extends FrameLayout {
         root.setAlpha(1f);
         root.setVisibility(View.VISIBLE);
         if (requestRefresh) listener.onRefreshRequested();
+        Runnable afterExit = afterModalExitAction;
+        afterModalExitAction = null;
+        if (afterExit != null) afterExit.run();
     }
 
     /** 把管理态前记录的触摸监听与可点状态还给卡片。 */
