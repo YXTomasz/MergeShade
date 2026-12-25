@@ -37,8 +37,10 @@
 
 - [ ] 把目前实验列表仍通过 `MediaCards.create`/旧 `createRow` 回调的行类型（BigPicture、回复/富样式等）逐一迁入 TreeRow 新卡片正文。
 - [x] 接入 Android `RemoteViews` 应用自绘布局通知（基础）：按原生 `MiuiBaseNotifUtil.isCustomViewNotification` 同样条件（`contentView != null || bigContentView != null`）在 TreeRow 中原先于常规模板分支 apply 原始 RemoteViews（SystemUI 包 context），作为 `legacyFullContent` 交给 `showFullContent`，复用原生/通用玻璃背景与 TreeRow 触摸。代码已通过单测与构建，**尚未安装真机验证**（当时 ADB 设备离线）。
-- [ ] RemoteViews 自绘布局真机验证：显示应用原布局、点击按钮 PendingIntent、长按/滑动、更新与删除；并确认没有误伤普通通知（原生判据本身用于区分自定义布局通知）。当前验证阻塞：百度网盘 RemoteViews 样本被归入尚未实现的“不重要通知”区域，无法展开。
-- [ ] 尚未实现“不重要通知”分组/折叠区及其展开，导致其中 RemoteViews 通知无法在列表验证；另立迁移任务，`section` 已另行放弃。
+- [x] 临时不重要通知并回：原生 `Fold` 过滤后 listener 快照仍保留条目，且无 `mIsFold`（`getActiveNotifications()` 只给 `StatusBarNotification`）。用“listener 有、NativeListBridge 主树没有”的 key 差集把唯一 Fold 项插回顶层，过滤 `miui_unimportant` 聚合入口；无 `nativeState` 的普通模板也走通用玻璃背景。真机日志 `unimportant notifications merged back=1`，百度网盘 RemoteViews 已恢复显示。
+- [x] RemoteViews 原生外边距：按 `MiuiNotificationCustomViewWrapper.getCustomViewMargin()`，给 applied RemoteView 外层加 `notification_custom_view_margin`（约 9.82dp）四边距；`miui.customHideBorder` / HighPriority whitelist 时为 0。用户确认百度网盘 RemoteViews 不再越出玻璃边框、布局/高度正常。
+- [ ] RemoteViews 交互仍待验证：点击按钮 PendingIntent、长按/滑动、删除、更新；并确认不误伤普通通知。
+- [ ] 原生“不重要通知”独立页仍未实现：当前只是临时的并回主列表方案，非原生 Fold 页面/聚合入口；后续按 `FoldNotifManagerImpl.isShowingFold` + `FoldNotificationHeaderController` 迁。
 - [ ] RemoteViews 目前只是基础接入，尚未搬 `MiuiNotificationCustomViewWrapper` 的完整 wrapper 逻辑（颜色、边界、布局更新等），不得称为完整原生复刻。
 - [ ] 旧 `RowTouch` 在新列表路径中失效/移除。
 - [ ] 每种类型区分“原生已搬、近似、未搬”，不得以“看起来相似”代替完整结构复刻。

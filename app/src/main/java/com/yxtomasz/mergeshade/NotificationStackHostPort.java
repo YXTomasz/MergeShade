@@ -1540,10 +1540,53 @@ interface MediaCards {
             if (rv == null) return null;
             Context sysui = MiGlassCardPort.systemUiPackageContext(getContext());
             android.widget.FrameLayout parent = new android.widget.FrameLayout(sysui);
-            return rv.apply(sysui, parent);
+            View applied = rv.apply(sysui, parent);
+            int margin = customViewMargin(item, sysui);
+            if (margin <= 0) return applied;
+            android.widget.FrameLayout spaced = new android.widget.FrameLayout(sysui);
+            spaced.setPadding(margin, margin, margin, margin);
+            spaced.addView(applied, new android.widget.FrameLayout.LayoutParams(
+                    android.view.ViewGroup.LayoutParams.MATCH_PARENT,
+                    android.view.ViewGroup.LayoutParams.WRAP_CONTENT));
+            return spaced;
         } catch (Throwable t) {
             Log.w(MergeShadeModule.TAG, "custom RemoteViews apply failed", t);
             return null;
+        }
+    }
+
+    /** Mirrors MiuiNotificationCustomViewWrapper.getCustomViewMargin(). */
+    private int customViewMargin(DataStore.Item item, Context sysui) {
+        try {
+            android.app.Notification n = item == null || item.sbn == null
+                    ? null : item.sbn.getNotification();
+            android.os.Bundle extras = n == null ? null : n.extras;
+            if (extras != null && extras.getBoolean("miui.customHideBorder", false)) return 0;
+            if (isHighPriorityCustomViewWhitelisted(item == null ? null : item.pkg)) return 0;
+            int id = sysui.getResources().getIdentifier(
+                    "notification_custom_view_margin", "dimen", "com.android.systemui");
+            return id == 0 ? 0 : sysui.getResources().getDimensionPixelSize(id);
+        } catch (Throwable t) {
+            Log.w(MergeShadeModule.TAG, "custom view margin unavailable", t);
+            return 0;
+        }
+    }
+
+    private boolean isHighPriorityCustomViewWhitelisted(String pkg) {
+        if (pkg == null) return false;
+        try {
+            ClassLoader loader = MergeShadeModule.systemUiLoader();
+            if (loader == null) return false;
+            Class<?> type = Class.forName(
+                    "com.android.systemui.statusbar.notification.policy.HighPriorityNotificationHelper",
+                    false, loader);
+            Object instance = type.getField("instance").get(null);
+            if (instance == null) return false;
+            Object lazy = type.getField("whitelist$delegate").get(instance);
+            Object map = lazy == null ? null : lazy.getClass().getMethod("getValue").invoke(lazy);
+            return map instanceof java.util.Map && ((java.util.Map<?, ?>) map).containsKey(pkg);
+        } catch (Throwable t) {
+            return false;
         }
     }
 
@@ -1631,6 +1674,16 @@ interface MediaCards {
             if (fullSurface instanceof NativeRowBackgroundPort) {
                 if (legacyBackground == null) legacyBackground = fullContent.getBackground();
                 fullContent.setBackground(null);
+                MiGlassCardPort.apply((NativeRowBackgroundPort) fullSurface);
+                display = fullSurface;
+            }
+        } else if (!group && nativeState == null && fullContent == nativeRow) {
+            if (fullSurfaceBase != fullContent) {
+                fullSurface = NativeRowStatePort.wrapWithFreshBackground(getContext(), fullContent);
+                fullSurfaceBase = fullSurface == null ? null : fullContent;
+            }
+            if (fullSurface instanceof NativeRowBackgroundPort) {
+                nativeRow.setBackgroundColor(0);
                 MiGlassCardPort.apply((NativeRowBackgroundPort) fullSurface);
                 display = fullSurface;
             }

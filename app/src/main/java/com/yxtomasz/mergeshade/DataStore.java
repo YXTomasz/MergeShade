@@ -105,6 +105,10 @@ final class DataStore {
         long time;
         boolean clearable;
         boolean ongoing;
+        /** MIUI Fold: ExpandedNotification.mIsFold (also miui.unimportant extra when present). */
+        boolean unimportant;
+        /** SystemUI's synthetic "unimportant notifications" aggregate entry (miui_unimportant). */
+        boolean unimportantEntrance;
         Drawable icon;
         android.service.notification.NotificationListenerService.Ranking ranking;
         /** 原生 Ranking.getRank() 的升序位置；无 ranking 或 rank<=0 时不算有效。 */
@@ -279,11 +283,14 @@ final class DataStore {
         item.time = sbn.getPostTime();
         item.clearable = sbn.isClearable();
         item.ongoing = sbn.isOngoing();
+        item.unimportant = getBooleanField(sbn, "mIsFold");
         item.appLabel = pm != null ? resolveAppLabel(pm, item.pkg) : item.pkg;
         item.icon = pm != null ? resolveAppIcon(pm, item.pkg) : null;
 
         Bundle ex = n.extras == null ? new Bundle() : n.extras;
         if (ex != null) {
+            item.unimportantEntrance = ex.getBoolean("miui_unimportant", false);
+            if (ex.getBoolean("miui.unimportant", false)) item.unimportant = true;
             item.showAtTail = ex.getBoolean("miui.showAtTail", false);
             item.rankingWarning = (isSystemApp(sbn)
                     && ex.getBoolean("miui.systemWarnings", false))

@@ -134,6 +134,76 @@ final class StackEntryModel {
         return out;
     }
 
+    /** Remove the synthetic SystemUI unimportant-notifications entrance row. */
+    static List<StackEntryModel> withoutUnimportantEntrance(List<StackEntryModel> nodes) {
+        List<StackEntryModel> out = new ArrayList<>();
+        for (StackEntryModel node : nodes) {
+            if (node == null) continue;
+            if (node.item != null && node.item.unimportantEntrance) continue;
+            if (node.children.isEmpty()) {
+                out.add(node);
+                continue;
+            }
+            List<StackEntryModel> children = withoutUnimportantEntrance(node.children);
+            if (children.equals(node.children)) {
+                out.add(node);
+            } else if (!children.isEmpty()) {
+                out.add(new StackEntryModel(node.key, node.kind, node.bundledGroup, node.item,
+                        children, node.nativeState, node.special));
+            }
+        }
+        return out;
+    }
+
+    /**
+     * Temporary merge: bring MIUI-folded notifications back into the main list.
+     * Listener snapshots retain Fold-filtered items (without an mIsFold field
+     * after parceling), so a key missing from the native tree is the signal.
+     */
+    static List<StackEntryModel> withUnimportant(List<StackEntryModel> tree,
+                                                  List<DataStore.Item> listenerItems) {
+        Set<String> present = new HashSet<>();
+        for (StackEntryModel node : tree) collectItemKeys(node, present);
+        Map<String, Integer> positions = new HashMap<>();
+        for (int i = 0; i < listenerItems.size(); i++) {
+            DataStore.Item item = listenerItems.get(i);
+            if (item != null && item.key != null) positions.put(item.key, i);
+        }
+        List<StackEntryModel> out = new ArrayList<>(tree);
+        int added = 0;
+        for (DataStore.Item item : listenerItems) {
+            if (item == null || item.key == null
+                    || item.unimportantEntrance || !present.add(item.key)) continue;
+            // Listener snapshots still contain Fold-filtered notifications, but
+            // they carry no mIsFold flag after parceling. A key present in the
+            // listener list but absent from our native tree is the folded
+            // notification (media is already re-added by withModuleMedia).
+            Integer posObj = positions.get(item.key);
+            int position = posObj == null ? Integer.MAX_VALUE : posObj;
+            int index = out.size();
+            for (int i = 0; i < out.size(); i++) {
+                int anchor = firstListenerPosition(out.get(i), positions);
+                if (anchor != Integer.MAX_VALUE && anchor > position) {
+                    index = i;
+                    break;
+                }
+            }
+            out.add(index, new StackEntryModel("n:" + item.key, "notification", false,
+                    item, Collections.emptyList(), null));
+            added++;
+        }
+        if (added > 0) {
+            android.util.Log.i("MergeShade", "unimportant notifications merged back=" + added);
+        }
+        return out;
+    }
+
+    private static void collectItemKeys(StackEntryModel node, Set<String> out) {
+        if (node == null) return;
+        if (node.item != null && node.item.key != null) out.add(node.item.key);
+        for (StackEntryModel child : node.children) collectItemKeys(child, out);
+    }
+
     private static StackEntryModel withoutMedia(StackEntryModel node, Set<String> mediaKeys) {
         if (node.item != null && mediaKeys.contains(node.item.key) && "notification".equals(node.kind))
             return null;

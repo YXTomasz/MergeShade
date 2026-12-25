@@ -1047,13 +1047,20 @@ public final class NotificationOverlayView extends FrameLayout {
 
     void setItems(List<DataStore.Item> items) {
         if (experimentalStack != null) {
-            List<DataStore.Item> data = items == null ? java.util.Collections.emptyList() : items;
-            data = applyMediaPin(data);
-            lastItems = data;
-            List<StackEntryModel> tree = NativeListBridge.models();
+        List<DataStore.Item> data = items == null ? java.util.Collections.emptyList() : items;
+        data = applyMediaPin(data);
+        List<DataStore.Item> unhidden = new ArrayList<>();
+        for (DataStore.Item item : data) {
+            if (item != null && !item.unimportantEntrance) unhidden.add(item);
+        }
+        data = unhidden;
+        lastItems = data;
+        List<StackEntryModel> tree = NativeListBridge.models();
         boolean nativeSource = tree != null;
         if (!nativeSource) tree = StackEntryModel.flat(data);
+        else tree = StackEntryModel.withoutUnimportantEntrance(tree);
         tree = StackEntryModel.withModuleMedia(tree, data);
+        tree = StackEntryModel.withUnimportant(tree, data);
         tree = StackEntryModel.sortForDisplay(tree);
         experimentalStack.submitTree(tree);
             if (mediaRefs.isEmpty()) stopMediaTicker(); else startMediaTicker();
