@@ -103,6 +103,7 @@
 - [ ] 去掉 `ownFling` 与 ScrollView 原生 scroller 并存的双滚动状态；fling 后点击的“停止滚动”语义也由同一状态机决定。
 - [x] overscroll 的 UP/CANCEL 不再提前 return：先 `super.onTouchEvent(ev)` 让 ScrollView 清 `mIsBeingDragged`，再 `scStop()` 停掉它可能启动的原生 fling，最后 `springBack(...)`。修复了空区域越界回弹后第一次点击被 super 的 MOVE intercept 吃掉；用户确认首击正常、回弹正常。
 - [x] 长按进入模态后不松手继续滑动：管理态 `nsslVerticalBlocked` gate 阻止 BounceScrollView 新开纵向拖动，列表不再移动；非分组的 TreeRow 模态统一走 ModalHost，`dispatchModalInjectedGesture` 将同一长按手势续接给模态。
+- [x] 长按模态展开衔接：长按任务不再先启动列表卡 `resetPressScale()` 回到 1.0 的回弹，直接让 ModalHost 读取并接管当前按压比例作为起点；修正列表卡缩小过程中闪现一个正常大小副本的问题。用户确认不再闪现、动画正常（PID 31820）。
 - [x] ModalHost 复用现有 ModalNotificationRow + `attachModalGlassBackground`。补原生窗口玻璃：attach 后设置 pass-window blur/mode 1、`NotificationShade` 排除、MiGlass 半径，并在 enter/exit 动画驱动 blur ratio；用户要求不压暗，全屏 shade 保持透明。用户确认玻璃正常、控制中心保留、没有背景压暗（PID 22578→27234）。
 - [x] 玻璃行的 row background 改由 NotificationBackgroundView 子层承担后，原 morph 渐变遮罩 (`row.getBackground()`) 变 null。补一个位于玻璃之上、内容之下的 morph cover View，随进度从半透明白过渡到不透明日夜纯色并同步圆角；用户确认小窗后期纯色遮罩出现、完整 morph 正常（PID 29087）。
 - [ ] 完成标准尚未达到：首击已修，但 `ownFling`/super `mIsBeingDragged` 双状态、blank tap/短列表右侧滑层级还没统一；本步只算“BounceScrollView 单一纵向 owner 已接管”，不能声称完整 NSSL 垂直核心。

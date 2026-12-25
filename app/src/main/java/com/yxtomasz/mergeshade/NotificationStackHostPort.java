@@ -621,7 +621,8 @@ interface MediaCards {
             swipeLongPressed = true;
             swipeTracking = false;
             DataStore.Item item = currentItem;
-            resetPressScale();
+            // 不先 resetPressScale() 启动回到 1.0 的回弹：模态接管当前按压比例作为起点。
+            // 先启动回弹会有一帧正常大小的列表卡闪现，叠在仍在缩小的卡片上。
             if (item != null) actions.manage(item, TreeRow.this);
         };
 
