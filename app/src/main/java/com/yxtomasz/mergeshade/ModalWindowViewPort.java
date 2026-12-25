@@ -867,6 +867,7 @@ final class ModalWindowViewPort {
         }
         row.setAlpha(1f);
         row.setGlassOutlineAnimating(true);
+        MiGlassCardPort.setModalWindowBlurRatio(mLayer, 0f, true);
 
         ViewGroup.LayoutParams rawLp = row.getLayoutParams();
         // 第1项：MODAL_ROW_ACTUAL_HEIGHT 语义。高度走 row.setActualHeight()，不再写 LayoutParams.height。
@@ -925,6 +926,7 @@ final class ModalWindowViewPort {
                 mModalRow.setScaleY(1f);
                 if (fEndHeight > 0) mModalRow.setActualHeight(fEndHeight);
                 mModalRow.setGlassOutlineAnimating(false);
+                MiGlassCardPort.setModalWindowBlurRatio(mLayer, 1f, true);
                 mModalRow.requestLayout();
             }
         });
@@ -1075,6 +1077,7 @@ final class ModalWindowViewPort {
         rowAnim.addUpdateListener(a -> {
             if (mDestroyed) return;
             float f = (float) a.getAnimatedValue(); // EXIT_MODAL_ANIM 0→1
+                MiGlassCardPort.setModalWindowBlurRatio(mLayer, 1f - f, true);
             if (modeDisable) {
                 // 原生 DISABLE：onUpdate 中只设置 row.setTransitionAlpha(1-f)；高度/缩放仍由
                 // MODAL_ROW_ACTUAL_HEIGHT / SCALE 属性动画驱动。保持当前位置，从底向上收缩并淡出。
@@ -1109,6 +1112,7 @@ final class ModalWindowViewPort {
                 if (mRowAnimator == animation) mRowAnimator = null;
                 if (mCancelled || mDestroyed) return;
                 if (mLayer != null) mLayer.setAlpha(1f);
+                MiGlassCardPort.setModalWindowBlurRatio(mLayer, 0f, true);
                 row.setGlassOutlineAnimating(false);
                 android.util.Log.i(MergeShadeModule.TAG, "modalPort.exit.end rowH="
                         + row.getHeight() + " actual=" + row.getActualHeight()

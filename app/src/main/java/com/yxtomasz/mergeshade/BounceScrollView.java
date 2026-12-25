@@ -56,6 +56,8 @@ final class BounceScrollView extends ScrollView {
     private int activePointerId = -1;
     /** 通知列表模式：BounceScrollView 自己是唯一的纵向拖动 owner（不再由 TreeRow 合成 DOWN 转交）。 */
     private boolean nsslVerticalOwner;
+    /** 管理态/模态开启期间禁止新的纵向拦截（长按手未松时，旧 TouchTarget 仍会经过本层）。 */
+    private java.util.function.BooleanSupplier nsslVerticalBlocked;
     private float verticalSlop;
     private float verticalOwnerDownX;
     private float verticalOwnerDownY;
@@ -289,6 +291,10 @@ final class BounceScrollView extends ScrollView {
         nsslVerticalOwner = enabled;
     }
 
+    void setNsslVerticalBlocked(java.util.function.BooleanSupplier blocked) {
+        nsslVerticalBlocked = blocked;
+    }
+
     /** 配置的越界拖动阻尼系数（默认系统原生 0.4）；越大越跟手、抵抗越小。 */
     void setDragFactor(float factor) {
         dragFactor = Math.max(0.20f, Math.min(0.80f, factor));
@@ -411,6 +417,13 @@ final class BounceScrollView extends ScrollView {
 
     @Override
     public boolean onInterceptTouchEvent(MotionEvent ev) {
+        if (nsslVerticalOwner && nsslVerticalBlocked != null
+                && nsslVerticalBlocked.getAsBoolean()) {
+            // 长按进入同窗口 ManageLayer 时，原 TouchTarget 还没有清掉；如果这里继续按
+            // 纵向拖动接管，余下的 MOVE 会把底下列表滚动。管理态由 TreeRow 的
+            // swipeLongPressed 状态消费整段手势，本层不能再开始新的纵向拖动。
+            return false;
+        }
         int action = ev.getActionMasked();
         if (action == MotionEvent.ACTION_DOWN) {
             if (disallowParentIntercept && getParent() != null) {

@@ -528,6 +528,7 @@ public final class NotificationOverlayView extends FrameLayout {
         // 列表
         scrollView = new BounceScrollView(context);
         scrollView.setNsslVerticalOwner(true);
+        scrollView.setNsslVerticalBlocked(() -> isManaging() || isManageExitingNow());
         TouchTrace.bindScroll(scrollView);
         scrollView.setOnOverscrollChangedListener(() -> {
             syncHeaderWithTopOverscroll();
@@ -5989,6 +5990,14 @@ public final class NotificationOverlayView extends FrameLayout {
         final FrameLayout frameLayer = modalHostFrameLayer;
         if (frameLayer == null) throw new IllegalStateException("modalHost frameLayer missing");
 
+        // 原生 applyModalContainerBlur + ModalWindowManager.setBlurRatio 的窗口级玻璃环境。
+        // 这是独立窗口自己的 backdrop；NotificationShade 被排除，避免二次模糊变暗。
+        if (NotificationStackHostPort.nativeStateForSourceRow(sourceRow) != null) {
+            MiGlassCardPort.applyModalWindowBlur(host);
+            MiGlassCardPort.addModalWindowShade(host, frameLayer);
+            MiGlassCardPort.setModalWindowBlurRatio(frameLayer, 0f, true);
+        }
+
         try {
 
         // 高度由 row.setActualHeight → ModalContentView.onMeasure(mActualHeight) 决定，LayoutParams 高度用 WRAP_CONTENT。
@@ -6064,6 +6073,9 @@ public final class NotificationOverlayView extends FrameLayout {
                 }
                 if (modalHost != host || modalHostExiting) return true;
                 try {
+                    // WindowManager.addView 后首帧前尚未 attach；pass-window blur 与
+                    // NotificationShade 排除必须在 attach 后设置，否则会被跳过。
+                    MiGlassCardPort.applyModalWindowBlur(host);
                     port.startEnterModalAnimation(enterTargetHeight, nativeTargetTy, enterAnimateContent);
                 } catch (Throwable t) {
                     Log.w(MergeShadeModule.TAG, "deferred startEnterModalAnimation failed", t);
@@ -6395,6 +6407,32 @@ public final class NotificationOverlayView extends FrameLayout {
         final GradientDrawable gradient = rowBg instanceof GradientDrawable ? (GradientDrawable) rowBg : null;
         final float startRadius = gradient != null ? gradient.getCornerRadius() : dpF(24f);
         final float targetRadius = Math.min(startRadius, Math.min(targetW, targetH) / 2f);
+        // 玻璃行把原生渐变背景清空并换成 NotificationBackgroundView 子层，row.getBackground()
+        // 为 null，原先随 morph 变成不透明纯色的遮罩就消失了。玻璃行另行补一层位于玻璃之上、
+        // 内容之下的 Morph 遮罩：颜色与圆角仍按原渐变遮罩的 f 进度变化。
+        final GradientDrawable morphGlassCoverBg;
+        final View morphGlassCover;
+        final GradientDrawable morphFill;
+        if (gradient == null && row.hasGlassBackground()) {
+            morphGlassCoverBg = new GradientDrawable();
+            morphGlassCoverBg.setShape(GradientDrawable.RECTANGLE);
+            morphGlassCoverBg.setCornerRadius(startRadius);
+            morphGlassCoverBg.setColors(new int[]{0x40FFFFFF, 0x1FFFFFFF});
+            morphGlassCover = new View(getContext());
+            morphGlassCover.setBackground(morphGlassCoverBg);
+            morphGlassCover.setClickable(false);
+            morphGlassCover.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+            int contentIndex = row.indexOfChild(row.getPrivateLayout());
+            row.addView(morphGlassCover, contentIndex >= 0 ? contentIndex : 0,
+                    new FrameLayout.LayoutParams(
+                            ViewGroup.LayoutParams.MATCH_PARENT,
+                            ViewGroup.LayoutParams.MATCH_PARENT));
+            morphFill = morphGlassCoverBg;
+        } else {
+            morphGlassCoverBg = null;
+            morphGlassCover = null;
+            morphFill = gradient;
+        }
         final View morphBar = managedMiniBar;
         final int startBarW = morphBar != null && morphBar.getLayoutParams() != null
                 ? morphBar.getLayoutParams().width : 0;
@@ -6455,12 +6493,12 @@ public final class NotificationOverlayView extends FrameLayout {
             row.setTranslationY(0f);
             row.setScaleX(1f);
             row.setScaleY(1f);
-            if (gradient != null) {
-                gradient.setColors(new int[]{
+            if (morphFill != null) {
+                morphFill.setColors(new int[]{
                         blendArgb(0x40FFFFFF, opaqueTop, f),
                         blendArgb(0x1FFFFFFF, opaqueBottom, f)
                 });
-                gradient.setCornerRadius(startRadius + (targetRadius - startRadius) * f);
+                morphFill.setCornerRadius(startRadius + (targetRadius - startRadius) * f);
             }
             row.requestLayout();
         });
@@ -6642,6 +6680,7 @@ public final class NotificationOverlayView extends FrameLayout {
     /** ModalHost 路径退出收尾：销毁 port（含 removeRow/menu/content）、清理 host/row/源行恢复/root。 */
     private void hideModalHost(FrameLayout host, boolean requestRefresh) {
         if (modalHost != host) return;
+        MiGlassCardPort.removeModalWindowShade(modalHostFrameLayer);
         modalGestureDownInjected = false;
         hideModalReplyKeyboardIfAny();
         final boolean refreshAfterHide = requestRefresh || miniWindowRefreshAfterExit;
@@ -6742,14 +6781,11 @@ public final class NotificationOverlayView extends FrameLayout {
         }
         final RowAction action = (!group && expandAction) ? rowActions.get(row) : null;
         final boolean doExpand = action != null;
-        // Experimental-list modals reuse the list window's existing glass backdrop:
-        // a new WindowManager window applies its own blur and darkness on top of
-        // the already-blurred control-center window. Use the same-window
-        // ManageLayer/ModalWindowViewPort path for rows coming from the
-        // experimental TreeRow; legacy entry points keep the ModalHost path.
-        boolean experimentalGlassSource =
-                NotificationStackHostPort.nativeStateForSourceRow(sourceRow) != null;
-        if (!group && row instanceof ModalNotificationRow && !experimentalGlassSource) {
+        // TreeRow 的模态也走独立 ModalHost：进入本分支前已经用同一个
+        // ModalNotificationRow 调过 attachModalGlassBackground(sourceRow)。
+        // ModalHost 的窗口级 glass 环境由 enterModalHostMode 按原生
+        // applyModalContainerBlur / setBlurRatio 补上（含 NotificationShade 排除）。
+        if (!group && row instanceof ModalNotificationRow) {
             enterModalHostMode(sourceRow, item, (ModalNotificationRow) row, autoKeyboard);
             return;
         }

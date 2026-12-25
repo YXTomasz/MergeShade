@@ -214,6 +214,8 @@ class ModalNotificationRow extends FrameLayout {
         }
     }
 
+    boolean hasGlassBackground() { return mGlassBackground != null; }
+
     void setIsRowInModalState(boolean v) { mIsRowInModalState = v; }
     boolean isRowInModalState() { return mIsRowInModalState; }
 

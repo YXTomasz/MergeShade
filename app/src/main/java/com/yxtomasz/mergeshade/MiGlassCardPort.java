@@ -55,12 +55,17 @@ final class MiGlassCardPort {
         final View root;
         final float maxScale;
         final Class<?> blur;
+        final int[] blendColors;
+        final boolean blend;
 
-        ModalShadeState(View shade, View root, float maxScale, Class<?> blur) {
+        ModalShadeState(View shade, View root, float maxScale, Class<?> blur,
+                int[] blendColors, boolean blend) {
             this.shade = shade;
             this.root = root;
             this.maxScale = maxScale;
             this.blur = blur;
+            this.blendColors = blendColors;
+            this.blend = blend;
         }
     }
 
@@ -145,42 +150,64 @@ final class MiGlassCardPort {
             ClassLoader loader = sysuiLoader != null ? sysuiLoader
                     : MergeShadeModule.systemUiLoader();
             if (loader == null) loader = context.getClassLoader();
-            Class<?> blurUtil = Class.forName(
-                    "com.miui.systemui.notification.MiuiBaseNotifUtil", false, loader);
-            boolean enabled = Boolean.TRUE.equals(blurUtil.getMethod(
-                    "isBackgroundBlurOpened", Context.class).invoke(null, context));
             Class<?> blur = Class.forName("com.miui.systemui.util.MiBlurCompat", false, loader);
-            if (enabled) {
-                int radius = context.getResources().getDimensionPixelSize(resourceId(
-                        context, "modal_glass_blur_max_radius", "dimen", 0x7f071340));
-                Class<?> util = Class.forName(
-                        "com.android.systemui.statusbar.notification.utils.NotificationUtil",
-                        false, loader);
-                Method apply = util.getMethod("applyContainerViewBlur", Context.class, View.class,
-                        int.class, int.class, boolean.class);
-                apply.invoke(null, context, root, radius, radius, false);
-                Class<?> glass = Class.forName("com.miui.systemui.util.MiGlassCompat", false, loader);
-                int small = context.getResources().getDimensionPixelSize(resourceId(
-                        context, "notification_glass_small_blur_max_radius", "dimen", 0x7f0714f6));
-                int big = context.getResources().getDimensionPixelSize(resourceId(
-                        context, "notification_glass_big_blur_max_radius", "dimen", 0x7f0714f5));
-                invokeStatic(glass, "setMiGlassBlurRadius",
-                        new Class<?>[]{View.class, int.class, int.class}, root, small, big);
-            } else {
-                invokeStatic(blur, "setMiBackgroundBlurModeCompat",
-                        new Class<?>[]{int.class, View.class}, 0, root);
-                invokeStatic(blur, "setMiBackgroundBlurRadiusCompat",
-                        new Class<?>[]{int.class, View.class}, 0, root);
-                invokeStatic(blur, "setPassWindowBlurEnabledCompat",
-                        new Class<?>[]{View.class, boolean.class}, root, false);
-                Class<?> glass = Class.forName("com.miui.systemui.util.MiGlassCompat", false, loader);
-                invokeStatic(glass, "setMiGlassBlurRadius",
-                        new Class<?>[]{View.class, int.class, int.class}, root, 0, 0);
+            boolean blend = useModalBlendBlur(context, loader);
+            if (!blend) {
+                Log.i(TAG, "MiGlass modal window blur: blend blur unavailable");
+                return false;
             }
-            return enabled;
+            if (root.isAttachedToWindow()) {
+                boolean pass = Boolean.TRUE.equals(blur.getMethod(
+                        "getPassWindowBlurEnabledCompat", View.class).invoke(null, root));
+                if (!pass) {
+                    invokeStatic(blur, "setPassWindowBlurEnabledCompat",
+                            new Class<?>[]{View.class, boolean.class}, root, true);
+                    invokeStatic(blur, "setMiBackgroundBlurModeCompat",
+                            new Class<?>[]{int.class, View.class}, 1, root);
+                }
+                // 原生 applyModalContainerBlur 的 blend 分支：通知栏窗口本身已被模糊；
+                // 独立 modal 窗口必须把 NotificationShade 排除出自己的模糊采样，否则
+                // 会把已模糊的结果再模糊一次而变暗。
+                excludeNotificationShadeFromBlur(blur, root);
+            }
+            int radius = context.getResources().getDimensionPixelSize(resourceId(
+                    context, "modal_glass_blur_max_radius", "dimen", 0x7f071340));
+            invokeStatic(blur, "setMiBackgroundBlurRadiusCompat",
+                    new Class<?>[]{int.class, View.class}, radius, root);
+            Class<?> glass = Class.forName("com.miui.systemui.util.MiGlassCompat", false, loader);
+            invokeStatic(glass, "setMiGlassBlurRadius",
+                    new Class<?>[]{View.class, int.class, int.class}, root, radius, radius);
+            Log.i(TAG, "MiGlass modal window blur applied (NotificationShade excluded) radius=" + radius);
+            return true;
         } catch (Throwable t) {
             Log.w(TAG, "MiGlass modal window blur setup unavailable", t);
             return false;
+        }
+    }
+
+    /** Mirrors BlurUtilsExt.getUseBlendBlur(): !lowEnd && background blur opened. */
+    private static boolean useModalBlendBlur(Context context, ClassLoader loader) {
+        try {
+            Class<?> configs = Class.forName("com.miui.utils.configs.MiuiConfigs", false, loader);
+            if (Boolean.TRUE.equals(configs.getMethod("isLowEndDevice").invoke(null))) {
+                return false;
+            }
+            Class<?> blur = Class.forName("com.miui.systemui.util.MiBlurCompat", false, loader);
+            Object opened = blur.getMethod("getBackgroundBlurOpened", Context.class)
+                    .invoke(null, context);
+            return Boolean.TRUE.equals(opened);
+        } catch (Throwable t) {
+            Log.w(TAG, "MiGlass modal blend blur detection unavailable", t);
+            return false;
+        }
+    }
+
+    /** Native BlurUtilsImpl -> MiBlurCompat.setMiBlurWinExcMethod(windowView, "NotificationShade"). */
+    private static void excludeNotificationShadeFromBlur(Class<?> blur, View root) throws Exception {
+        Object lazy = blur.getField("setMiBlurWinExcMethod$delegate").get(null);
+        Object method = lazy.getClass().getMethod("getValue").invoke(lazy);
+        if (method instanceof Method) {
+            ((Method) method).invoke(root, "NotificationShade");
         }
     }
 
@@ -232,7 +259,8 @@ final class MiGlassCardPort {
             Method scale = blur.getMethod("setMiBackgroundBlurScaleRatioCompat",
                     float.class, View.class);
             scale.invoke(null, 0f, windowRoot);
-            MODAL_SHADES.put(frameLayer, new ModalShadeState(shade, windowRoot, maxScale, blur));
+            MODAL_SHADES.put(frameLayer, new ModalShadeState(shade, windowRoot, maxScale, blur,
+                colors, useModalBlendBlur(context, loader)));
             Log.i(TAG, "MiGlass modal shade added colors="
                     + (colors == null ? "null" : colors.length) + " maxScale=" + maxScale);
             return shade;
@@ -244,6 +272,10 @@ final class MiGlassCardPort {
 
     /** Animate the native modal's shade/backdrop ratio together with enter/exit progress. */
     static void setModalWindowBlurRatio(View frameLayer, float ratio) {
+        setModalWindowBlurRatio(frameLayer, ratio, false);
+    }
+
+    static void setModalWindowBlurRatio(View frameLayer, float ratio, boolean useMaxScale) {
         if (frameLayer == null) return;
         ModalShadeState state = MODAL_SHADES.get(frameLayer);
         if (state == null) return;
@@ -251,9 +283,17 @@ final class MiGlassCardPort {
         try {
             invokeStatic(state.blur, "setMiViewBlurModeCompat",
                     new Class<?>[]{int.class, View.class}, ratio > 0f ? 1 : 0, state.shade);
-            state.shade.setAlpha(ratio);
+            if (state.blend && state.blendColors != null) {
+                invokeStatic(state.blur, "setMiBackgroundBlendColors",
+                        new Class<?>[]{View.class, int[].class, float.class},
+                        state.shade, state.blendColors, 1f);
+            }
+            // 用户明确不需要背景压暗：shade 不作为可见遮罩；只保留窗口
+            // blur 环境与比例驱动（玻璃由 MiGlass 材质自身绘制）。
+            state.shade.setAlpha(0f);
+            float scale = useMaxScale ? state.maxScale : state.maxScale * ratio;
             invokeStatic(state.blur, "setMiBackgroundBlurScaleRatioCompat",
-                    new Class<?>[]{float.class, View.class}, state.maxScale * ratio, state.root);
+                    new Class<?>[]{float.class, View.class}, scale, state.root);
         } catch (Throwable t) {
             Log.w(TAG, "MiGlass modal blur ratio update failed", t);
         }
