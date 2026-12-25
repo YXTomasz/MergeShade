@@ -563,7 +563,6 @@ final class OverlayController {
                 + " visible=" + panelVisibleFlag + " expansion=" + TouchTrace.fmt(lastExpansion));
         Log.i(TAG, "panel appearance=" + appearing);
         if (appearing) {
-            MiGlassProbe.beginGeometrySampling();
             main.removeCallbacks(realignTask);
             main.postDelayed(realignTask, 420);
             main.postDelayed(realignTask, 900);
@@ -629,7 +628,6 @@ final class OverlayController {
         TouchTrace.ev("PANEL_VISIBLE", "visible=" + visible + " appearance=" + panelAppearance);
         Log.i(TAG, "panel visible=" + visible);
         if (visible) {
-            MiGlassProbe.beginGeometrySampling();
             main.removeCallbacks(realignTask);
             main.postDelayed(realignTask, 420);
             main.postDelayed(realignTask, 900);

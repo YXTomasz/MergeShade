@@ -52,6 +52,13 @@
 - [x] 修复：`applyContentLayerState` 在 `setScaleX/Y` 之后调用 `setSuperScaleX/Y`。用户用临时彩色层级边界线确认玻璃边界现在与 content 边界一起缩放；临时彩线/边界日志已删除。
 - [ ] 该修复依赖本机 `PropertiesFrameLayout` 的 super setter；若设备无该方法会回退普通 View scale。未验证其他 ROM。
 
+### 清理原生通知中心的动画追踪（2026-12-25）
+
+- [x] 删除注入 SystemUI 的 `GroupTraceProbe`：GroupExpansion/StackStateAnimator/NotificationContentView/PropertyAnimator/ViewState/TransformState 上的只读拦截、Choreographer 逐帧采样与日志。
+- [x] 删除 `MiGlassProbe`：MiGlass 参数/模糊/SDF/material type 的 4 个 Hook、Handler 几何采样，以及 `OverlayController` 中两处 `beginGeometrySampling()` 调用。
+- [x] 删除未启用的一次性 `GroupCurveProbe.runOnce` 插值探针。
+- [x] 真机确认：移除这些追踪后，原生通知中心的组展开/收起动画卡顿消失、恢复流畅。
+
 ### 当前仍需要 `SpecialRow` 的节点（2026-12-25 代码核对）
 
 - [ ] **媒体样式 = 小米原生 `MEDIA_STYLE_MIUI`（0）**：`module-media` 走 `mediaCards.create` 的旧自绘全媒体卡。
