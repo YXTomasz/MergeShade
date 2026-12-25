@@ -37,7 +37,8 @@
 
 - [ ] 把目前实验列表仍通过 `MediaCards.create`/旧 `createRow` 回调的行类型（BigPicture、回复/富样式等）逐一迁入 TreeRow 新卡片正文。
 - [x] 接入 Android `RemoteViews` 应用自绘布局通知（基础）：按原生 `MiuiBaseNotifUtil.isCustomViewNotification` 同样条件（`contentView != null || bigContentView != null`）在 TreeRow 中原先于常规模板分支 apply 原始 RemoteViews（SystemUI 包 context），作为 `legacyFullContent` 交给 `showFullContent`，复用原生/通用玻璃背景与 TreeRow 触摸。代码已通过单测与构建，**尚未安装真机验证**（当时 ADB 设备离线）。
-- [ ] RemoteViews 自绘布局真机验证：显示应用原布局、点击按钮 PendingIntent、长按/滑动、更新与删除；并确认没有误伤普通通知（原生判据本身用于区分自定义布局通知）。
+- [ ] RemoteViews 自绘布局真机验证：显示应用原布局、点击按钮 PendingIntent、长按/滑动、更新与删除；并确认没有误伤普通通知（原生判据本身用于区分自定义布局通知）。当前验证阻塞：百度网盘 RemoteViews 样本被归入尚未实现的“不重要通知”区域，无法展开。
+- [ ] 尚未实现“不重要通知”分组/折叠区及其展开，导致其中 RemoteViews 通知无法在列表验证；另立迁移任务，`section` 已另行放弃。
 - [ ] RemoteViews 目前只是基础接入，尚未搬 `MiuiNotificationCustomViewWrapper` 的完整 wrapper 逻辑（颜色、边界、布局更新等），不得称为完整原生复刻。
 - [ ] 旧 `RowTouch` 在新列表路径中失效/移除。
 - [ ] 每种类型区分“原生已搬、近似、未搬”，不得以“看起来相似”代替完整结构复刻。

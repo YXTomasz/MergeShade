@@ -119,6 +119,10 @@ interface MediaCards {
                 TreeRow row = (TreeRow) node.view;
                 row.borrowedNativeState = entry.isModuleMedia() && entry.nativeState == null
                         ? cardTemplate : null;
+                // A reused row may previously have been a group-preview child.
+                // Top-level rows must never keep that compact preview state.
+                row.groupPreview = false;
+                row.collapsedGroupAction = null;
                 row.bind(entry);
             }
             else if (!((SpecialRow) node.view).bind(entry)) continue;
@@ -1397,9 +1401,9 @@ interface MediaCards {
         private void showContent(View view) {
             content.select(view);
         }
-        private void bindContent(DataStore.Item item) {
-            currentItem = item;
-            if (item == null || !showSummaryContent) {
+    private void bindContent(DataStore.Item item) {
+        currentItem = item;
+        if (item == null || !showSummaryContent) {
                 content.resetSelection();
                 content.setVisibility(GONE);
                 return;
