@@ -39,7 +39,8 @@
 - [x] 接入 Android `RemoteViews` 应用自绘布局通知（基础）：按原生 `MiuiBaseNotifUtil.isCustomViewNotification` 同样条件（`contentView != null || bigContentView != null`）在 TreeRow 中原先于常规模板分支 apply 原始 RemoteViews（SystemUI 包 context），作为 `legacyFullContent` 交给 `showFullContent`，复用原生/通用玻璃背景与 TreeRow 触摸。代码已通过单测与构建，**尚未安装真机验证**（当时 ADB 设备离线）。
 - [x] 临时不重要通知并回：原生 `Fold` 过滤后 listener 快照仍保留条目，且无 `mIsFold`（`getActiveNotifications()` 只给 `StatusBarNotification`）。用“listener 有、NativeListBridge 主树没有”的 key 差集把唯一 Fold 项插回顶层，过滤 `miui_unimportant` 聚合入口；无 `nativeState` 的普通模板也走通用玻璃背景。真机日志 `unimportant notifications merged back=1`，百度网盘 RemoteViews 已恢复显示。
 - [x] RemoteViews 原生外边距：按 `MiuiNotificationCustomViewWrapper.getCustomViewMargin()`，给 applied RemoteView 外层加 `notification_custom_view_margin`（约 9.82dp）四边距；`miui.customHideBorder` / HighPriority whitelist 时为 0。用户确认百度网盘 RemoteViews 不再越出玻璃边框、布局/高度正常。
-- [ ] RemoteViews 交互仍待验证：点击按钮 PendingIntent、长按/滑动、删除、更新；并确认不误伤普通通知。
+- [x] RemoteViews 模态：列表与模态共用 `CustomViewNotificationContent`（原 `MiuiBaseNotifUtil.isCustomViewNotification` 判据 + applied RemoteView + 原生外边距）；`createModalCopy` 为 contracted=`contentView`、expanded=`bigContentView` 建原生 `ModalNotificationRow/ModalContentView`。expanded 比 contracted 高时走既有 `textGrow` 预测量和增高动画。用户确认 RemoteViews 模态原布局与高度增加效果正常。
+- [ ] RemoteViews 交互仍待验证：点击按钮 PendingIntent、横滑、删除、更新；长按进入模态已验证（见上）；并确认不误伤普通通知。
 - [ ] 原生“不重要通知”独立页仍未实现：当前只是临时的并回主列表方案，非原生 Fold 页面/聚合入口；后续按 `FoldNotifManagerImpl.isShowingFold` + `FoldNotificationHeaderController` 迁。
 - [ ] RemoteViews 目前只是基础接入，尚未搬 `MiuiNotificationCustomViewWrapper` 的完整 wrapper 逻辑（颜色、边界、布局更新等），不得称为完整原生复刻。
 - [ ] 旧 `RowTouch` 在新列表路径中失效/移除。
@@ -155,7 +156,7 @@
 
 ### 6.4 其它列表会触发的交互
 
-- [ ] RemoteViews 通知：布局显示和原生外边距已验证，但按钮 PendingIntent、长按、横滑、删除、更新都还没真机验证；完整 `MiuiNotificationCustomViewWrapper` 也没搬。
+- [ ] RemoteViews 通知：布局显示、原生外边距和长按进入模态（包括模态原布局/增高）已验证；按钮 PendingIntent、横滑、删除、更新仍未真机验证；完整 `MiuiNotificationCustomViewWrapper` 也没搬。
 - [ ] 其它媒体样式：小米原生、安卓原生、无元素、系统模板四种媒体仍是旧 `SpecialRow/MediaCards.create`；只有最简媒体迁入 TreeRow。媒体图标变化、删除释放、样式切换重建还未单独验证。
 - [ ] “不重要通知”：当前是临时并回主列表，不是原生 Fold 页面；原生聚合入口 / `showingFold` 页面未实现，这部分不属于触摸动画，但会影响列表行为。
 - [ ] QuickSettings 的 notification bounds 360ms 裁剪动画：尚未搬；我们左侧列表没有 QS 部分，所以之前没有做，但它不属于 NSSL 行动画本身。

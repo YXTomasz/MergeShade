@@ -5638,10 +5638,32 @@ public final class NotificationOverlayView extends FrameLayout {
      */
     private View createModalCopy(DataStore.Item item, boolean group) {
         final Context ctx = getContext();
-        // 可回复通知：继续用现有回复输入 UI 的同一套自绘回复卡片，但放进原生 ModalNotificationRow
-        // 的 contracted child 中，走独立 ModalHost / ModalWindowViewPort 的模态链路。
-        // 该行没有 expanded child（回复区由 RowAction 展开），所以不能把原生 content 展开动画
-        // 误用在这张自绘卡上（见 enterModalHostMode 的 animateContent 判定）。
+        // RemoteViews 自定义通知：模态副本也使用应用自己的布局（contracted / expanded
+        // 两个 RemoteViews），并共享自定义视图的原生外边距。expanded 高度比 contracted
+        // 高时，进入模态的既有 textGrow 预测量会走原生式增高动画。
+        if (!group && CustomViewNotificationContent.isCustomViewNotification(item)) {
+            try {
+                View contracted = CustomViewNotificationContent.build(ctx, item, false);
+                if (contracted != null) {
+                    View expanded = item.bigContentView == null ? null
+                            : CustomViewNotificationContent.build(ctx, item, true);
+                    ModalNotificationRow nr = new ModalNotificationRow(ctx);
+                    ModalContentView cv = nr.getPrivateLayout();
+                    cv.setContractedChild(contracted);
+                    if (expanded != null && expanded != contracted) cv.setExpandedChild(expanded);
+                    cv.selectLayout(false, true);
+                    nr.setBackground(cardBackground());
+                    nr.setClickable(false);
+                    nr.setFocusable(false);
+                    Log.i(MergeShadeModule.TAG, "custom RemoteViews modal copy pkg=" + item.pkg
+                            + " expanded=" + (expanded != null));
+                    return nr;
+                }
+            } catch (Throwable t) {
+                Log.w(MergeShadeModule.TAG, "custom RemoteViews modal copy failed pkg="
+                        + item.pkg, t);
+            }
+        }
         if (!group && hasFreeFormReply(item)) {
             creatingModalCopy = true;
             View inner;
