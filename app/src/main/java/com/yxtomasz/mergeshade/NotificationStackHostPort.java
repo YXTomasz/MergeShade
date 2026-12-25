@@ -1467,6 +1467,17 @@ interface MediaCards {
         }
         if (legacyFullContent) releaseLegacyMedia();
         fullBoundItem = item;
+        if (isCustomViewNotification(item)) {
+            View custom = buildCustomViewContent(item);
+            if (custom != null) {
+                Log.i(MergeShadeModule.TAG, "experimental custom RemoteViews row selected pkg="
+                        + item.pkg);
+                fullContent = custom;
+                legacyFullContent = true;
+                showFullContent();
+                return;
+            }
+        }
         if (mediaCards != null && mediaCards.useLegacyRow(item)) {
             try {
                 View legacy = moduleMedia && mediaCards.style() == ConfigStore.MEDIA_STYLE_MINIMAL
@@ -1511,6 +1522,25 @@ interface MediaCards {
             fullContent = fallbackRow;
             legacyFullContent = false;
         showFullContent();
+    }
+
+    /** Mirrors MiuiBaseNotifUtil.isCustomViewNotification(Notification). */
+    private static boolean isCustomViewNotification(DataStore.Item item) {
+        return item != null && (item.contentView != null || item.bigContentView != null);
+    }
+
+    private View buildCustomViewContent(DataStore.Item item) {
+        try {
+            android.widget.RemoteViews rv = item.contentView != null
+                    ? item.contentView : item.bigContentView;
+            if (rv == null) return null;
+            Context sysui = MiGlassCardPort.systemUiPackageContext(getContext());
+            android.widget.FrameLayout parent = new android.widget.FrameLayout(sysui);
+            return rv.apply(sysui, parent);
+        } catch (Throwable t) {
+            Log.w(MergeShadeModule.TAG, "custom RemoteViews apply failed", t);
+            return null;
+        }
     }
 
     /** Free the module-owned legacy media view when its TreeRow is replaced or removed. */
