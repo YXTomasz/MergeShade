@@ -136,6 +136,8 @@ final class MiuiClassicTemplateFactory {
         if (media) {
             return buildMessagingView(sysui, n, big, item);
         }
+        // 可回复通知复用原生 miui_action 右侧按钮（与小米商店更新通知的快捷动作同一入口）。
+        if (!big) n = withReplyRightAction(n);
         boolean bigPicture = tpl != null && tpl.contains("BigPictureStyle");
         if (bigPicture && big) {
             try {
@@ -174,6 +176,62 @@ final class MiuiClassicTemplateFactory {
         return null;
     }
 }
+
+    /** 可回复通知的展示副本：把第一个自由输入回复 action 设成原生右侧 miui_action 的来源。 */
+    static Notification displayNotification(DataStore.Item item) {
+        if (item == null || item.sbn == null) return null;
+        return withReplyRightAction(item.sbn.getNotification());
+    }
+
+    static boolean hasFreeFormReply(DataStore.Item item) {
+        if (item == null || item.sbn == null) return false;
+        return findFreeFormReplyAction(item.sbn.getNotification()) != null;
+    }
+
+    private static Notification.Action findFreeFormReplyAction(Notification n) {
+        if (n == null || n.actions == null) return null;
+        for (Notification.Action action : n.actions) {
+            if (action == null) continue;
+            try {
+                android.app.RemoteInput[] inputs = action.getRemoteInputs();
+                if (inputs == null) continue;
+                for (android.app.RemoteInput input : inputs) {
+                    if (input != null && input.getAllowFreeFormInput()) return action;
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+        return null;
+    }
+
+    private static Notification withReplyRightAction(Notification n) {
+        if (n == null) return null;
+        Notification.Action reply = findFreeFormReplyAction(n);
+        if (reply == null) return n;
+        try {
+            Notification copy = copyNotification(n);
+            if (copy == null) return n;
+            android.os.Bundle extras = copy.extras == null
+                    ? new android.os.Bundle() : new android.os.Bundle(copy.extras);
+            extras.putParcelable("miui.contractedAction", reply);
+            copy.extras = extras;
+            return copy;
+        } catch (Throwable t) {
+            Log.w(TAG, "reply right action display copy failed", t);
+            return n;
+        }
+    }
+
+    private static Notification copyNotification(Notification n) {
+        Parcel parcel = Parcel.obtain();
+        try {
+            n.writeToParcel(parcel, 0);
+            parcel.setDataPosition(0);
+            return Notification.CREATOR.createFromParcel(parcel);
+        } finally {
+            parcel.recycle();
+        }
+    }
 
 // ------------------------------------------------------------------ BigPicture 模板
 

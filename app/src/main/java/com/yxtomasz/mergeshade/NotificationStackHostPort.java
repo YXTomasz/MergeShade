@@ -24,6 +24,7 @@ final class NotificationStackHostPort extends ViewGroup {
         void open(DataStore.Item item);
         void dismiss(DataStore.Item item, boolean wholeGroup);
         void manage(DataStore.Item item, View row);
+        void reply(DataStore.Item item, View row);
     }
 interface MediaCards {
     View create(DataStore.Item item);
@@ -1564,6 +1565,7 @@ interface MediaCards {
                     if (mediaCards != null) mediaCards.decorateNativeContent(nativeContent, item);
                     attachExpandButtonToManage(nativeContent);
                     NativeViewWrapperLite wrapper = NativeViewWrapperLite.wrap(nativeContent, item);
+                    attachNativeReplyActionToManage(wrapper, item);
                     if (nativeRow == null) {
                         nativeRow = new ListNotificationRow(getContext());
                         nativeRow.setBackgroundColor(0xff26323d);
@@ -1611,6 +1613,20 @@ interface MediaCards {
         legacyBackground = null;
         legacyFullContent = false;
         fullBoundItem = null;
+    }
+
+    /**
+     * 可回复通知的原生右侧 miui_action：列表卡右边显示“回复”，点击进入回复模态并自动弹键盘。
+     * 按钮文字由模板 builder 按 miui.contractedAction 填充。
+     */
+    private void attachNativeReplyActionToManage(NativeViewWrapperLite wrapper, DataStore.Item item) {
+        if (wrapper == null || wrapper.miuiAction == null) return;
+        if (!MiuiClassicTemplateFactory.hasFreeFormReply(item)) return;
+        wrapper.miuiAction.setOnClickListener(v -> {
+            if (!group && item != null && !motion.isBusy()) {
+                actions.reply(item, TreeRow.this);
+            }
+        });
     }
 
     /** 2025 messaging 折叠模板自带的展开按钮：列表行不原位展开，沿用旧列表映射进模态。 */

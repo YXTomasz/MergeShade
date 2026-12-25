@@ -225,7 +225,9 @@ final class NativeViewWrapperLite implements TransformableViewLite {
 
     static NativeViewWrapperLite wrap(View view, DataStore.Item item) {
         if (item == null || item.sbn == null || item.sbn.getNotification() == null) return null;
-        NativeViewWrapperLite w = wrap(view, item.sbn.getNotification());
+        android.app.Notification display = MiuiClassicTemplateFactory.displayNotification(item);
+        NativeViewWrapperLite w = wrap(view, display != null
+                ? display : item.sbn.getNotification());
         if (w != null) {
             w.fillMissingAppIcon(item);
             if (w.mediaTemplate) w.forcePlatformAppIcon(item);

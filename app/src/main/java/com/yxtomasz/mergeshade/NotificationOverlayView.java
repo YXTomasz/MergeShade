@@ -1008,6 +1008,9 @@ public final class NotificationOverlayView extends FrameLayout {
                     @Override public void manage(DataStore.Item item, View row) {
                         beginManagePress(row, item);
                     }
+                    @Override public void reply(DataStore.Item item, View row) {
+                        beginReplyPress(row, item);
+                    }
                 },
                 new NotificationStackHostPort.MediaCards() {
                     @Override public View create(DataStore.Item item) {
@@ -5665,6 +5668,12 @@ public final class NotificationOverlayView extends FrameLayout {
                 rowActions.containsKey(row) || hasFreeFormReply(item), false);
     }
 
+    /** 点击卡片右侧原生回复按钮：进入回复模态并自动弹出软键盘。 */
+    private void beginReplyPress(final View row, final DataStore.Item item) {
+        if (isManaging() || isManageExitingNow()) return;
+        enterManageMode(row, item, false, true, true);
+    }
+
     /**
      * 用当前 item 重新 createRow 一份「模态副本」行（对应原生 ModalRowInflater 的 modalRow 副本）。
      * 副本与列表原行完全独立：原 row 原封不动留在列表里（管理态时被 root fade 遮住），
@@ -5708,6 +5717,7 @@ public final class NotificationOverlayView extends FrameLayout {
                 if (contracted != null && expandedNative != null) {
                     applyImAvatarDisplayModeToNative(contracted, item);
                     applyImAvatarDisplayModeToNative(expandedNative, item);
+                    NativeViewWrapperLite.wrap(contracted, item);
                     // The native template rendered action buttons via handleActions.
                     // Replace that action row with the existing RemoteInputView below.
                     int actionsContainerId = expandedNative.getResources().getIdentifier(
