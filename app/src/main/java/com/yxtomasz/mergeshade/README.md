@@ -1,6 +1,6 @@
 # com.yxtomasz.mergeshade — 源码
 
-全部 95 个 Java 类都在这一个包里，按职责分为以下几层。
+全部 92 个 Java 类都在这一个包里，按职责分为以下几层。
 
 ## 挂载、控制与配置桥
 
@@ -34,7 +34,6 @@
 - `ChevronView.java` — 分组标题折叠箭头。
 - `ExpandArrowView.java` — 按钮通知卡片的展开 V 图标。
 - `ReplyIconView.java` — 回复通知卡片右下角回复图标。
-- `PillIconView.java` — 长按管理圆片图标。
 - `HistoryIconView.java` — 标题栏历史通知入口图标。
 
 ## 触摸测试记录（调试）

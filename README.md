@@ -141,12 +141,10 @@ MergeShade/
 ├── CHANGELOG.md              更新日志
 └── app/                      唯一的 Gradle 模块（LSPosed 模块本体 + 设置 App）
     ├── build.gradle          包名、SDK 版本、versionCode/versionName、libxposed 编译依赖
-    ├── libs/hidden_transition_stubs.jar   编译期隐藏过渡 API 存根
     ├── README.md             app 模块目录与产物说明
     └── src/main/
         ├── AndroidManifest.xml             声明 MainActivity（含 configChanges）与 ConfigProvider
-        ├── java/com/yxtomasz/mergeshade/   全部 Java 源码（95 个类）与源码包 README
-        ├── res/drawable/ic_notification_reply_send.xml   蓝色发送箭头
+        ├── java/com/yxtomasz/mergeshade/   全部 Java 源码（92 个类）与源码包 README
         ├── res/drawable-xxxhdpi/ic_launcher_foreground.png
         ├── res/mipmap-anydpi-v26/、mipmap-xxxhdpi/       自适应与栅格启动图标
         ├── res/values/colors.xml、ids.xml、strings.xml   资源 ID 与文案
@@ -175,7 +173,6 @@ MergeShade/
 | `ChevronView.java` | 分组折叠箭头（展开旋转 180°） |
 | `ExpandArrowView.java` | 按钮通知卡片右下角展开 V 箭头 |
 | `ReplyIconView.java` | 回复通知卡片右下角回复图标 |
-| `PillIconView.java` | 长按管理圆片图标（关闭频道/关闭应用/更多设置等；小窗图标改由 `NotificationOverlayView` 用 GradientDrawable 绘制） |
 | `HistoryIconView.java` | 标题栏历史通知图标 |
 | `TouchTrace.java` | 触摸测试日志模块：会话文件、MotionEvent 全参数、逐层传导与关键帧事件、后台缓冲写盘（ConfigProvider）、状态快照 `traceState()` 附加 |
 | `TouchRecordIconView.java` | 通知标题栏右侧操作组的触摸记录按钮图标：空闲向右三角形 / 录制中红色圆角方块 |
@@ -204,7 +201,6 @@ MergeShade/
 | `ModalWindowViewPort.java` | 长按模态的独立窗口/宿主：入场退场、菜单、旋转、小窗形变 |
 | `NativeCardFactory.java` | 原生卡片入口：按通知类型创建默认/大型卡片 |
 | `NativeViewWrapperLite.java` | 原生通知模板视图包装：背景、文本、图标、动作、进度、裁剪等 |
-| `NoAnimationRemoteTransition.java` | 无动画的远程过渡占位，用于小窗形变衔接 |
 | `MiniWindowDragController.java` | 短横线拖动 → 拉伸 → 小窗的触摸控制器 |
 | `MiniWindowRowTouchHelperPort.java` | 下拉进小窗的原生阈值/位移/速度判断移植 |
 
