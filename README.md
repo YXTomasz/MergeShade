@@ -1,6 +1,6 @@
 
 # MergeShade（合并通知栏）
- **2.0.0**（`26123001`）
+ **2.0.0**（`26123001`）[下载最新版](../../releases)
 > **重要提示：** 当前版本仅支持高级材质的柔光玻璃效果，如果设备不支持或者不喜欢柔光玻璃请勿使用，其他原生材质正在加紧适配中。
 
 小米平板 **HyperOS 4** 的 LSPosed 模块：在控制中心页面左侧的空白区域承载一套通知列表，把「控制中心」和「通知中心」合并到同一页。
@@ -17,6 +17,33 @@
 模块依赖小米 SystemUI 的 `MiuiNotificationListener`、HyperOS 控制中心插件 `miui.systemui.plugin` 中的 `ControlCenterWindowViewImpl`，以及 MIUI/HyperOS 的 `MiuiMultiWindowUtils.packageSupportFreeform` 等专有接口，因此仅适用于小米HyperOS系统。
 
 
+
+## 效果样例
+
+<img width="400"  alt="0d6d73ddc1653a27f007686c7f8e21f3_720" src="https://github.com/user-attachments/assets/3519863a-5fe5-41a9-91df-eeed9187eb1b" />
+  <br>
+  <sub>基本界面</sub>
+</p>
+
+<img width="400"  alt="992c27ee21e9dad4018d67a636269b21_720" src="https://github.com/user-attachments/assets/5e736539-a12b-41b3-a300-0db371014425" />
+  <br>
+  <sub>顶部调用控制中心自带的渐变模糊</sub>
+</p>
+
+<img width="400"  alt="a01b6b05648266796b7636248e84f442_720" src="https://github.com/user-attachments/assets/c7af7251-9b55-4029-b61b-2a47b338415f" />
+  <br>
+  <sub>特殊可交互通知：可回复通知（例如Shizuku的无线adb连接）</sub>
+</p>
+
+<img width="400" alt="0f1483d1cd138b03cd894e418d9b97ba_720" src="https://github.com/user-attachments/assets/d5915c94-65fb-429d-b999-444a6f8f53a8" />
+  <br>
+  <sub>多按钮的可交互通知</sub>
+</p>
+
+- 放心，竖屏也是能用的！
+<img width="400" alt="f8558d14ea50f28d08a0f016d450da56_720" src="https://github.com/user-attachments/assets/cc47094c-0980-4c30-bae3-58879adc3ac0" />
+
+
 ## 柔光玻璃
 
 当前版本的通知卡片与长按管理界面使用小米高级材质中的**柔光玻璃**：玻璃底色、模糊与高光由系统材质能力提供，会随卡片状态和下方内容变化。
@@ -25,35 +52,6 @@
 - **设备要求**：设备需支持小米高级材质柔光玻璃。若设备不支持，请勿使用当前版本。
 - **表现说明**：卡片展开、分组收起、通知删除和进入长按管理界面时，玻璃会随卡片尺寸、位置与状态更新；其他系统材质下的最终效果以系统实际支持为准。
 
-
-## 样例
-以下截图为早期版本示意，界面细节以当前 2.0.0 版本为准。
-<img width="400" alt="Screenshot_2026-12-20-16-06-31-145_com miui home" src="https://github.com/user-attachments/assets/51a50858-c82d-476c-8ba2-8b986f74ff5e" />
-  <br>
-  <sub>基本界面</sub>
-</p>
-
-<img width="400" alt="Screenshot_2026-12-20-16-08-06-718_com miui home" src="https://github.com/user-attachments/assets/779a1686-e660-4080-8b06-7ddd960e88dd" />
-  <br>
-  <sub>顶部调用控制中心自带的渐变模糊</sub>
-</p>
-
-<img width="400" alt="Screenshot_2026-12-20-16-07-21-257_com android s" src="https://github.com/user-attachments/assets/eb2721b6-0143-45fa-8801-22eaf25987b6" />
-  <br>
-  <sub>特殊可交互通知：Shizuku ADB配对</sub>
-</p>
-
-<img width="400" alt="Screenshot_2026-12-20-16-07-50-418_com miui home" src="https://github.com/user-attachments/assets/314522cf-b135-4b93-b414-05c235db0664" />
-  <br>
-  <sub>多按钮的可交互通知</sub>
-</p>
-
-- 放心，竖屏也是能用的！
-  
-<img width="400"  alt="714f65df09110cfcec3a3fd0f630110b_720" src="https://github.com/user-attachments/assets/0cbb49af-e560-463e-8fe1-5170441be19d" />
-
-
-## 功能
 
 ### 控制中心通知层
 - 控制中心左侧常驻通知列表：分组折叠、组数量角标、多行折叠预览、入场动画、标题栏当前时间、可选通知总数、「全部清除」、历史通知入口；锁屏时隐藏，解锁后按原生面板状态恢复
