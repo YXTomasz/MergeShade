@@ -17,6 +17,15 @@
 模块依赖小米 SystemUI 的 `MiuiNotificationListener`、HyperOS 控制中心插件 `miui.systemui.plugin` 中的 `ControlCenterWindowViewImpl`，以及 MIUI/HyperOS 的 `MiuiMultiWindowUtils.packageSupportFreeform` 等专有接口，因此仅适用于小米HyperOS系统。
 
 
+## 柔光玻璃
+
+当前版本的通知卡片与长按管理界面使用小米高级材质中的**柔光玻璃**：玻璃底色、模糊与高光由系统材质能力提供，会随卡片状态和下方内容变化，不是模块自绘的纯色背景。
+
+- **支持范围**：当前仅适配高级材质中的柔光玻璃，覆盖普通通知卡片、折叠分组与展开子项、长按管理界面，以及通知标题栏右侧的部分玻璃按钮。
+- **设备要求**：设备需支持小米高级材质柔光玻璃。若设备不支持，请勿使用当前版本；其他材质正在加紧适配中。
+- **表现说明**：卡片展开、分组收起、通知删除和进入长按管理界面时，玻璃会随卡片尺寸、位置与状态更新；其他系统材质下的最终效果以系统实际支持为准。
+
+
 ## 样例
 以下截图为早期版本示意，界面细节以当前 2.0.0 版本为准。
 <img width="400" alt="Screenshot_2026-12-20-16-06-31-145_com miui home" src="https://github.com/user-attachments/assets/51a50858-c82d-476c-8ba2-8b986f74ff5e" />
