@@ -25,6 +25,7 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -56,8 +57,21 @@ final class DataStore {
     private static volatile NotificationListenerService listener;
     private static volatile Context context;
     /** 应用图标/名称在一次 SystemUI 进程内不会变，缓存后避免每次通知快照重新向 PackageManager 取 Drawable。 */
-    private static final Map<String, String> APP_LABEL_CACHE = new HashMap<>();
-    private static final Map<String, Drawable> APP_ICON_CACHE = new HashMap<>();
+    private static final int APP_LABEL_CACHE_MAX = 256;
+    private static final int APP_ICON_CACHE_MAX = 128;
+    /** Bounded LRU so package-name changes cannot grow these process-lifetime caches forever. */
+    private static final Map<String, String> APP_LABEL_CACHE =
+            new LinkedHashMap<String, String>(64, 0.75f, true) {
+                @Override protected boolean removeEldestEntry(Map.Entry<String, String> eldest) {
+                    return size() > APP_LABEL_CACHE_MAX;
+                }
+            };
+    private static final Map<String, Drawable> APP_ICON_CACHE =
+            new LinkedHashMap<String, Drawable>(64, 0.75f, true) {
+                @Override protected boolean removeEldestEntry(Map.Entry<String, Drawable> eldest) {
+                    return size() > APP_ICON_CACHE_MAX;
+                }
+            };
     /** MediaSession 原图只在曲目变化时重新取；避免频繁快照通过 binder 重复搬运大 Bitmap。 */
     private static android.graphics.Bitmap cachedMediaArtwork;
     private static String cachedMediaArtworkSig;
@@ -165,6 +179,66 @@ final class DataStore {
         String styleSig;
         /** 复刻卡片当前的展开态签名（key=row hash，value=已展开的富样式部分，如 "b,p,m"）。 */
         String expandedSig;
+
+        /**
+         * Stable identity of the notification's rendered content. This is a
+         * grouping/diff input, not a serialized form of the whole Item: fields
+         * such as the current SBN object pointer must not make an unchanged
+         * notification look updated on every listener snapshot.
+         */
+        String contentSignature() {
+            StringBuilder sig = new StringBuilder();
+            appendSignature(sig, key);
+            appendSignature(sig, title);
+            appendSignature(sig, text);
+            appendSignature(sig, styleTitle);
+            appendSignature(sig, category);
+            appendSignature(sig, template);
+            appendSignature(sig, time);
+            appendSignature(sig, progress);
+            appendSignature(sig, progressMax);
+            appendSignature(sig, progressIndeterminate);
+            appendSignature(sig, styleSig);
+            appendSignature(sig, isMedia);
+            appendSignature(sig, mediaTitle);
+            appendSignature(sig, mediaText);
+            appendSignature(sig, mediaAlbum);
+            appendSignature(sig, mediaDurationMs);
+            appendSignature(sig, mediaPositionMs);
+            appendSignature(sig, mediaSpeed);
+            appendSignature(sig, mediaPlaying);
+            appendSignature(sig, mediaStateKnown);
+            appendSignature(sig, hasReply);
+            if (actions != null) {
+                sig.append(actions.size()).append('[');
+                for (ActionInfo action : actions) {
+                    if (action == null) continue;
+                    appendSignature(sig, action.title);
+                    appendSignature(sig, action.isReply);
+                }
+                sig.append(']');
+            }
+            if (sbn != null && sbn.getNotification() != null
+                    && sbn.getNotification().extras != null) {
+                Bundle extras = sbn.getNotification().extras;
+                appendSignature(sig, extras.getCharSequence(Notification.EXTRA_TITLE_BIG));
+                appendSignature(sig, extras.getCharSequence(Notification.EXTRA_TEXT));
+                appendSignature(sig, extras.getCharSequence(Notification.EXTRA_BIG_TEXT));
+                appendSignature(sig, extras.getCharSequence(Notification.EXTRA_SUB_TEXT));
+                appendSignature(sig, extras.getCharSequence(Notification.EXTRA_SUMMARY_TEXT));
+                appendSignature(sig, extras.getCharSequence(Notification.EXTRA_INFO_TEXT));
+            }
+            return sig.toString();
+        }
+
+        private static void appendSignature(StringBuilder sig, Object value) {
+            if (value == null) {
+                sig.append("-;");
+                return;
+            }
+            String text = String.valueOf(value);
+            sig.append(text.length()).append(':').append(text).append(';');
+        }
 
         static final class ActionInfo {
             String title;
@@ -657,8 +731,11 @@ final class DataStore {
                 item.mediaPositionMs = Math.max(0, ps.getPosition());
                 item.mediaSpeed = ps.getPlaybackSpeed();
                 item.mediaUpdateRealtime = SystemClock.elapsedRealtime();
-                item.mediaPlaying = ps.getState() == PlaybackState.STATE_PLAYING
-                        || ps.getPlaybackSpeed() > 0.01f;
+                // PlaybackState.state is authoritative. Apps may keep a stale
+                // positive playbackSpeed while reporting STATE_PAUSED; using
+                // speed as an OR branch made paused media look like it was
+                // still playing and advancing its progress.
+                item.mediaPlaying = ps.getState() == PlaybackState.STATE_PLAYING;
                 try {
                     List<PlaybackState.CustomAction> cas = ps.getCustomActions();
                     if (cas != null) {
@@ -695,9 +772,10 @@ final class DataStore {
     static long currentMediaPosition(Item item) {
         if (item == null) return 0;
         long pos = item.mediaPositionMs;
-        if (item.mediaSpeed > 0f && item.mediaUpdateRealtime > 0L) {
+        if (item.mediaPlaying && item.mediaUpdateRealtime > 0L) {
             long elapsed = Math.max(0L, SystemClock.elapsedRealtime() - item.mediaUpdateRealtime);
-            pos += (long) (elapsed * (double) item.mediaSpeed);
+            float speed = item.mediaSpeed > 0f ? item.mediaSpeed : 1f;
+            pos += (long) (elapsed * (double) speed);
         }
         if (item.mediaDurationMs > 0L) pos = Math.min(pos, item.mediaDurationMs);
         return Math.max(0L, pos);
@@ -1426,6 +1504,38 @@ final class DataStore {
                 Log.w(TAG, "cancelAll item failed", t);
             }
         }
+    }
+
+    /**
+     * Cancel only notifications owned by one rendered group. A package may
+     * contain several groups or unrelated notifications; group swipe must not
+     * broaden into cancelPackage().
+     */
+    static void cancelKeys(java.util.Collection<String> keys) {
+        NotificationListenerService l = listener;
+        if (l == null || keys == null || keys.isEmpty()) return;
+        for (String key : selectKeysForCancel(keys, snapshot())) {
+            try {
+                l.cancelNotification(key);
+            } catch (Throwable t) {
+                Log.w(TAG, "cancelKeys item failed key=" + key, t);
+            }
+        }
+    }
+
+    /** Pure key selection used by group-scoped cancel; app-wide actions bypass it. */
+    static java.util.List<String> selectKeysForCancel(java.util.Collection<String> keys,
+                                                     java.util.List<Item> items) {
+        java.util.List<String> out = new java.util.ArrayList<>();
+        if (keys == null || items == null) return out;
+        java.util.Set<String> wanted = new java.util.HashSet<>(keys);
+        java.util.Set<String> seen = new java.util.HashSet<>();
+        for (Item item : items) {
+            if (item == null || !item.clearable || item.key == null
+                    || !wanted.contains(item.key) || !seen.add(item.key)) continue;
+            out.add(item.key);
+        }
+        return out;
     }
 
     /** 系统通知设置里该应用的总开关当前是否为「开启」。 */

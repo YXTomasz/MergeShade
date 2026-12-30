@@ -50,11 +50,11 @@ import java.util.ArrayList;
  * 第3-5步暂未搬（预留接口）：
  *  - 真正的 modal menu provider/getMenuView 及菜单展开、点击、焦点切换(this.mMenuViewState)；
  *  - AppMiniWindowRowTouchHelper（下拉小窗/拖拽/关闭手势）；当前仍由 NotificationOverlayView 的
- *    ManageLayer + MiniWindowDragController + pills 负责；
+ *    ModalWindowHostView + MiniWindowDragController + pills 负责；
  *  - ModalQSControlDetail（mContentView）与 SurfaceSyncGroup、窗口 blur。
- * 因此本类目前作为「模态壳层动画/收尾控制器」嵌在旧 ManageLayer 里：ManageLayer 仍是全屏宿主/
+ * 因此本类目前作为「模态壳层动画/收尾控制器」嵌在旧 ModalWindowHostView 里：ModalWindowHostView 仍是全屏宿主/
  * 点击空白退出/pills 容器，但 native 模板行（ModalNotificationRow）的 row 进入/退出动画与收尾由本类接管。
- * TODO(step3-5): 将 ManageLayer 整体替换为本类所对应的原生 ModalWindowView 根布局，把 menu/touch helper 搬入。
+ * TODO(step3-5): 将 ModalWindowHostView 整体替换为本类所对应的原生 ModalWindowView 根布局，把 menu/touch helper 搬入。
  */
 final class ModalWindowViewPort {
 
@@ -94,7 +94,7 @@ final class ModalWindowViewPort {
     private final ModalContentView mModalContentView; // row.getPrivateLayout() 引用（row 被移除后仍可 finishTransition）
     /** 原生 mContentView（ModalQSControlDetail）槽位；当前未搬，恒 null。 */
     private View mContentView;
-    /** 原生 mMiniWindowBar；本工程是 ManageLayer 里的自绘短横线 View（不是 row 子 view）。 */
+    /** 原生 mMiniWindowBar；本工程是 ModalWindowHostView 里的自绘短横线 View（不是 row 子 view）。 */
     private View mMiniWindowBar;
     /** true：miniBar 已像原生一样作为 ModalNotificationRow 的子 view（随 row 的 translation/scale/height 自动动），
      *  port 只驱动 alpha，绝不再额外驱动 translationY（否则会与 row 的 lift 重复）。 */
@@ -106,10 +106,13 @@ final class ModalWindowViewPort {
     private MiniWindowLaunchHandler mMiniWindowLaunchHandler;
 
     private boolean mIsExitAnimating;
+    private boolean mIsEnterAnimating;
     private boolean mIsRowInModalState;
     private boolean mDestroyed;
 
     private ValueAnimator mRowAnimator;
+    private ValueAnimator mBlurRatioAnimator;
+    private boolean mEnterBlurRatioStarted;
     private ValueAnimator mMiniBarAnimator;
     private ValueAnimator mMenuAnimator;
     private ValueAnimator mMenuAlphaAnimator;
@@ -124,8 +127,8 @@ final class ModalWindowViewPort {
     private View mDialogView;
     private boolean mDialogClosing;
 
-    private ModalWindowViewPort(FrameLayout layer, ModalNotificationRow row, View miniBar,
-            ModalNotificationRow sourceRow) {
+    private ModalWindowViewPort(FrameLayout layer, FrameLayout menuSlot, ModalNotificationRow row,
+            View miniBar, ModalNotificationRow sourceRow) {
         this.mLayer = layer;
         this.mModalRow = row;
         this.mFixedRowRef = row;
@@ -133,27 +136,21 @@ final class ModalWindowViewPort {
         this.mMiniWindowBar = miniBar;
         this.mMiniBarInRow = miniBar != null && row != null && miniBar.getParent() == row;
         this.mSourceRow = sourceRow;
-        // menu 槽位：与原生 addMenu 一样用 FrameLayout 子 View 承载（gravity center horizontal）。
-        if (layer != null) {
-            FrameLayout slot = new FrameLayout(layer.getContext());
-            slot.setClipChildren(false);
-            FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(
-                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-            lp.gravity = Gravity.TOP | Gravity.CENTER_HORIZONTAL;
-            slot.setVisibility(View.GONE);
-            layer.addView(slot, lp);
-            this.mMenuSlot = slot;
-        }
+        // The modal window host owns the menu slot view; this port binds the
+        // native menu into that existing slot instead of creating a sibling.
+        this.mMenuSlot = menuSlot;
     }
 
     /** 对一个原生模板模态副本（ModalNotificationRow）建立壳层控制器。 */
-    static ModalWindowViewPort attach(FrameLayout layer, ModalNotificationRow row, View miniBar, View sourceRow) {
+    static ModalWindowViewPort attach(FrameLayout layer, FrameLayout menuSlot,
+            ModalNotificationRow row, View miniBar, View sourceRow) {
         ModalNotificationRow source = sourceRow instanceof ModalNotificationRow
                 ? (ModalNotificationRow) sourceRow : null;
-        return new ModalWindowViewPort(layer, row, miniBar, source);
+        return new ModalWindowViewPort(layer, menuSlot, row, miniBar, source);
     }
 
     boolean isExitAnimating() { return mIsExitAnimating; }
+    boolean isEnterAnimating() { return mIsEnterAnimating; }
 
     boolean isRowInModalState() { return mIsRowInModalState; }
 
@@ -319,7 +316,7 @@ final class ModalWindowViewPort {
             if (mMenuSlot != null) {
                 mMenuSlot.removeAllViews();
                 // 原生菜单是加在靠左的 ModalWindowView 里并 gravity=CENTER_HORIZONTAL；
-                // 我们挂在全屏 ManageLayer 上，必须让菜单槽位与 modalRow 同宽、同 leftMargin，
+                // 我们挂在全屏 ModalWindowHostView 上，必须让菜单槽位与 modalRow 同宽、同 leftMargin，
                 // 否则居中会相对全屏 → 跑到屏幕正中。槽位内再按 card 宽度居中。
                 ViewGroup.LayoutParams rowRaw = mModalRow.getLayoutParams();
                 if (rowRaw instanceof FrameLayout.LayoutParams) {
@@ -847,15 +844,48 @@ final class ModalWindowViewPort {
      * 原 ModalWindowView.startEnterModalAnimation（smali/recovered L924-966）的移植。
      *
      * @param targetTranslationY 原生公式为 translationY - max(collapsedHeight/2,
-     *        (intrinsicHeight + translationY) - mMaxModalBottom)；本工程旧 ManageLayer 的 pills 位置
+     *        (intrinsicHeight + translationY) - mMaxModalBottom)；本工程旧 ModalWindowHostView 的 pills 位置
      *        是按 liftWithExtra 排的，所以由宿主传入同一目标（-managedLiftPx - miniExtraH）保持对齐。
      * @param targetHeight       原生为 mModalRow.getIntrinsicHeight()（展开后完整高度）；本工程由宿主
      *        传入 layerH + miniExtraH（旧 grow animator 的 growTo）；若为 0 则不改高度。
      * @param animateContent     true 时按原生 setUserExpanded(true)+selectLayout(true,false) 展开内容。
      */
+    /**
+     * Native ModalControllerImpl.tryAnimEnterModal starts a 300ms ValueAnimator
+     * (CubicEaseInOutInterpolator) mapping window blur ratio 0 -> 1. Without
+     * this per-frame ramp MiViewBlurMode stays disabled while the content is
+     * already expanding, which makes the glass card disappear.
+     */
+    boolean hasEnterBlurRatioStarted() {
+        return mEnterBlurRatioStarted;
+    }
+
+    void startEnterBlurRatioAnimation() {
+        if (mEnterBlurRatioStarted) return;
+        mEnterBlurRatioStarted = true;
+        cancelAnimator(mBlurRatioAnimator);
+        mBlurRatioAnimator = null;
+        ValueAnimator anim = ValueAnimator.ofFloat(0f, 1f);
+        anim.setDuration(300L);
+        anim.setInterpolator(t -> {
+            float x = t * 2f;
+            if (x < 1f) return 0.5f * x * x * x;
+            float y = x - 2f;
+            return 0.5f * (y * y * y + 2f);
+        });
+        anim.addUpdateListener(a -> {
+            if (mDestroyed) return;
+            MiGlassCardPort.setModalWindowBlurRatio(mLayer,
+                    (Float) a.getAnimatedValue(), true);
+        });
+        mBlurRatioAnimator = anim;
+        anim.start();
+    }
+
     void startEnterModalAnimation(int targetHeight, float targetTranslationY, boolean animateContent) {
         if (mDestroyed || mModalRow == null) return;
         mIsExitAnimating = false;
+        mIsEnterAnimating = true;
         mIsRowInModalState = true;
         ModalNotificationRow row = mModalRow;
         // 原生：if (!row.isExpanded) { row.setUserExpanded(true); row.getShowingLayout().selectLayout(true,false); }
@@ -867,7 +897,6 @@ final class ModalWindowViewPort {
         }
         row.setAlpha(1f);
         row.setGlassOutlineAnimating(true);
-        MiGlassCardPort.setModalWindowBlurRatio(mLayer, 0f, true);
 
         ViewGroup.LayoutParams rawLp = row.getLayoutParams();
         // 第1项：MODAL_ROW_ACTUAL_HEIGHT 语义。高度走 row.setActualHeight()，不再写 LayoutParams.height。
@@ -878,6 +907,8 @@ final class ModalWindowViewPort {
         float startSy = row.getScaleY();
         int intrinsicHeight = row.getIntrinsicHeight();
         int endHeight = intrinsicHeight > 0 ? intrinsicHeight : (targetHeight > 0 ? targetHeight : startHeight);
+        // 进场动画里每次 setActualHeight 都改 SDF 最大尺寸会在高度变化那一帧掉玻璃；
+        // 先把 SDF 锁到最终高度（View 本身仍按动画逐帧变高、由 View 边界裁剪），结束再恢复。
         android.util.Log.i(MergeShadeModule.TAG, "modalPort.enter targetTy=" + targetTranslationY
                 + " startTy=" + startTy + " startH=" + startHeight + " endH=" + endHeight
                 + " intrinsic=" + intrinsicHeight + " animateContent=" + animateContent);
@@ -913,10 +944,12 @@ final class ModalWindowViewPort {
         rowAnim.addListener(new AnimatorListenerAdapter() {
             @Override
             public void onAnimationCancel(Animator animation) {
+                mIsEnterAnimating = false;
                 android.util.Log.i(MergeShadeModule.TAG, "modalPort.enter.cancel");
             }
             @Override
             public void onAnimationEnd(Animator animation) {
+                mIsEnterAnimating = false;
                 if (mDestroyed || mModalRow == null || mIsExitAnimating) return;
                 android.util.Log.i(MergeShadeModule.TAG, "modalPort.enter.end h="
                         + mModalRow.getActualHeight() + " ty=" + mModalRow.getTranslationY()
@@ -1030,6 +1063,8 @@ final class ModalWindowViewPort {
         if (mDestroyed || mModalRow == null || mIsExitAnimating) {
             return;
         }
+        cancelAnimator(mBlurRatioAnimator);
+        mBlurRatioAnimator = null;
         final boolean quick = "MORE".equals(mode);
         final boolean modeDisable = "DISABLE".equals(mode);
         final boolean modeFocusLike = "FOCUS".equals(mode) || "DISABLE".equals(mode) || "FOLD".equals(mode);
@@ -1229,9 +1264,13 @@ final class ModalWindowViewPort {
         }
     }
 
-    /** 立即退出/重建时取消动画并拆掉壳层状态（宿主随后移除 ManageLayer）。 */
+    /** 立即退出/重建时取消动画并拆掉壳层状态（宿主随后移除 ModalWindowHostView）。 */
     void destroy() {
         if (mDestroyed) return;
+        cancelAnimator(mBlurRatioAnimator);
+        mBlurRatioAnimator = null;
+        mIsEnterAnimating = false;
+        mIsExitAnimating = false;
         if (mMiniWindowTouch != null) mMiniWindowTouch.cancel();
         mDestroyed = true;
         mIsExitAnimating = false;

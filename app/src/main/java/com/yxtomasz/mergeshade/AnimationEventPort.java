@@ -61,6 +61,10 @@ final class AnimationEventPort {
         return new AnimationEventPort(VIEW_RESIZE, view);
     }
 
+    static AnimationEventPort add(Object view) {
+        return new AnimationEventPort(ADD, view);
+    }
+
     static AnimationEventPort hideSensitive() {
         return new AnimationEventPort(HIDE_SENSITIVE, null);
     }

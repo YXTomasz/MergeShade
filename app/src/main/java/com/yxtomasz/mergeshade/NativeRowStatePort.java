@@ -18,8 +18,6 @@ import java.util.WeakHashMap;
 
 /** Access the real row/adapter without retaining or moving its View. */
 final class NativeRowStatePort {
-    private static final String ADAPTER =
-            "com.android.systemui.statusbar.notification.collection.EntryAdapter";
     private static boolean loggedPreview;
     private static boolean loggedNativePreview;
     private static final Map<View, Object> singleLineModels = new WeakHashMap<>();
@@ -80,25 +78,23 @@ final class NativeRowStatePort {
         }
     }
 
-    /** Null means the native row/adapter is not yet available. */
-    Boolean setGroupExpanded(boolean expanded) {
+    /**
+     * Native material identity used by the row presentation diff. Unlike the
+     * boolean above this must distinguish BLUR and NON so a mode switch that
+     * leaves both non-glass still re-binds the native background.
+     */
+    String materialStateKey() {
         try {
             Object row = row();
-            if (row == null) return null;
-            Object manager = field(row, "mGroupExpansionManager");
-            Object adapter = call(row, "getEntryAdapter");
-            if (manager == null || adapter == null) return null;
-            Class<?> type = Class.forName(ADAPTER, false, row.getClass().getClassLoader());
-            if (type.getMethod("getRow").invoke(adapter) != row
-                    || type.getMethod("getParent").invoke(adapter) == null) return null;
-            manager.getClass().getMethod("setGroupExpanded", type, boolean.class)
-                    .invoke(manager, adapter, expanded);
-            boolean actual = (Boolean) call(row, "isGroupExpanded");
-            Log.i(MergeShadeModule.TAG, "native group expansion: requested=" + expanded + " actual=" + actual);
-            return actual;
+            if (row == null) return "no-row";
+            Object injector = call(row, "getInjector");
+            if (injector == null) return "no-injector";
+            Object interactor = field(injector, "notificationMaterialStateInteractor");
+            if (interactor == null) return "no-material";
+            Object type = field(interactor, "materialType");
+            return type == null ? "null" : type.toString();
         } catch (ReflectiveOperationException | RuntimeException e) {
-            Log.w(MergeShadeModule.TAG, "native group expansion unavailable", e);
-            return isGroupExpanded();
+            return "unavailable";
         }
     }
 
@@ -109,12 +105,14 @@ final class NativeRowStatePort {
         final int childPadding, dividerHeight, collapsedHeaderMargin, expandedHeaderMargin;
         final int collapsedBottomPadding, headerRegion, visibleLimit;
         final int currentHeaderTranslation;
-        final boolean miuiStyle, lowPriority;
+        final float dividerAlpha;
+        final boolean miuiStyle, lowPriority, showDividersWhenExpanded;
         final String headerText;
 
         GroupLayout(int padding, int divider, int collapsedMargin, int expandedMargin,
                     int bottom, int headerRegion, int limit, boolean miuiStyle,
-                    boolean lowPriority, String headerText, int currentHeaderTranslation) {
+                    boolean lowPriority, String headerText, int currentHeaderTranslation,
+                    float dividerAlpha, boolean showDividersWhenExpanded) {
             this.childPadding = padding;
             this.dividerHeight = divider;
             this.collapsedHeaderMargin = collapsedMargin;
@@ -126,6 +124,8 @@ final class NativeRowStatePort {
             this.lowPriority = lowPriority;
             this.headerText = headerText;
             this.currentHeaderTranslation = currentHeaderTranslation;
+            this.dividerAlpha = dividerAlpha;
+            this.showDividersWhenExpanded = showDividersWhenExpanded;
         }
     }
 
@@ -142,7 +142,11 @@ final class NativeRowStatePort {
                     && !Boolean.TRUE.equals(field(container, "mIsUserSwipingToExpandRow"))
                     && !Boolean.TRUE.equals(call(row, "isGroupExpansionChanging"));
             int limit = stable ? (Integer) call(container, "getMaxAllowedVisibleChildren") : -1;
-            boolean lowPriority = stable && (Boolean) call(container, "showingAsLowPriority");
+            // This host never expands an individual notification row, so
+            // row.isExpanded() is always false here. Native showingAsLowPriority()
+            // therefore reduces to mIsMinimized, even while the local group
+            // transition makes the native container's stable flag false.
+            boolean lowPriority = Boolean.TRUE.equals(field(container, "mIsMinimized"));
             Class<?> settings = Class.forName("com.miui.systemui.notification.NotificationSettingsHelper",
                     false, row.getClass().getClassLoader());
             boolean miui = Boolean.TRUE.equals(settings.getMethod("showMiuiStyle").invoke(null));
@@ -162,11 +166,14 @@ final class NativeRowStatePort {
                     Math.max(0, ((Number) field(container, "mCollapsedBottomPadding")).intValue()),
                     Math.max(0, header), Math.max(-1, limit), miui, lowPriority,
                     infoText == null ? "" : infoText.toString(),
-                    intField(container, "mCurrentHeaderTranslation"));
+                    intField(container, "mCurrentHeaderTranslation"),
+                    ((Number) field(container, "mDividerAlpha")).floatValue(),
+                    Boolean.TRUE.equals(field(container, "mShowDividersWhenExpanded")));
             if (!loggedGroupLayout) {
                 loggedGroupLayout = true;
                 Log.i(MergeShadeModule.TAG, "native group layout active: divider=" + layout.dividerHeight
-                        + " padding=" + layout.childPadding + " limit=" + layout.visibleLimit);
+                        + " padding=" + layout.childPadding + " limit=" + layout.visibleLimit
+                        + " showDividers=" + layout.showDividersWhenExpanded);
             }
             return layout;
         } catch (ReflectiveOperationException | RuntimeException e) {
@@ -321,6 +328,20 @@ final class NativeRowStatePort {
             return LayoutInflater.from(context).inflate(layoutId, null);
         } catch (ReflectiveOperationException | RuntimeException e) {
             Log.w(MergeShadeModule.TAG, "native group header unavailable", e);
+            return null;
+        }
+    }
+
+    /** A fresh divider inflated by the real group container (never detached from native). */
+    View createNativeGroupDivider() {
+        try {
+            Object rowObject = row();
+            if (rowObject == null) return null;
+            Object container = call(rowObject, "getChildrenContainer");
+            if (container == null) return null;
+            Object result = container.getClass().getMethod("inflateDivider").invoke(container);
+            return result instanceof View ? (View) result : null;
+        } catch (ReflectiveOperationException | RuntimeException e) {
             return null;
         }
     }

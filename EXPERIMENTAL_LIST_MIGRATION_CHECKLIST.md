@@ -16,9 +16,9 @@
 
 ## 阶段 1：实验列表成为唯一入口
 
-- [x] `OverlayController` 不再接受 `experimental_stack=false` 的旧路径；始终 `setExperimentalStack(true)`。
-- [x] 设置页移除“实验性通知列表”开关（不能仍显示一个无效开关）；ConfigStore 默认值改为 true，旧配置也不得回退旧列表。
-- [x] `setItems` 的运行时流程只走 `experimentalStack.submitTree`；旧 `rebuildWithEnter` 等路径暂保留为无公开入口的死代码，下一批再删。
+- [x] 已删除 `experimental_stack` 开关（字段、ConfigStore 默认值/读取、`setExperimentalStack` 门控）；`OverlayController` 无条件初始化唯一通知栈，`setItems` 直接走 `notificationStack.submitTree`。
+- [x] 设置页早已移除“实验性通知列表”开关；旧配置不再影响列表路径，整条旧列表路径也已删除。
+- [x] 已删除旧列表 `rebuildWithEnter`、旧增量更新/退场/入场动画、旧分组构建与状态字段（`expandedGroups`、`groupNodes`、`rowViews`、`exitAnimators`、`pendingItems`、`externalExiting` 等）及 `suppressRemovalAnimationKey` 残留写入。
 - [x] 真机确认：重启 SystemUI 后始终进入实验列表；普通通知、组、媒体、弹窗、列表触摸无回归。
 
 ## 阶段 2：最简媒体在新版 TreeRow 卡片内重绘
@@ -29,13 +29,13 @@
 - [x] 诊断确认 `module-media` 在 native tree 中没有 NotificationEntry/nativeState（spec 中 media 是 ignored 单独模块）。因此从当前列表第一条非 module 的 GLASS 通知借用 `NativeRowStatePort` 仅作背景模板（`borrowedNativeState`），clone 的 NotificationBackgroundView 有相同圆角/玻璃；媒体正文从不读取这个模板状态。真机日志确认 `experimental legacy row selected pkg=com.netease.cloudmusic ...` 与 MiGlass apply/SDF 正常。
 - [x] 无模板兜底：`NativeRowStatePort.wrapWithFreshBackground` 用 SystemUI 资源创建 `NotificationBackgroundView`（`notification_material_bg` + `notification_corner_radius_small` 圆角）并交给 `MiGlassCardPort`，不再依赖某条通知的 `NativeRowStatePort`。`findMediaCardTemplate` 仍优先借用现有 GLASS 通知，没有模板时 minimal module-media 也进入 TreeRow + 通用玻璃背景（不再回退 `SpecialRow`）。验证：临时强制 `findMediaCardTemplate` 返回 null 实机走通该路径，截图与借用模板结果一致、无 `fresh media card background unavailable` 日志；随后恢复模板优先并最终安装（PID `20839`）。尚未用“实际只有媒体”的数据表单独特验证。
 - [x] 媒体曲目切换更新：用户真机确认，切换曲目后媒体控件能及时跟随变化。
-- [ ] 尚未单独验证：媒体操作图标变化、媒体删除后的释放，以及 `SpecialRow ↔ TreeRow` 样式切换的重建。
+- [ ] 尚未单独验证：媒体操作图标变化、媒体删除后的释放，以及切换媒体样式后的重建。
 - [x] 真机确认：最简媒体在视觉上进入新版卡片容器；图标大小、颜色、圆角、玻璃、点击、长按、滑动/删除均正常（PID `27105`）。
 - [x] 最简媒体按钮筛选：网易云通知的 action 标题是 `like/pre/toggle/next/lyric`，原 `mediaActionRole` 只认 previous/prev 和 play/pause，导致 `pre`/`toggle` 被当成自定义键显示。已补 `pre`→上一曲、`toggle`→播放/暂停的别名；用户确认最简网易云只保留爱心/歌词两个自定义键（PID `4925`）。
 
 ## 阶段 3：其它旧列表行工厂迁入实验列表
 
-- [x] 把目前实验列表仍通过 `MediaCards.create`/旧 `createRow` 回调的行类型（BigPicture、回复/富样式等）逐一迁入 TreeRow 新卡片正文。BigPicture、RemoteInput 回复已迁；`useNativeTemplateCard` 现在只对剩余媒体旧样式返回 false（属阶段 6）。
+- [x] 把目前实验列表仍通过 `MediaCards.create`/旧 `createRow` 回调的行类型（BigPicture、回复/富样式等）逐一迁入 TreeRow 新卡片正文。BigPicture、RemoteInput 回复、系统模板媒体均已迁；`SpecialRow` 已删除。
   - [x] BigPicture：`useNativeTemplateCard` 不再排除 `bigPicture`；`MiuiClassicTemplateFactory` 的 big 路径新增原生 BigPicture 构造（`miui_notification_template_material_big_picture`，按原生分支顺序处理 progress/title/text/summary/Icon/actions/appIcon/background）。日志 `miui classic bigpicture built pkg=com.yxtomasz.richnotiftest` 已确认走新路径，用户确认列表与模态均正常显示原生大图。
   - [x] RemoteInput 回复：`useNativeTemplateCard` 不再排除 `hasFreeFormReply`，列表与模态正文都改用 native template。回复模态 contracted=`buildContent`、expanded=`buildBigContent` + 现有 `buildReplyRow` 的 `miui_remote_input` 输入框（隐藏模板自身 actions 容器）；继续走 `textGrow`/`ModalWindowViewPort` 展开动画。用户确认列表与模态原生正文、回复输入、列表原生“回复”按钮均正常。
   - [x] 右侧回复按钮：构建 contracted 模板时使用仅用于展示的 Notification 副本，把第一个自由输入回复 Action 写入 `miui.contractedAction`；wrapper 通过同一副本走原生 `showMiuiAction` 的可见性/右边距/时间隐藏逻辑，TreeRow 把 `miui_action` 点击映射到回复模态并自动弹键盘。原通知对象不修改。用户确认卡片右侧出现“回复”，布局正常，点击可进入回复。
@@ -77,12 +77,11 @@
 ### 当前仍需要 `SpecialRow` 的节点（2026-12-25 代码核对）
 
 - [x] **媒体样式 = 小米原生 `MEDIA_STYLE_MIUI`（0）**：已迁入 TreeRow 新卡片正文（`createMiuiMediaBody`，内容沿用小米原生 builder 但不带旧卡片背景，由 TreeRow 的玻璃卡片容器包裹）。点击自定义键不再叠加自绘切换动画，交给既有调用链；自定义键基准尺寸为 25dp（40dp×图上约 63%），图标切换只由既有链路处理。用户确认大小与切换动画正常（PID 26141）。
-- [ ] **媒体样式 = 安卓原生 `MEDIA_STYLE_ANDROID`（1）**：同上。
-- [ ] **媒体样式 = 无元素 `MEDIA_STYLE_NONE`（3）**：同上。
-- [ ] **媒体样式 = 系统模板 `MEDIA_STYLE_TEMPLATE`（4）**：同上。
+- [x] **已移除媒体样式「安卓原生」`MEDIA_STYLE_ANDROID`（1）和「无元素」`MEDIA_STYLE_NONE`（3）**：App 入口、实现分支、对应专属绘制代码已删除；旧配置值回落为「基本功能」（2）。
+- [x] **媒体样式 = 系统模板 `MEDIA_STYLE_TEMPLATE`（4）**：已接入 TreeRow 原生模板分支；临时把 `media_control_style` 设为 4 重启后，控制中心列表截图确认 2025 模板媒体卡进入新卡片容器。测试后已还原为原值 0。
 - [x] **媒体样式 = 最简 `MEDIA_STYLE_MINIMAL`（2）**：已迁入 TreeRow（不再使用 `SpecialRow`）。
 
-说明：**分区标题已放弃**——`NativeListBridge.mergeSpec` 现在直接忽略 `SectionHeaderNodeControllerImpl`，不再生成 section 节点；`SpecialRow` 的 section/`sectionLabel` 分支也已删除，section 不迁移。`onboarding` / `unsupported` 的 special 快照固定 `visible=false`，当前不会进入列表，不需要为它们保留 `SpecialRow`。`mediaCards == null` 的回退分支只是极端代码状态，不是正常 UI 场景。
+说明：**分区标题已放弃**——`NativeListBridge.mergeSpec` 现在直接忽略 `SectionHeaderNodeControllerImpl`，不再生成 section 节点，section 不迁移。`onboarding` / `unsupported` 的 special 快照固定 `visible=false`，当前不会进入列表；`SpecialRow` 类及其选择/切换/释放分支已全部删除。
 
 ## 阶段 4：NSSL 触摸容器迁移（现实路线）
 
@@ -130,8 +129,9 @@
 
 ## 阶段 5：删除旧列表路径
 
-- [ ] 删除旧列表 `listContainer` 行构建、`rebuildWithEnter`/旧触摸状态机、`MediaCards` 兼容接口、`experimental_stack` 兼容开关等已无入口代码。
-- [ ] 更新迁移文档、README/设置文案（如仍提到旧列表）。
+- [x] 删除旧列表 `listContainer` 行构建回退、`rebuildWithEnter`、旧进入/退出/删除动画、旧组展开 DOM 状态与 `experimental_stack` 开关。
+- [x] 已删除 `MediaCards.create` 旧卡片回退和 `useLegacyRow` 旧判断；同名接口现在只保留 TreeRow 媒体正文、样式、原生模板后处理和释放回调。
+- [ ] 更新迁移文档、README/设置文案（如仍提到旧列表）；本轮已更新主迁移清单。
 - [ ] 全量单测 + 构建 + 真机触摸回归后提交。
 
 ### 5.1 模态旧 ManageLayer 路径清理（2026-12-25 代码核对）
@@ -148,10 +148,34 @@
 ## 阶段 6（最终）：取出 `SpecialRow`
 
 - [x] 已放弃 section 分区标题：`NativeListBridge` 不再接纳 `SectionHeaderNodeControllerImpl`，`SpecialRow` 的 section/`sectionLabel` 分支已删除；不再迁移。
-- [x] 小米原生 `MEDIA_STYLE_MIUI` 已迁入 TreeRow 新卡片正文并真机确认（PID 26141）；还剩下安卓原生 / 无元素 / 系统模板三种媒体样式逐迁入 TreeRow 并分别真机验证。
-- [ ] 删除 `submitTree` 中的 `SpecialRow` 选择与类型切换分支（`wantTreeRow` / `moduleMediaNewCard` / `instanceof SpecialRow` 的 release/remove 路径）。
-- [ ] 删除 `SpecialRow` 类及其 `mediaCard` / `boundMedia` / `boundStyle` / `sectionLabel` 字段与 `bind` / `release` 实现。
-- [ ] 确认 `SpecialRow` 引用清零：全仓搜索无残留，`MediaCards` 只保留新卡片正文接口；构建、单测、真机回归通过后提交。
+- [x] 小米原生 `MEDIA_STYLE_MIUI` 已迁入 TreeRow 新卡片正文并真机确认（PID 26141）；安卓原生 / 无元素两种样式已从入口和实现中删除；系统模板已迁入 TreeRow 并完成控制中心截图验证。
+- [x] 删除 `submitTree` 中的 `SpecialRow` 选择与类型切换分支（`wantTreeRow` / `moduleMediaNewCard` / `instanceof SpecialRow` 的 release/remove 路径）。
+- [x] 删除 `SpecialRow` 类及其 `mediaCard` / `boundMedia` / `boundStyle` / `sectionLabel` 字段与 `bind` / `release` 实现。
+- [x] 全仓搜索 `SpecialRow` 代码引用已清零；`:app:testDebugUnitTest`、`:app:assembleDebug` 通过，临时 AOSP 2025 媒体样式设备验证通过后已还原配置。
+
+### 6.1 待办：把组展开状态移到 View 外的模型（等旧列表代码清除后再做）
+
+目前 `TreeRow.expanded` 是权威展开态，挂在 View 上。列表刷新按稳定 key 复用 `TreeRow` 时不会重置这个布尔值；面板收起时 `NotificationStackHostPort.collapseGroupsForReopen()` 是遍历当前 `nodes`，对 `expanded == true` 的组调用 `onGroupHeaderClick()`，也就是**模拟一次用户点击来播折叠动画**，而不是把状态清零。`NotificationOverlayView.animatePanelOut()` 和 `resetHiddenState()` 都会走这条路径。
+
+这条路径的问题：
+
+- `onGroupHeaderClick()` 在 `isLaidOut()` 不成立时会跳过 `motion.begin()`，只改布尔值，`StackMotionPort` 的旧 `from` / `pending` / 组背景和预览状态可能仍在；
+- 多个组展开时逐个调用会反复 `motion.begin()`、取消上一段过渡；
+- 收起、列表刷新、View 复用、动画结束回调交错时，偶尔会带着中间状态重新打开；
+- 只把动画设为无动画不能清掉这些残留状态，所以仍可能偶发异常。
+
+原生对照：`GroupExpansionManagerImpl` 用 `mExpandedCollections`（`Set<EntryAdapter>`）保存权威状态；`setGroupExpanded()` 只改集合并通知监听者。`NotificationStackScrollLayout.setIsExpanded(false)`（以及状态栏状态变化路径）会调用 `collapseGroups()` 清空集合。它不依赖某个 View 是否还在、是否已布局或动画是否播完，因此重新打开时一定从折叠态开始。
+
+（`GroupExpansionManagerImpl.mExpandedGroups` 字段只在 dump 中读取，当前实现实际以 `mExpandedCollections` 为准。）
+
+后续实现方向（在阶段 5 的旧列表路径和旧 `expandedGroups` 状态清理完成后再做）：
+
+- [ ] 新增独立 `GroupExpansionStore`，以稳定组 key 保存展开集合；用户点击先更新 store，再由 store 驱动视图。
+- [ ] `TreeRow.bind()` 每次从 store 读取展开态，不沿用 View 上次绑定留下的 `expanded`。
+- [ ] 面板收起时只调用一次 `store.clear()`，并以幂等、非动画的方式直接提交折叠终态（清理 group motion 的 `pending` / `from` / owner，直落最终几何、标题层、背景层和预览状态），不再用 `onGroupHeaderClick()` 模拟用户收起。
+- [ ] 面板隐藏期间的 `submitTree()` 不能重新带出已清空的展开态；组删除/重建时同步清理 store，避免旧 key 残留。
+- [ ] 不要直接复用原生的 `mExpandedCollections` 共享状态，否则会同时影响原生通知中心；只复制其“模型持有状态”的结构。
+- [ ] 单元测试覆盖 store 的展开/清空/重复清空/组删除；真机重复验证：展开多个组后快速关闭再打开、动画中关闭、隐藏期间刷新列表、组增删后重新展开。
 
 ## 阶段 7：我们列表会触发但尚未移植的触摸 / 动画
 
@@ -219,7 +243,7 @@
 ### 7.4 其它列表会触发的交互
 
 - [x] RemoteViews 通知：布局显示、原生外边距、长按进入模态（包括模态原布局/增高）、按钮 PendingIntent、横滑、删除、更新均已真机验证；完整 `MiuiNotificationCustomViewWrapper` 仍未搬。
-- [ ] 其它媒体样式：安卓原生、无元素、系统模板三种仍是旧 `SpecialRow/MediaCards.create`；小米原生与最简媒体已迁入 TreeRow。媒体图标变化、删除释放、样式切换重建还未单独验证。
+- [x] 系统模板媒体样式已迁入 TreeRow；`SpecialRow` 已删除，小米原生、最简、系统模板三种媒体样式都在新卡片容器中。媒体图标变化、删除释放、样式切换重建还未单独验证。
 - [ ] “不重要通知”：当前是临时并回主列表，不是原生 Fold 页面；原生聚合入口 / `showingFold` 页面未实现，这部分不属于触摸动画，但会影响列表行为。
 - [ ] QuickSettings 的 notification bounds 360ms 裁剪动画：尚未搬；我们左侧列表没有 QS 部分，所以之前没有做，但它不属于 NSSL 行动画本身。
 
@@ -229,7 +253,72 @@
 2. [ ] 新通知 ADD、通知更新、Clear All 的 AnimationEvent 动画。
 3. [ ] 完整 TouchHandler / SwipeHelper / customOverScrollBy 的手势归属。
 4. [ ] 组 stacking / 收起叠影。
-5. [ ] RemoteViews 完整 wrapper 补齐；四种媒体样式迁入。
+5. [ ] RemoteViews 完整 wrapper 补齐；剩余系统模板媒体样式迁入。
+
+## 阶段 8：修改模态窗口结构，靠近原生方向，解决衔接式玻璃卡片短暂消失的问题
+
+目标：从当前自建的 `ModalHost` 窗口和临时 View 包装，逐步靠近原生 `ModalWindowView` / `ModalWindowManager` 的窗口生命周期与状态组织，解决长按源卡片缩小 → 模态展开、以及模态收起 → 列表衔接过程中，玻璃卡片单帧或短时消失的问题。不再继续靠叠加延迟、alpha、blur 或动画 flag 应急。
+
+此前排查已知：
+
+- 五色层标确认缺玻璃时各层 View 仍在（ModalHost、frameLayer、ModalNotificationRow、ModalContentView、NotificationBackgroundView），并不是整张模态卡没出现；
+- 问题 sporadic，同一套几何/层级下不同卡片都可能命中，现象更像是玻璃背景或窗口 Surface 的呈现时序，而不是固定布局缺失；
+- 原生 `ModalWindowView.onWindowFocusChanged()` 在窗口聚焦后创建 `SurfaceSyncGroup`，把源通知行的 root Surface 和模态行的 root Surface 加入同步，并在事务应用回调里再隐藏源行、设置模态行 alpha 并启动入场动画；当前复刻路径走的是自建 `OnPreDraw → startEnterModalAnimation → host.post 隐藏源行`；
+- 之前尝试过的 attach 前提前 blur、attach 回调再 blur、取消 outlineAnimating、把 startEnter 延后等均未稳定解决，不能把这些当结论。
+
+后续工作：
+
+- [ ] 对照原生 `ModalWindowView`、`ModalWindowManager`、`ModalControllerImpl`，重新梳理模态窗口生命周期、焦点门控、窗口 Surface 与源行/模态行的衔接顺序；确认哪些可以完整搬、哪些受当前控制中心窗口结构限制。
+- [ ] 评估并接入 `SurfaceSyncGroup`：等待源行和模态行的 root Surface 就绪后，再执行源行隐藏、模态行显示和入场动画，而不是依赖 `OnPreDraw` / `post` 的帧猜测。
+- [ ] 检查独立 `ModalHost` 的 attach/focus/首帧提交，以及收起时源行恢复与模态窗口移除的时序，覆盖进入和退出两个方向。
+- [ ] 用同一套复现方式覆盖基本卡、Inbox、按钮、回复、进度、媒体、无 nativeState/RemoteViews 等模态类型，记录正常/掉玻璃时的同步回调时序差异。
+- [x] 正式提交前清理本轮留下的诊断代码（五色层标、`modal enter frame` / blur environment 日志、SDF 高度锁定、`getGlassBackgroundView` 诊断 getter、无调用方的旧 `applyToModalRow` 等），不要把诊断当修复。
+- [x] 旧列表路径已清；仍待清理的旧模态路径见 5.1，避免在旧模态生命周期未清时动模态结构。
+
+### 阶段 8 实施步骤
+
+目标是把“新模态”改成自己的窗口生命周期，而不是继续挂在 `NotificationOverlayView` 的 `managed*` / `manageLayer` 共用状态上。按 1→4 顺序做。
+
+#### 第 1 步：斩断旧 ManageLayer 的出口
+
+- [x] 删除 `createModalCopy()` 最后的 `createRow(item, false)` 兜底：拿不到 `ModalNotificationRow` 就记录日志并退出，不再落进 `ManageLayer`。
+- [x] 删除 `enterManageMode()` 中 early-return 之后的旧分支：
+  - `useModalPort` 已恒 false，整块删除；
+  - 旧 grow、pills、layer 创建全部删除。
+- [x] 删除 `ManageLayer`、`manageLayer`、`manageExiting`、`manageGrowAnim`、`manageExitAnim`、`managedRow`、`managedPills` 等旧字段和 `finishManageExit()` 旧路径。
+- [x] 保留并改造成 modalHost-only 的入口：
+  - `cancelManageMode()`、`dismissManageFromOutside()`、`completeManageExitForNewTouch()`；
+  - `exitManageMode()` / `exitManageModeAnimated()` 的 `modalHost != null` 分支。
+- [x] `isManaging()`、`isManageExitingNow()` 只检查 `modalHost` / `modalHostExiting`，不再看 `manageLayer`。
+- [x] 做完这一步，新模态只剩一条创建路线。
+
+#### 第 2 步：把共享状态收成一个独立的 Modal Session
+
+- [x] 新增 `ModalHostSession`（或内部静态类）持有当前散在 `NotificationOverlayView` 里的状态：`item`、`sourceRow`、`modalRow`、`host`、`frameLayer`、`windowManager`、`port`（`ModalWindowViewPort`）、`exitMode`、`afterExitAction`、`orientation`、IME 跟踪与小窗 morph 状态。
+- [x] 把 `managedModalPort`、`managedItem`、`managedMiniBar`、`managedBodyContentView` 等共享字段移进 session。
+- [x] `NotificationOverlayView` 只保留 `modalSession` 一个入口；`OverlayController` 不再通过 `cancelManageMode()` 之类的旧语义操作模态，而是调用明确的 `dismissModalForPanelClose()`。
+- [x] 每个新模态结束后 session 置空，不把上一次状态带给下一次。
+
+#### 第 3 步：窗口结构向 `ModalWindowView` 靠拢
+
+- [x] 当前结构是 `WindowManager 窗口 → ModalHost FrameLayout → modalHostFrameLayer → ModalNotificationRow + miniBar + menu slot`；原生 `ModalWindowView` 自己就是模态根布局，内部统一持有 `mModalRow`、`mMenuView`、`mMiniWindowBar`、`mContentView`，并负责 measure/layout、焦点、窗口生命周期和动画状态。
+- [x] 已把 `ModalHost` 抽成专用于模态窗口的 `ModalWindowHostView`，由它自己持有 `contentLayer`、`modalRow`、`miniWindowBar`，窗口几何优先从根 View 取当前模态行；后续仍需按 `ModalWindowView` 把 menu/content/动画生命周期收进该根。
+- [x] 先做结构镜像：字段、子层关系、onMeasure/onLayout、进入/退出状态机；已核对原生 `ModalWindowView` 没有覆写 onMeasure/onLayout，自身只用默认 FrameLayout 行为，根 View 的 focusable/focusableInTouchMode 已按原生 init 对齐；`ModalWindowViewPort` 现在仅作为根 View 持有的实现端口，菜单、小窗、进入/退出动画入口及生命周期调用都由 `ModalWindowHostView` 统一持有和转发。
+- [x] 清掉 `ModalWindowViewPort` 里旧的 ManageLayer 注释依赖；菜单槽位由 `ModalWindowHostView` 创建并持有，进入/退出动画调用通过根 View 转发。
+
+#### 第 4 步：用原生焦点 + SurfaceSyncGroup 解决阶段 8 的玻璃缺帧
+
+- [x] 当前路径 `WindowManager.addView → OnPreDraw → applyModalWindowBlur → startEnterModalAnimation → host.post 隐藏源行` 只保证代码执行顺序，不保证源通知行和模态行的 Surface 已提交；五色层标已证明 View 层都在，缺的更像是 Surface 呈现时序。
+- [x] 对齐原生 `ModalWindowView.onWindowFocusChanged(true)`：窗口获得焦点后请求焦点、做窗口切换 → 创建 `SurfaceSyncGroup("modal_shade_sync_group")` → 把源通知行 root Surface 和模态行 root Surface 加入同一同步组 → `markSyncReady()` → 等同步事务完成后再隐藏源行、显示模态行并启动入场动画。
+- [x] 用窗口焦点而不是 `OnPreDraw` 作为入场门控；去掉 `host.post` 隐藏源行和 attach 前提前设置 blur 的兜底。
+- [x] 给同步回调加超时兜底，避免极端情况下模态卡住。
+- [x] 退出方向核对原生：`ModalWindowView` 只在进入的 `onWindowFocusChanged` 使用 `SurfaceSyncGroup`；退出保持 `exitModal` 动画完成 → `onBeforeComplete` 恢复源行 → 移除模态窗口，继续用 `modalSourceHidden` 防止列表状态提前显示源行。
+- [x] 原生焦点 + SurfaceSyncGroup 已接入；测试确认模态进入正常，不再依赖 `OnPreDraw`/`host.post` 猜测时序。
+
+#### 阶段 8 过程中发现并修复的回归
+
+- [x] 模态初始位置偏右：`updateModalHostGeometry()` 改为读取按压缩放后的源行屏幕坐标；改用模态进入前保存的 `managedBaseRowLeft` / `managedBaseRowTop` 后修复。
+- [x] 长按过渡闪现标准大小卡片：列表刷新时 `StackViewStatePort.applyToView()` 会把 TreeRow 的 press scale 写回 1；现在 state 应用不再写 scale，按压缩放始终由按压动画持有，模态接管时读到的是缩小后的比例。
 
 ## 验收清单（每阶段）
 

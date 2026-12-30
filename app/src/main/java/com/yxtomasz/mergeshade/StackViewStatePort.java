@@ -26,12 +26,15 @@ class StackViewStatePort {
     }
 
     void applyToView(View view) {
-        view.setVisibility(gone ? View.GONE : hidden ? View.INVISIBLE : View.VISIBLE);
+        if (!NotificationStackHostPort.isModalSourceHidden(view)) {
+            view.setVisibility(gone ? View.GONE : hidden ? View.INVISIBLE : View.VISIBLE);
+        }
         view.setTranslationX(xTranslation);
         view.setTranslationY(yTranslation);
         view.setTranslationZ(zTranslation);
-        view.setScaleX(scaleX);
-        view.setScaleY(scaleY);
+        // Do not write scale here: TreeRow's long-press scale is owned by its
+        // press animator. Refreshing stack state during a hold used to reset
+        // that scale to 1 and made the modal take over at full size.
         view.setAlpha(alpha);
     }
 }

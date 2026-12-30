@@ -10,8 +10,8 @@ android {
         applicationId "com.yxtomasz.mergeshade"
         minSdk 29
         targetSdk 36
-        versionCode 26122305
-        versionName "1.2.0"
+        versionCode 26123001
+        versionName "2.0.0"
     }
 
     buildTypes {

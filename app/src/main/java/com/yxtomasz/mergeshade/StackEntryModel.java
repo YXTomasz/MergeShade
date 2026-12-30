@@ -7,11 +7,16 @@ import java.util.HashMap;
 import java.util.Map;
 import java.util.Set;
 import java.util.HashSet;
+import java.util.LinkedHashSet;
 import java.text.Collator;
 import java.util.Locale;
 
 /** Module-side render model; group summary is the group's own content, not another root. */
 final class StackEntryModel {
+    static final String COLLECTED_GROUP_KEY = "collected:more";
+    static final String COLLECTED_GROUP_KIND = "collected-group";
+    static final String COLLECTED_GROUP_LABEL = "更多通知";
+
     final String key;
     final String kind;
     final boolean bundledGroup;
@@ -50,6 +55,69 @@ final class StackEntryModel {
 
     boolean isModuleMedia() { return "module-media".equals(kind); }
 
+    boolean isCollectedGroup() { return COLLECTED_GROUP_KIND.equals(kind); }
+
+    /**
+     * Top-level entries rendered by the stack host, in their original order.
+     * Special nodes are owned by other hosts and duplicate keys are ignored by
+     * the tree binder.
+     */
+    static List<StackEntryModel> renderedRoots(List<StackEntryModel> entries) {
+        List<StackEntryModel> out = new ArrayList<>();
+        if (entries == null) return out;
+        Set<String> seen = new HashSet<>();
+        for (StackEntryModel entry : entries) {
+            if (entry == null || entry.key == null || entry.special != null
+                    || !seen.add(entry.key)) continue;
+            out.add(entry);
+        }
+        return out;
+    }
+
+    /**
+     * Identity of the rendered tree, excluding notification content. Progress,
+     * title, text and other item values may change without changing this key;
+     * keys, row kinds, group geometry flags, child membership and order may not.
+     */
+    String structureSignature() {
+        StringBuilder out = new StringBuilder();
+        appendStructure(out, this);
+        return out.toString();
+    }
+
+    static String structureSignature(List<StackEntryModel> entries) {
+        List<StackEntryModel> roots = renderedRoots(entries);
+        StringBuilder out = new StringBuilder();
+        out.append(roots.size()).append('[');
+        for (StackEntryModel root : roots) appendStructure(out, root);
+        out.append(']');
+        return out.toString();
+    }
+
+    private static void appendStructure(StringBuilder out, StackEntryModel node) {
+        appendPart(out, node.key);
+        appendPart(out, node.kind);
+        out.append(node.bundledGroup ? '1' : '0');
+        out.append(node.special != null ? 'S' : 'R');
+        Set<String> seen = new HashSet<>();
+        List<StackEntryModel> children = new ArrayList<>();
+        for (StackEntryModel child : node.children) {
+            if (child == null || child.key == null || !seen.add(child.key)) continue;
+            children.add(child);
+        }
+        out.append(children.size()).append('[');
+        for (StackEntryModel child : children) appendStructure(out, child);
+        out.append(']');
+    }
+
+    private static void appendPart(StringBuilder out, String value) {
+        if (value == null) {
+            out.append("-;");
+            return;
+        }
+        out.append(value.length()).append(':').append(value).append(';');
+    }
+
     /**
      * Top-level display order: media controls (by app name), ongoing
      * notifications, live-progress notifications, then the existing native
@@ -73,6 +141,7 @@ final class StackEntryModel {
 
     private static int displayTier(StackEntryModel node) {
         if (node == null) return 3;
+        if (node.isCollectedGroup()) return 4;
         DataStore.Item item = node.item;
         if (node.isModuleMedia() || isMediaItem(item)) return 0;
         if (item != null && item.ongoing) return 1;
@@ -156,45 +225,33 @@ final class StackEntryModel {
     }
 
     /**
-     * Temporary merge: bring MIUI-folded notifications back into the main list.
-     * Listener snapshots retain Fold-filtered items (without an mIsFold field
-     * after parceling), so a key missing from the native tree is the signal.
+     * Native's main tree omits both notifications folded into "more" sections
+     * and unimportant notifications. The listener snapshot still contains
+     * them. Keep those rows together in one module-owned collapsed group
+     * instead of flattening every missing key into a top-level notification.
      */
-    static List<StackEntryModel> withUnimportant(List<StackEntryModel> tree,
-                                                  List<DataStore.Item> listenerItems) {
+    static List<StackEntryModel> withCollectedGroup(List<StackEntryModel> tree,
+                                                     List<DataStore.Item> listenerItems) {
         Set<String> present = new HashSet<>();
         for (StackEntryModel node : tree) collectItemKeys(node, present);
-        Map<String, Integer> positions = new HashMap<>();
-        for (int i = 0; i < listenerItems.size(); i++) {
-            DataStore.Item item = listenerItems.get(i);
-            if (item != null && item.key != null) positions.put(item.key, i);
-        }
-        List<StackEntryModel> out = new ArrayList<>(tree);
-        int added = 0;
+        List<StackEntryModel> collected = new ArrayList<>();
         for (DataStore.Item item : listenerItems) {
             if (item == null || item.key == null
                     || item.unimportantEntrance || !present.add(item.key)) continue;
-            // Listener snapshots still contain Fold-filtered notifications, but
-            // they carry no mIsFold flag after parceling. A key present in the
-            // listener list but absent from our native tree is the folded
-            // notification (media is already re-added by withModuleMedia).
-            Integer posObj = positions.get(item.key);
-            int position = posObj == null ? Integer.MAX_VALUE : posObj;
-            int index = out.size();
-            for (int i = 0; i < out.size(); i++) {
-                int anchor = firstListenerPosition(out.get(i), positions);
-                if (anchor != Integer.MAX_VALUE && anchor > position) {
-                    index = i;
-                    break;
-                }
-            }
-            out.add(index, new StackEntryModel("n:" + item.key, "notification", false,
+            collected.add(new StackEntryModel("n:" + item.key, "notification", false,
                     item, Collections.emptyList(), null));
-            added++;
         }
-        if (added > 0) {
-            android.util.Log.i("MergeShade", "unimportant notifications merged back=" + added);
-        }
+        if (collected.isEmpty()) return tree;
+        DataStore.Item summary = new DataStore.Item();
+        summary.key = COLLECTED_GROUP_KEY;
+        summary.appLabel = COLLECTED_GROUP_LABEL;
+        summary.title = "";
+        summary.text = "";
+        summary.progress = -1;
+        StackEntryModel group = new StackEntryModel(COLLECTED_GROUP_KEY,
+                COLLECTED_GROUP_KIND, false, summary, collected, null);
+        List<StackEntryModel> out = new ArrayList<>(tree);
+        out.add(group);
         return out;
     }
 
@@ -202,6 +259,34 @@ final class StackEntryModel {
         if (node == null) return;
         if (node.item != null && node.item.key != null) out.add(node.item.key);
         for (StackEntryModel child : node.children) collectItemKeys(child, out);
+    }
+
+    /**
+     * A listener snapshot is delivered before SystemUI's NodeSpecBuilder has
+     * rebuilt its tree for a freshly posted notification. If that item were
+     * rendered immediately, withCollectedGroup() would put it into the tail
+     * "更多通知" group for one frame, and the next refresh would remove that
+     * placeholder and play the real ADD animation at the correct position.
+     * Return the first fresh important item still missing from the native tree
+     * so the caller can wait for the native capture instead of rendering it.
+     */
+    static String pendingNativeCaptureKey(List<StackEntryModel> nativeTree,
+                                          List<DataStore.Item> items,
+                                          long nowMs, long graceMs) {
+        if (nativeTree == null || items == null) return null;
+        Set<String> present = new HashSet<>();
+        for (StackEntryModel node : nativeTree) collectItemKeys(node, present);
+        for (DataStore.Item item : items) {
+            if (item == null || item.key == null) continue;
+            if (item.unimportant || item.unimportantEntrance) continue;
+            // Module-owned media rows intentionally do not need a native row.
+            if (item.isMedia || (item.template != null
+                    && item.template.contains("MediaStyle"))) continue;
+            if (present.contains(item.key)) continue;
+            long age = nowMs - item.time;
+            if (age >= 0L && age < graceMs) return item.key;
+        }
+        return null;
     }
 
     private static StackEntryModel withoutMedia(StackEntryModel node, Set<String> mediaKeys) {
@@ -230,6 +315,24 @@ final class StackEntryModel {
         int count = item != null && ("notification".equals(kind) || isModuleMedia()) ? 1 : 0;
         for (StackEntryModel child : children) count += child.notificationCount();
         return count;
+    }
+
+    /** Real notification keys owned by this node, excluding synthetic group keys. */
+    Set<String> notificationKeys() {
+        Set<String> keys = new LinkedHashSet<>();
+        collectNotificationKeys(this, keys);
+        return keys;
+    }
+
+    private static void collectNotificationKeys(StackEntryModel node, Set<String> out) {
+        if (node == null) return;
+        if (node.item != null && node.item.key != null
+                && ("notification".equals(node.kind) || node.isModuleMedia())) {
+            out.add(node.item.key);
+        }
+        for (StackEntryModel child : node.children) {
+            collectNotificationKeys(child, out);
+        }
     }
 
     boolean hasClearable() {

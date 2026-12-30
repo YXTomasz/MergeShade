@@ -12,6 +12,15 @@ final class ExpandableViewStatePort extends StackViewStatePort {
 
     interface StateTarget {
         void applyStackState(ExpandableViewStatePort state);
+
+        /**
+         * Row-level horizontal swipe/settle animators own translationX and alpha for the
+         * duration of that gesture. A concurrent stack/refresh pass must not reset them
+         * back to the settled value between two pointer samples.
+         */
+        default boolean ownsGestureTransform() {
+            return false;
+        }
     }
 
     int height;
@@ -22,6 +31,8 @@ final class ExpandableViewStatePort extends StackViewStatePort {
     /** Final effective clipping (max of stack and viewport); never fed back as input. */
     int clipTopAmount;
     int clipBottomAmount;
+    /** Native mClipToActualHeight: child-in-group transforms disable row-height clipping. */
+    boolean clipToActualHeight = true;
     int notGoneIndex = -1;
     int location = LOCATION_UNKNOWN;
     boolean headsUpIsVisible;
@@ -49,6 +60,7 @@ final class ExpandableViewStatePort extends StackViewStatePort {
         viewportClipTopAmount = 0;
         clipTopAmount = 0;
         clipBottomAmount = 0;
+        clipToActualHeight = true;
         notGoneIndex = -1;
         location = LOCATION_UNKNOWN;
         headsUpIsVisible = false;
@@ -82,6 +94,7 @@ final class ExpandableViewStatePort extends StackViewStatePort {
         result.viewportClipTopAmount = viewportClipTopAmount;
         result.clipTopAmount = clipTopAmount;
         result.clipBottomAmount = clipBottomAmount;
+        result.clipToActualHeight = clipToActualHeight;
         result.notGoneIndex = notGoneIndex;
         result.location = location;
         result.headsUpIsVisible = headsUpIsVisible;
@@ -105,7 +118,8 @@ final class ExpandableViewStatePort extends StackViewStatePort {
         super.applyToView(view);
         if (view instanceof StateTarget) ((StateTarget) view).applyStackState(this);
         int top = Math.max(0, Math.min(height, clipTopAmount));
-        view.setClipBounds(top > 0 || clipBottomAmount > 0 || view.getHeight() > height
+        view.setClipBounds(clipToActualHeight
+                && (top > 0 || clipBottomAmount > 0 || view.getHeight() > height)
                 ? new Rect(0, top, view.getWidth(),
                         Math.max(top, height - Math.max(0, clipBottomAmount))) : null);
     }

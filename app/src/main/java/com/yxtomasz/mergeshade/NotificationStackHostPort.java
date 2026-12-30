@@ -14,26 +14,26 @@ import java.util.Objects;
 import android.widget.TextView;
 import android.widget.ScrollView;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 /** Standalone experimental host. Never takes ownership of real shade row Views. */
 final class NotificationStackHostPort extends ViewGroup {
     interface Actions {
         void open(DataStore.Item item);
-        void dismiss(DataStore.Item item, boolean wholeGroup);
+        void dismiss(DataStore.Item item);
+        void dismissGroup(List<String> notificationKeys);
         void manage(DataStore.Item item, View row);
         void reply(DataStore.Item item, View row);
     }
 interface MediaCards {
-    View create(DataStore.Item item);
     View createMinimalMediaBody(DataStore.Item item);
     View createMiuiMediaBody(DataStore.Item item);
     void release(View card);
         int style();
-        /** False where v1.1.5 kept its module-owned BigPicture/RemoteInput/media path. */
-        boolean useLegacyRow(DataStore.Item item);
         /** Static post-processing v1.1.5 applied to a native template before wrapping. */
         void decorateNativeContent(View content, DataStore.Item item);
     }
@@ -42,6 +42,7 @@ interface MediaCards {
     private final MediaCards mediaCards;
     private final StackAmbientStatePort ambient = new StackAmbientStatePort();
     private final StackScrollAlgorithmPort algorithm = new StackScrollAlgorithmPort();
+    private final GroupExpansionManagerPort groupExpansion = new GroupExpansionManagerPort();
     private final StackMotionPort motion;
     private final List<StackNodePort> nodes = new ArrayList<>();
     private final Map<String, StackNodePort> byKey = new LinkedHashMap<>();
@@ -58,10 +59,57 @@ interface MediaCards {
     private long pendingSwipeDismissAt;
     private View pendingSwipeDismissView;
     private final List<View> exitingViews = new ArrayList<>();
+    private boolean clearAllAnimating;
+    /** First appearance may happen before the listener has produced any row. */
+    private boolean rowAppearPending;
+    /** Nearest row receiving an otherwise-unowned touch that started in a visible card gap. */
+    private TreeRow gapTouchTarget;
+    private NotificationStackTouchRouter touchRouter;
+
+    void setTouchRouter(NotificationStackTouchRouter router) {
+        touchRouter = router;
+    }
+
+    /**
+     * A lockscreen hide happens without the normal panel-close animation. Drop any in-flight
+     * stack/group/reflow motion here so a stale height/clip state cannot replay a per-card
+     * bottom-bound reveal when the panel opens again after unlock.
+     */
+    void cancelMotionForReset() {
+        motion.cancelImmediate();
+    }
+
+    /** NotificationSwipeHelper.mIsSwiping surrogate for TouchHandler z3's gate. */
+    boolean hasRowSwipeInProgress() {
+        for (StackNodePort node : nodes) {
+            if (!(node.view instanceof TreeRow)) continue;
+            TreeRow row = (TreeRow) node.view;
+            if (row.hasSwipeInProgressRecursive()) return true;
+        }
+        return false;
+    }
+
+    /** Fallback when a dismissed key never reaches the system notification-removal callback. */
+    void recoverPendingSwipeDismiss(String key) {
+        if (key == null || !key.equals(pendingSwipeDismissKey)) return;
+        View view = pendingSwipeDismissView;
+        if (view instanceof TreeRow) ((TreeRow) view).abortPendingSwipeDismiss();
+        pendingSwipeDismissKey = null;
+        pendingSwipeDismissView = null;
+        pendingSwipeDismissAt = 0L;
+    }
 
     /** Modal copies rebuild from the Item, but need the native source state for the real glass background. */
     static NativeRowStatePort nativeStateForSourceRow(View row) {
         return row instanceof TreeRow ? ((TreeRow) row).nativeState : null;
+    }
+
+    static void setModalSourceHidden(View row, boolean hidden) {
+        if (row instanceof TreeRow) ((TreeRow) row).modalSourceHidden = hidden;
+    }
+
+    static boolean isModalSourceHidden(View row) {
+        return row instanceof TreeRow && ((TreeRow) row).modalSourceHidden;
     }
 
     NotificationStackHostPort(Context context, Actions actions, MediaCards mediaCards) {
@@ -70,6 +118,8 @@ interface MediaCards {
         this.mediaCards = mediaCards;
         motion = new StackMotionPort(this::requestLayout);
         motion.setOnSettled(this::onMotionSettled);
+        groupExpansion.addOnGroupExpansionChangeListener(
+                this::onGroupExpansionChangedFromManager);
         setClipChildren(false);
         ambient.paddingBetweenElements = ListMetrics.paddingBetweenElements(context);
         ambient.bundleGapHeight = ListMetrics.bundleGapHeight(context);
@@ -83,64 +133,221 @@ interface MediaCards {
         addView(empty, new LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT));
     }
 
+    /** Native controller's OnGroupExpansionChangeListener consumer. */
+    private void onGroupExpansionChangedFromManager(boolean expanded, String key) {
+        boolean changed = false;
+        for (StackNodePort node : nodes) {
+            if (!(node.view instanceof TreeRow)) continue;
+            TreeRow row = (TreeRow) node.view;
+            changed |= row.applyGroupExpansionFromStore(key, expanded);
+        }
+        if (changed) requestLayout();
+    }
+
+    /**
+     * The host has real visual gaps between card views (the native row hit rectangles can overlap
+     * their divider area). A touch that starts in such a gap has no child target. Give the nearest
+     * top-level row the chance to start its horizontal swipe (positioned by the actual distance
+     * to the upper/lower row), while vertical movement still goes through the normal ScrollView /
+     * NSSL gate. A gap tap has no target and intentionally performs no click.
+     */
+    @Override public boolean dispatchTouchEvent(MotionEvent ev) {
+        int action = ev.getActionMasked();
+        if (action == MotionEvent.ACTION_DOWN) {
+            gapTouchTarget = null;
+            TreeRow nearest = findNearestGapRow(ev.getX(), ev.getY());
+            if (nearest != null && nearest.beginGapSwipeTouch(ev)) {
+                gapTouchTarget = nearest;
+                TouchTrace.ev("GAP_TOUCH_TARGET", "raw=" + TouchTrace.fmt(ev.getRawX())
+                        + "," + TouchTrace.fmt(ev.getRawY())
+                        + " row=" + nearest.currentItem.key);
+                return true;
+            }
+        }
+        if (gapTouchTarget != null) {
+            TreeRow target = gapTouchTarget;
+            if (action == MotionEvent.ACTION_MOVE) {
+                if (target.swipeDragging) {
+                    target.onTouchEvent(ev);
+                } else if (target.handleGapSwipeMove(ev)) {
+                    target.onTouchEvent(ev);
+                }
+                return true;
+            }
+            if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
+                if (target.swipeDragging) target.onTouchEvent(ev);
+                else target.cancelGapSwipeTouch(ev);
+                gapTouchTarget = null;
+                return true;
+            }
+            // Pointer-only events are held with the proxied target; state changes are not needed
+            // for the normal one-finger gap gesture.
+            return true;
+        }
+        return super.dispatchTouchEvent(ev);
+    }
+
+    private TreeRow findNearestGapRow(float localX, float localY) {
+        if (localX < 0f || localX > getWidth()) return null;
+        TreeRow above = null;
+        TreeRow below = null;
+        float aboveBottom = Float.NEGATIVE_INFINITY;
+        float belowTop = Float.POSITIVE_INFINITY;
+        for (StackNodePort node : nodes) {
+            if (!(node.view instanceof TreeRow)) continue;
+            TreeRow row = (TreeRow) node.view;
+            if (row.getVisibility() != VISIBLE || row.currentItem == null) continue;
+            float top = row.getY();
+            float bottom = top + row.getHeight();
+            ExpandableViewStatePort state = motion.displayedState(row);
+            if (state != null) {
+                top += Math.max(0, state.clipTopAmount);
+                bottom -= Math.max(0, state.clipBottomAmount);
+            }
+            if (localY >= top && localY <= bottom) return null;
+            if (bottom <= localY && bottom > aboveBottom) {
+                above = row;
+                aboveBottom = bottom;
+            }
+            if (top >= localY && top < belowTop) {
+                below = row;
+                belowTop = top;
+            }
+        }
+        if (above == null || below == null) return null;
+        return (localY - aboveBottom) <= (belowTop - localY) ? above : below;
+    }
+
     /** Media styles rendered as a body inside the common TreeRow card. */
     private boolean mediaUsesTreeRow() {
         if (mediaCards == null) return false;
         int style = mediaCards.style();
         return style == ConfigStore.MEDIA_STYLE_MINIMAL
-                || style == ConfigStore.MEDIA_STYLE_MIUI;
+                || style == ConfigStore.MEDIA_STYLE_MIUI
+                || style == ConfigStore.MEDIA_STYLE_TEMPLATE;
     }
 
-    void submitTree(List<StackEntryModel> entries) {
+    /**
+     * Native clear-all: set clearAllInProgress, then dismiss rows from the
+     * bottom up with 180ms horizontal swipes. Delays are the native
+     * performDismissAllAnimations staircase: 0, 55, 105, 150, ... ms.
+     * Actual notification cancellation is delayed until the final animation
+     * ends, otherwise submitTree() would immediately rebuild an empty list.
+     */
+    boolean startClearAllAnimation(final Runnable onFinished) {
+        if (clearAllAnimating) return true;
+        List<StackNodePort> targets = new ArrayList<>();
+        for (StackNodePort node : nodes) {
+            if (node.view instanceof TreeRow && node.clearable) targets.add(node);
+        }
+        if (targets.isEmpty()) return false;
+        clearAllAnimating = true;
+        if (motion.isBusy()) motion.cancelImmediate();
+        final int width = Math.max(1, getWidth());
+        final int count = targets.size();
+        long delay = 0L;
+        int step = 60;
+        for (int i = count - 1; i >= 0; i--) {
+            final int index = i;
+            final View view = targets.get(i).view;
+            view.animate().cancel();
+            view.animate()
+                    .translationX(-width)
+                    .alpha(0f)
+                    .setStartDelay(delay)
+                    .setDuration(180L)
+                    .setInterpolator(new android.view.animation.DecelerateInterpolator(1.6f))
+                    .withEndAction(() -> {
+                        if (index != 0) return;
+                        clearAllAnimating = false;
+                        if (onFinished != null) onFinished.run();
+                    });
+            step = Math.max(10, step - 5);
+            delay += step;
+        }
+        Log.i(MergeShadeModule.TAG, "LS clearAll animation start rows=" + count);
+        return true;
+    }
+
+    void submitTree(List<StackEntryModel> entries, boolean animateRows) {
+        if (clearAllAnimating) return;
+        // The panel may be hidden or still expanding when a notification update
+        // arrives. Native has no visible row animation in that state; render the
+        // final tree instead of replaying ADD/reflow animation when the panel opens.
+        boolean animate = animateRows && isShown();
         int previousContentHeight = lastContentHeight;
+        List<StackEntryModel> roots = StackEntryModel.renderedRoots(entries);
+        if (!nodes.isEmpty() && sameRenderedStructure(roots)) {
+            // Native content updates rebind the existing row instead of replacing
+            // the NSSL tree. Keep the live group animation (and its snapshots)
+            // intact; only a real structural change may cancel it.
+            boolean canReflow = !motion.isBusy() || motion.isReflow();
+            updateContentOnly(roots);
+            if (canReflow && animate) {
+                List<AnimationEventPort> events = new ArrayList<>();
+                events.add(AnimationEventPort.viewResize(null));
+                motion.beginReflow(previousContentHeight, events, 0L);
+                Log.i(MergeShadeModule.TAG, "LS reflow events gen=" + motion.generation()
+                        + " removed=0 type=" + events.get(0).animationType
+                        + " filter=" + filterFlags(events));
+            } else if (!animate && motion.isBusy()) {
+                motion.cancelImmediate();
+            }
+            requestLayout();
+            return;
+        }
         // A tree replacement normally ends an active group transition. A
         // regular removal/height change instead starts a local gap-refill
         // transition from the last displayed geometry.
-        boolean canReflow = !nodes.isEmpty()
-                && (!motion.isBusy() || motion.isReflow());
-        if (!canReflow) motion.cancelImmediate();
+        View activeGroupOwner = motion.isGroupTransition()
+                ? motion.groupTransitionOwnerView() : null;
         Map<String, StackNodePort> next = new LinkedHashMap<>();
+        List<StackNodePort> addedNodes = new ArrayList<>();
         boolean reused = false;
         NativeRowStatePort cardTemplate = findMediaCardTemplate(entries);
         for (StackEntryModel entry : entries) {
             if (entry == null || entry.key == null || next.containsKey(entry.key)) continue;
-            if (entry.special != null && !entry.special.visible) continue;
+            // Unsupported/onboarding special nodes are not rendered by this host.
+            if (entry.special != null) continue;
             StackNodePort node = byKey.get(entry.key);
-            boolean moduleMediaNewCard = entry.isModuleMedia() && mediaUsesTreeRow();
-            boolean wantTreeRow = entry.special == null
-                    && (!entry.isModuleMedia() || moduleMediaNewCard);
-            if (node != null && (node.view instanceof TreeRow) != wantTreeRow) {
-                if (node.view instanceof SpecialRow) {
-                    ((SpecialRow) node.view).release();
-                } else {
-                    ((TreeRow) node.view).releaseLegacyMedia();
-                }
+            if (node != null && !(node.view instanceof TreeRow)) {
                 motion.forgetView(node.view);
                 removeView(node.view);
                 byKey.remove(entry.key);
                 node = null;
             }
             if (node != null) reused = true;
-            if (node == null) node = new StackNodePort(entry.key,
-                    wantTreeRow ? new TreeRow(getContext()) : new SpecialRow(getContext()));
-            node.kind = entry.kind;
-            if (node.view instanceof TreeRow) {
-                TreeRow row = (TreeRow) node.view;
-                row.borrowedNativeState = entry.isModuleMedia() && entry.nativeState == null
-                        ? cardTemplate : null;
-                // A reused row may previously have been a group-preview child.
-                // Top-level rows must never keep that compact preview state.
-                row.groupPreview = false;
-                row.collapsedGroupAction = null;
-                row.bind(entry);
+            if (node == null) {
+                node = new StackNodePort(entry.key, new TreeRow(getContext()));
+                addedNodes.add(node);
             }
-            else if (!((SpecialRow) node.view).bind(entry)) continue;
+            boolean reconcile = node.view instanceof TreeRow
+                    && Objects.equals(node.kind, entry.kind);
+            node.kind = entry.kind;
+            node.clearable = entry.hasClearable();
+            TreeRow row = (TreeRow) node.view;
+            row.borrowedNativeState = entry.isModuleMedia() && entry.nativeState == null
+                    ? cardTemplate : null;
+            // A reused row may previously have been a group-preview child.
+            // Top-level rows must never keep that compact preview state.
+            row.groupPreview = false;
+            row.collectedChild = false;
+            row.collapsedGroupAction = null;
+            if (reconcile) row.reconcile(entry);
+            else row.bind(entry);
             next.put(entry.key, node);
         }
+        if (!animate && motion.isBusy()) motion.cancelImmediate();
+        boolean ownerKept = activeGroupOwner != null && containsView(next, activeGroupOwner);
+        if (activeGroupOwner != null && !ownerKept) motion.cancelImmediate();
+        boolean preserveGroupMotion = ownerKept && motion.isGroupTransition();
+        boolean canReflow = !nodes.isEmpty()
+                && (!motion.isBusy() || motion.isReflow());
+        if (!canReflow && !preserveGroupMotion) motion.cancelImmediate();
         List<View> exitViews = new ArrayList<>();
         List<ExpandableViewStatePort> exitStarts = new ArrayList<>();
         List<AnimationEventPort> exitEvents = new ArrayList<>();
-        if (canReflow && reused && !next.isEmpty()) {
+        if (canReflow && reused && !next.isEmpty() && animate) {
             List<StackNodePort> removed = new ArrayList<>();
             for (StackNodePort old : byKey.values()) {
                 if (!next.containsKey(old.key)) removed.add(old);
@@ -169,6 +376,18 @@ interface MediaCards {
             } else {
                 events.add(AnimationEventPort.viewResize(null));
             }
+            for (StackNodePort added : addedNodes) {
+                if (added.view instanceof TreeRow) {
+                    events.add(AnimationEventPort.add(added.view));
+                }
+            }
+            for (StackNodePort node : next.values()) {
+                if (!(node.view instanceof TreeRow)) continue;
+                TreeRow groupRow = (TreeRow) node.view;
+                for (View removedChild : groupRow.removedGroupChildren) {
+                    events.add(AnimationEventPort.remove(removedChild));
+                }
+            }
             motion.beginReflow(previousContentHeight, events, 0L);
             Log.i(MergeShadeModule.TAG, "LS reflow events gen=" + motion.generation()
                     + " removed=" + removed.size()
@@ -190,8 +409,7 @@ interface MediaCards {
             if (!next.containsKey(old.key)) {
                 int exitIndex = exitViews.indexOf(old.view);
                 if (exitIndex < 0) {
-                    if (old.view instanceof SpecialRow) ((SpecialRow) old.view).release();
-                    else if (old.view instanceof TreeRow) ((TreeRow) old.view).releaseLegacyMedia();
+                    if (old.view instanceof TreeRow) ((TreeRow) old.view).releaseLegacyMedia();
                 }
                 removeView(old.view);
             }
@@ -211,14 +429,72 @@ interface MediaCards {
         }
         byKey.clear();
         byKey.putAll(next);
+        Set<String> validGroupKeys = new HashSet<>();
+        collectGroupKeys(roots, validGroupKeys);
+        groupExpansion.retainOnly(validGroupKeys);
         for (int i = 0; i < exitViews.size(); i++) {
             View view = exitViews.get(i);
             exitingViews.add(view);
             addView(view);
             startRemovedRowExit(view, exitStarts.get(i), exitEvents.get(i));
         }
+        for (StackNodePort node : nodes) {
+            if (!(node.view instanceof TreeRow)) continue;
+            TreeRow groupRow = (TreeRow) node.view;
+            for (int i = 0; i < groupRow.removedGroupChildren.size(); i++) {
+                View removedChild = groupRow.removedGroupChildren.get(i);
+                ExpandableViewStatePort start = motion.reflowStartState(removedChild);
+                if (start == null) continue;
+                // The exit view is reparented to the host, so translate the
+                // child-container-relative start Y into host coordinates.
+                start.yTranslation = groupRow.removedGroupChildTops.get(i);
+                if (removedChild.getParent() instanceof ViewGroup) {
+                    ((ViewGroup) removedChild.getParent()).removeView(removedChild);
+                }
+                exitingViews.add(removedChild);
+                addView(removedChild);
+                startRemovedRowExit(removedChild, start, AnimationEventPort.remove(removedChild));
+            }
+        }
         empty.setVisibility(nodes.isEmpty() && exitingViews.isEmpty() ? VISIBLE : GONE);
+        if (!isShown()) {
+            // Rows created/rebound while the panel is hidden must start from
+            // the native row hidden alpha so the next appearance animates them.
+            resetAllRowAppearancesHidden();
+        } else if (rowAppearPending && !nodes.isEmpty()) {
+            // The first appearance crossed the native threshold while the
+            // listener/list was still empty. Once the first rows exist and have
+            // been laid out, play their appearance from the hidden state.
+            rowAppearPending = false;
+            post(() -> {
+                resetAllRowAppearancesHidden();
+                animateRowsAppear();
+            });
+        }
         requestLayout();
+    }
+
+    private boolean sameRenderedStructure(List<StackEntryModel> roots) {
+        if (roots == null || roots.size() != nodes.size()) return false;
+        for (int i = 0; i < roots.size(); i++) {
+            StackEntryModel entry = roots.get(i);
+            StackNodePort node = nodes.get(i);
+            if (entry == null || node == null || !Objects.equals(entry.key, node.key)
+                    || !(node.view instanceof TreeRow)) return false;
+            TreeRow row = (TreeRow) node.view;
+            if (!Objects.equals(row.structureSignature, entry.structureSignature())) return false;
+        }
+        return true;
+    }
+
+    private void updateContentOnly(List<StackEntryModel> roots) {
+        for (StackEntryModel entry : roots) {
+            StackNodePort node = byKey.get(entry.key);
+            if (node != null && node.view instanceof TreeRow) {
+                node.clearable = entry.hasClearable();
+                ((TreeRow) node.view).updateContent(entry);
+            }
+        }
     }
 
     /**
@@ -233,11 +509,21 @@ interface MediaCards {
         for (StackEntryModel entry : entries) {
             if (entry == null || entry.special != null || entry.isModuleMedia()
                     || entry.nativeState == null) continue;
+            // Keep the media-card template selection tied to actual native GLASS rows:
+            // in "通透的玻璃" mode media must stay on the fresh background path that
+            // produced the reference media-card look.
             if (!Boolean.TRUE.equals(entry.nativeState.isGlassMaterial())) continue;
             if ("notification".equals(entry.kind)) return entry.nativeState;
             if (fallback == null) fallback = entry.nativeState;
         }
         return fallback;
+    }
+
+    private static boolean containsView(Map<String, StackNodePort> tree, View view) {
+        for (StackNodePort node : tree.values()) {
+            if (node != null && node.view == view) return true;
+        }
+        return false;
     }
 
     private static String filterFlags(List<AnimationEventPort> events) {
@@ -353,6 +639,18 @@ interface MediaCards {
                 + " childLinks=" + totals[2] + " rootKinds=" + rootKinds);
     }
 
+    /** Group keys that still exist in the rendered tree after a structural commit. */
+    private static void collectGroupKeys(List<StackEntryModel> roots, Set<String> out) {
+        for (StackEntryModel entry : roots) {
+            if (entry == null) continue;
+            if (entry.special == null && !entry.isModuleMedia()
+                    && !"notification".equals(entry.kind) && entry.key != null) {
+                out.add(entry.key);
+            }
+            collectGroupKeys(entry.children, out);
+        }
+    }
+
     private static void countTree(StackEntryModel entry, int[] totals) {
         totals[0]++;
         if (entry.children.isEmpty()) return;
@@ -363,18 +661,105 @@ interface MediaCards {
 
     /** Reopen state: every expanded group returns to its initial collapsed state. */
     int collapseGroupsForReopen() {
-        int collapsed = 0;
+        int collapsed = groupExpansion.size();
+        if (collapsed == 0) return 0;
+        // Native collapseGroups() clears the expansion collection without
+        // playing a synthetic user click for every group. Settle any running
+        // transition first, then project the cleared model into every row.
+        if (motion.isBusy()) motion.cancelImmediate();
+        groupExpansion.clearAll();
         for (StackNodePort node : nodes) {
             if (!(node.view instanceof TreeRow)) continue;
-            TreeRow row = (TreeRow) node.view;
-            if (row.group && row.expanded) {
-                // Use the existing collapse transition path so the native group
-                // background, header layers and child heights settle correctly.
-                row.onGroupHeaderClick();
-                collapsed++;
+            ((TreeRow) node.view).settleTransitionViews();
+        }
+        requestLayout();
+        // The reopen reset runs at the start of the panel-out animation. Projecting
+        // the collapsed group state updates its glass background before the row
+        // has been measured at the collapsed height (the previous size is still
+        // the expanded height). The normal next layout pass would shrink it a
+        // frame later, leaving the outgoing panel showing one large glass card
+        // with the group children already hidden. Measure/layout synchronously
+        // here so the background height and group height are already settled in
+        // the same main-thread message that starts the panel-out animation.
+        settleLayoutImmediately();
+        return collapsed;
+    }
+
+    /** V1: animate top-level rows with the native panel-visible alpha branch. */
+    void animateRowsAppear() {
+        int index = 0;
+        for (StackNodePort node : nodes) {
+            if (!(node.view instanceof TreeRow)) continue;
+            ((TreeRow) node.view).animateRowAppearance(true, index++, null);
+        }
+        rowAppearPending = (index == 0);
+    }
+
+    /**
+     * V1 hide branch. The callback runs after every top-level row finished its
+     * alpha spring; the caller hides the list layer only then.
+     */
+    void animateRowsDisappear(Runnable onAllFinished) {
+        rowAppearPending = false;
+        List<TreeRow> rows = new ArrayList<>();
+        for (StackNodePort node : nodes) {
+            if (node.view instanceof TreeRow) rows.add((TreeRow) node.view);
+        }
+        if (rows.isEmpty()) {
+            if (onAllFinished != null) onAllFinished.run();
+            return;
+        }
+        int[] remaining = {rows.size()};
+        for (int i = 0; i < rows.size(); i++) {
+            rows.get(i).animateRowAppearance(false, i, () -> {
+                if (--remaining[0] == 0 && onAllFinished != null) onAllFinished.run();
+            });
+        }
+    }
+
+    /** Project the next appearance from alpha=0 without running an exit spring. */
+    void resetAllRowAppearancesHidden() {
+        for (StackNodePort node : nodes) {
+            if (node.view instanceof TreeRow) {
+                ((TreeRow) node.view).resetRowAppearanceHidden();
             }
         }
-        return collapsed;
+    }
+
+    /** Fully collapsed: drop the pre-pull/opening common offset for the next open. */
+    void resetAllRowSmallOffsets() {
+        for (StackNodePort node : nodes) {
+            if (node.view instanceof TreeRow) {
+                ((TreeRow) node.view).resetRowSmallHidden();
+            }
+        }
+    }
+
+    /**
+     * Only the common smallTransY is fed back here. The index-dependent
+     * bigTransY term is deliberately absent: it was the part that changed row
+     * spacing during overscroll. A common offset cannot change spacing.
+     */
+    void setRowExpandInputs(float expandHeight) {
+        float friction = PanelRowMotionPort.friction(expandHeight,
+                getResources().getDisplayMetrics().heightPixels);
+        float smallTarget = PanelRowMotionPort.smallTransY(expandHeight, friction);
+        for (StackNodePort node : nodes) {
+            if (node.view instanceof TreeRow) {
+                ((TreeRow) node.view).setRowSmallTarget(smallTarget);
+            }
+        }
+    }
+
+    /** Apply the current measured targets immediately for the reopen reset. */
+    private void settleLayoutImmediately() {
+        int width = getWidth();
+        if (width <= 0) return;
+        int widthSpec = MeasureSpec.makeMeasureSpec(width, MeasureSpec.EXACTLY);
+        int heightSpec = MeasureSpec.makeMeasureSpec(0, MeasureSpec.UNSPECIFIED);
+        measure(widthSpec, heightSpec);
+        layout(getLeft(), getTop(), getLeft() + getMeasuredWidth(),
+                getTop() + getMeasuredHeight());
     }
 
     View firstRow() {
@@ -433,9 +818,42 @@ interface MediaCards {
     }
 
     void onViewportChanged() {
-        if (scrollClampInProgress) return;
+        if (clearAllAnimating || scrollClampInProgress) return;
         if (readViewport() && !nodes.isEmpty()) {
             layoutAndApply(getWidth(), false);
+        }
+    }
+
+    /**
+     * Snapshot the rows actually displayed by this host for the NSSL touch port.
+     * Coordinates are in the current NSSL/scroll viewport space: callers pass
+     * that viewport's screen origin, and all rows use the same origin. The
+     * displayed motion state (not a target being animated toward) supplies clips.
+     */
+    void appendTouchChildren(List<NotificationStackTouchPort.ChildGeometry> out,
+                             int viewportScreenX, int viewportScreenY) {
+        out.clear();
+        int[] location = new int[2];
+        for (StackNodePort node : nodes) {
+            View row = node.view;
+            if (row == null || row.getVisibility() == View.GONE) continue;
+            row.getLocationOnScreen(location);
+            NotificationStackTouchPort.ChildGeometry child =
+                    new NotificationStackTouchPort.ChildGeometry();
+            child.x = location[0] - viewportScreenX;
+            child.y = location[1] - viewportScreenY;
+            child.actualHeight = row.getHeight();
+            child.visible = row.getVisibility() != View.GONE;
+            child.interactive = row.getVisibility() == View.VISIBLE;
+            ExpandableViewStatePort displayed = motion.displayedState(row);
+            if (displayed == null) displayed = node.state;
+            child.clipBottomAmount = displayed.clipBottomAmount;
+            child.clipTopAmount = displayed.clipTopAmount;
+            // No shelf / overlap representation exists in this host; native
+            // ExpandableView returns 0 for these when there is no overlap.
+            child.topOverlap = 0f;
+            child.bottomOverlap = 0f;
+            out.add(child);
         }
     }
 
@@ -509,53 +927,14 @@ interface MediaCards {
     private void onMotionSettled() {
         for (StackNodePort node : nodes) {
             if (node.view instanceof TreeRow) {
-                ((TreeRow) node.view).settleTransitionViews();
+                TreeRow row = (TreeRow) node.view;
+                row.setGroupExpansionChanging(false);
+                row.settleTransitionViews();
             }
         }
     }
 
     private int dp(int n) { return Math.round(n * getResources().getDisplayMetrics().density); }
-
-    /** Distinct module-owned section labels and an adapter for existing media cards. */
-    private final class SpecialRow extends FrameLayout {
-        View mediaCard;
-        DataStore.Item boundMedia;
-        int boundStyle = -1;
-        SpecialRow(Context context) { super(context); }
-
-        boolean bind(StackEntryModel entry) {
-            if (!entry.isModuleMedia() || entry.item == null || mediaCards == null) return false;
-            DataStore.Item item = entry.item;
-            if (mediaCard != null && boundMedia != null && boundStyle == mediaCards.style() && Objects.equals(item.key, boundMedia.key)
-                    && Objects.equals(item.mediaToken, boundMedia.mediaToken)
-                    && Objects.equals(item.styleSig, boundMedia.styleSig)
-                    && item.sbn == boundMedia.sbn) {
-                boundMedia = item;
-                return true;
-            }
-            release();
-            try {
-                mediaCard = mediaCards.create(item);
-                if (mediaCard == null) return false;
-                boundMedia = item;
-                boundStyle = mediaCards.style();
-                addView(mediaCard, new LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT));
-                return true;
-            } catch (RuntimeException e) {
-                Log.w(MergeShadeModule.TAG, "experimental media bind unavailable", e);
-                release();
-                return false;
-            }
-        }
-
-        void release() {
-            if (mediaCard == null) return;
-            mediaCards.release(mediaCard);
-            removeView(mediaCard);
-            mediaCard = null;
-            boundMedia = null;
-        }
-    }
 
     /** Group owns a ChildrenContainer; individual rows reuse the existing content binder. */
     private final class TreeRow extends LinearLayout implements ExpandableViewStatePort.StateTarget, StackScrollAlgorithmPort.Row {
@@ -567,6 +946,8 @@ interface MediaCards {
         final NotificationChildrenContainerPort childContainer;
         View groupSurface;
         final Map<String, TreeRow> children = new LinkedHashMap<>();
+        final List<View> removedGroupChildren = new ArrayList<>();
+        final List<Integer> removedGroupChildTops = new ArrayList<>();
         DataStore.Item currentItem;
         NativeRowStatePort nativeState;
         NativeRowStatePort borrowedNativeState;
@@ -582,10 +963,23 @@ interface MediaCards {
         boolean legacyFullContent;
         android.graphics.drawable.Drawable legacyBackground;
         boolean expanded;
+        /** GroupExpansionManagerImpl key for this bundle/summary row (null for non-groups). */
+        String groupKey;
+        Set<String> groupNotificationKeys = new HashSet<>();
+        /** ExpandableNotificationRow.mGroupExpansionChanging / pending state. */
+        boolean groupExpansionChanging;
+        boolean groupExpansionChangingPending;
         boolean bound;
+        String structureSignature;
+        String contentSignature;
+        String presentationSignature;
+        boolean pendingPresentation;
         boolean group;
+        boolean collectedGroup;
+        boolean collectedChild;
         boolean moduleMedia;
         boolean groupPreview;
+        View collectedPreview;
         Runnable collapsedGroupAction;
         boolean showSummaryContent;
         int childCount;
@@ -609,12 +1003,30 @@ interface MediaCards {
         private boolean swipeDragging;
         private boolean swipeSettling;
         private boolean swipeLongPressed;
+        /** Source row is held invisible by the modal; stack refreshes must not reveal it. */
+        boolean modalSourceHidden;
         private android.animation.ValueAnimator groupPressAnimator;
         private float groupPressScale = 1f;
+        /** V1 per-row panel visible animation: native expandAlpha only. */
+        private android.animation.ValueAnimator rowExpandAlphaAnimator;
+        private android.animation.ValueAnimator rowExpandTranslateAnimator;
+        private android.animation.ValueAnimator rowSmallAnimator;
+        private float rowExpandAlpha = 1f;
+        private float rowExpandScale = 1f;
+        private float rowExpandTransX = 1f;
+        private float rowExpandTransY = 1f;
+        /** Common native changeExpand.smallTransY (no index term). */
+        private float rowSmallTransY;
+        private float rowSmallTargetY;
+        private int rowAppearanceToken;
+        private float lastStackAlpha = 1f;
+        private float lastStackX;
+        private float lastStackTranslationY;
         private boolean groupPressArmed;
         private final int swipeLongPressTimeout;
         private final Runnable swipeLongPressTask = () -> {
-            if (!swipeTracking || swipeDragging || swipeLongPressed || motion.isBusy()) return;
+            if (!swipeTracking || swipeDragging || swipeLongPressed
+                    || rowTouchBlockedByMotion()) return;
             // Groups switch on press completion / release through the press
             // state machine, never on ViewConfiguration's long-press timeout.
             if (group) return;
@@ -640,6 +1052,8 @@ interface MediaCards {
             content = new NotificationContentViewPort(context, motion);
             addView(content, new LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT));
             childContainer = new NotificationChildrenContainerPort(context, groupHeader, motion);
+            childContainer.setDividerFactory(() ->
+                    nativeState == null ? null : nativeState.createNativeGroupDivider());
             addView(childContainer, new LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT));
             groupSurface = childContainer;
             swipeSlop = ViewConfiguration.get(context).getScaledPagingTouchSlop();
@@ -649,7 +1063,20 @@ interface MediaCards {
                     ViewConfiguration.getLongPressTimeout() * 1.5f);
         }
 
+        /**
+         * Group expansion is a local transition that must not lock out a new gesture on
+         * the freshly revealed child/row. Other stack animations (reflow/dismiss/height
+         * changes) keep their original busy guard.
+         */
+        private boolean rowTouchBlockedByMotion() {
+            // Native has no mGroupExpansionChanging/isGroupTransition touch gate: row
+            // presses and long presses are accepted throughout the expansion animation.
+            // Only the unrelated reflow/dismiss/height busy animations keep their guard.
+            return motion.isBusy() && !motion.isGroupTransition();
+        }
+
         @Override public boolean onInterceptTouchEvent(MotionEvent ev) {
+            if (clearAllAnimating) return true;
             if (swipeLongPressed) {
                 int action = ev.getActionMasked();
                 if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
@@ -658,6 +1085,12 @@ interface MediaCards {
                 }
                 return true;
             }
+            if (touchRouter != null && touchRouter.isOnlyScrollingInThisMotion()) {
+                // Native TouchHandler z2 (ExpandHelper) and z4 (SwipeHelper after the
+                // scroll gate) both require !getOnlyScrollingInThisMotion(). The NSSL
+                // scroll gate is still allowed to claim vertically on this gesture.
+                return false;
+            }
             // Collapsed-preview children are visual rows inside the group
             // preview, not independent touch targets: the parent group owns
             // press/long-press before it expands. Their compactPreview click
@@ -665,7 +1098,7 @@ interface MediaCards {
             if (!group && groupPreview) return false;
             boolean topLevelRow = getParent() == NotificationStackHostPort.this;
             boolean groupChildRow = getParent() instanceof NotificationChildrenContainerPort;
-            if (motion.isBusy() || (!topLevelRow && !groupChildRow)
+            if (rowTouchBlockedByMotion() || (!topLevelRow && !groupChildRow)
                     || currentItem == null || swipeSettling) {
                 return false;
             }
@@ -713,7 +1146,8 @@ interface MediaCards {
                     float dy = ev.getRawY() - swipeDownY;
                     if (Math.abs(dx) > swipeSlop || Math.abs(dy) > swipeSlop) {
                         removeCallbacks(swipeLongPressTask);
-                        if (Math.abs(dy) >= Math.abs(dx)) {
+                        if (Math.abs(dy) >= Math.abs(dx)
+                                || (touchRouter != null && !touchRouter.canTreeRowBeginSwipe())) {
                             swipeTracking = false;
                             swipeLastVx = 0f;
                             if (group) {
@@ -782,6 +1216,70 @@ interface MediaCards {
         }
 
         /**
+         * Gap-proxied DOWN: arm only the horizontal swipe state. A gap point is not part of
+         * either card, so it must not trigger the row's press scale, long-press timer or click.
+         */
+        boolean beginGapSwipeTouch(MotionEvent ev) {
+            if (clearAllAnimating || swipeLongPressed || swipeSettling) return false;
+            if (getParent() != NotificationStackHostPort.this || currentItem == null
+                    || rowTouchBlockedByMotion()) return false;
+            swipeDownX = ev.getRawX();
+            swipeDownY = ev.getRawY();
+            swipeLastX = ev.getRawX();
+            swipeLastTime = ev.getEventTime();
+            swipeLastVx = 0f;
+            swipePeakVx = 0f;
+            swipeTracking = true;
+            swipeDragging = false;
+            swipeLongPressed = false;
+            groupPressArmed = false;
+            removeCallbacks(swipeLongPressTask);
+            return true;
+        }
+
+        /** Gap-proxied MOVE before the row owns the gesture. Returns true once swipe-dragging starts. */
+        boolean handleGapSwipeMove(MotionEvent ev) {
+            if (!swipeTracking) return false;
+            trackSwipeSample(ev);
+            float dx = ev.getRawX() - swipeDownX;
+            float dy = ev.getRawY() - swipeDownY;
+            if (Math.abs(dx) > swipeSlop || Math.abs(dy) > swipeSlop) {
+                removeCallbacks(swipeLongPressTask);
+                if (Math.abs(dy) >= Math.abs(dx)
+                        || (touchRouter != null && !touchRouter.canTreeRowBeginSwipe())) {
+                    swipeTracking = false;
+                    swipeLastVx = 0f;
+                    if (group) cancelGroupPressScale();
+                    else {
+                        animate().cancel();
+                        setScaleX(1f);
+                        setScaleY(1f);
+                    }
+                    return false;
+                }
+                swipeTracking = false;
+                swipeDragging = true;
+                if (group) cancelGroupPressScale();
+                else {
+                    animate().cancel();
+                    setScaleX(1f);
+                    setScaleY(1f);
+                }
+                if (getParent() != null) getParent().requestDisallowInterceptTouchEvent(true);
+                return true;
+            }
+            return false;
+        }
+
+        /** Gap-proxied UP/CANCEL before any swipe started: discard without a row click. */
+        void cancelGapSwipeTouch(MotionEvent ev) {
+            removeCallbacks(swipeLongPressTask);
+            swipeTracking = false;
+            swipeDragging = false;
+            swipeLastVx = 0f;
+        }
+
+        /**
          * The expanded header lane spans the full gap from the group top
          * (including its top margin) to the first child notification top:
          * title, margins and the spaces above/below the native header view.
@@ -809,6 +1307,7 @@ interface MediaCards {
          * even when the ScrollView has no scroll range and would not
          * intercept on its own. */
         @Override public boolean onTouchEvent(MotionEvent ev) {
+            if (clearAllAnimating) return true;
             if (swipeLongPressed) {
                 if (ev.getActionMasked() == MotionEvent.ACTION_UP
                         || ev.getActionMasked() == MotionEvent.ACTION_CANCEL) {
@@ -841,7 +1340,8 @@ interface MediaCards {
                     float dy = ev.getRawY() - swipeDownY;
                     if (Math.abs(dx) > swipeSlop || Math.abs(dy) > swipeSlop) {
                         removeCallbacks(swipeLongPressTask);
-                        if (Math.abs(dy) >= Math.abs(dx)) {
+                        if (Math.abs(dy) >= Math.abs(dx)
+                                || (touchRouter != null && !touchRouter.canTreeRowBeginSwipe())) {
                             swipeTracking = false;
                             swipeLastVx = 0f;
                             cancelGroupPressScale();
@@ -867,6 +1367,12 @@ interface MediaCards {
                     setTranslationX(moveDx);
                     setAlpha(1f - Math.min(1f,
                             Math.abs(moveDx) / Math.max(1f, getWidth())));
+                    TouchTrace.frame("ROW_SWIPE_MOVE", "dx=" + TouchTrace.fmt(moveDx)
+                            + " rawX=" + TouchTrace.fmt(ev.getRawX())
+                            + " trans=" + TouchTrace.fmt(getTranslationX())
+                            + " alpha=" + TouchTrace.fmt(getAlpha())
+                            + " dragging=" + swipeDragging
+                            + " settling=" + swipeSettling);
                     return true;
                 case MotionEvent.ACTION_UP: {
                     float rawDx = ev.getRawX() - swipeDownX;
@@ -877,11 +1383,13 @@ interface MediaCards {
                         vx = swipePeakVx;
                     }
                     swipeDragging = false;
-                    boolean far = Math.abs(dx) > getWidth() * 0.60f;
-                    boolean fast = Math.abs(vx) > swipeEscapeVelocity
-                            && Math.signum(vx) == Math.signum(dx);
-                    boolean dismiss = currentItem != null && currentItem.clearable
-                            && (far || fast);
+                    boolean far = NotificationSwipeHelperPort.swipedFarEnough(dx, getWidth());
+                    boolean fast = NotificationSwipeHelperPort.swipedFastEnough(
+                            vx, dx, swipeEscapeVelocity);
+                    boolean dismiss = currentItem != null
+                            && NotificationSwipeHelperPort.shouldDismiss(
+                                    currentItem.clearable, dx, getWidth(), vx,
+                                    swipeEscapeVelocity);
                     float direction = fast ? Math.signum(vx) : Math.signum(dx);
                     if (direction == 0f) direction = dx >= 0f ? 1f : -1f;
                     Log.i(MergeShadeModule.TAG, "tree swipe finish dx=" + dx
@@ -900,15 +1408,16 @@ interface MediaCards {
         }
 
         private float swipeTranslation(float dx) {
-            float width = Math.max(1f, getWidth());
-            if (currentItem != null && !currentItem.clearable) {
-                float abs = Math.abs(dx);
-                float sign = dx < 0f ? -1f : (dx > 0f ? 1f : 0f);
-                float max = width * 0.3f;
-                if (abs >= width) return sign * max;
-                return sign * max * (float) Math.sin(abs / width * Math.PI / 2.0d);
+            return NotificationSwipeHelperPort.translation(dx, getWidth(),
+                    currentItem == null || currentItem.clearable);
+        }
+
+        boolean hasSwipeInProgressRecursive() {
+            if (swipeDragging) return true;
+            for (TreeRow child : children.values()) {
+                if (child != null && child.hasSwipeInProgressRecursive()) return true;
             }
-            return Math.max(-width, Math.min(width, dx));
+            return false;
         }
 
         private void animatePressDown() {
@@ -1044,13 +1553,20 @@ interface MediaCards {
                         .setDuration(duration)
                         .setInterpolator(interpolator)
                         .withEndAction(() -> {
-                            swipeSettling = false;
+                            // Keep the dismissed transform owned until the refreshed tree
+                            // actually removes/replaces this row. Clearing it here lets a
+                            // relayout/reset pass in the 220ms DataStore debounce snap the
+                            // invisible row back to x=0/alpha=1 for one frame.
                             DataStore.Item item = currentItem;
                             if (item != null) {
                                 pendingSwipeDismissKey = item.key;
                                 pendingSwipeDismissView = TreeRow.this;
                                 pendingSwipeDismissAt = SystemClock.uptimeMillis();
-                                actions.dismiss(item, group);
+                                if (group) {
+                                    actions.dismissGroup(new ArrayList<>(groupNotificationKeys));
+                                } else {
+                                    actions.dismiss(item);
+                                }
                             }
                         });
             } else {
@@ -1066,9 +1582,33 @@ interface MediaCards {
             animator.start();
         }
 
+        void abortPendingSwipeDismiss() {
+            swipeSettling = false;
+            swipeDragging = false;
+            swipeTracking = false;
+            setTranslationX(0f);
+            setAlpha(1f);
+        }
+
         void bind(StackEntryModel entry) {
             moduleMedia = entry.isModuleMedia();
             group = !"notification".equals(entry.kind) && !moduleMedia;
+            String previousGroupKey = groupKey;
+            if (group) {
+                groupKey = entry.key;
+                // Expansion is model-owned. A reused or newly created row only
+                // projects the current set membership; it never writes its old
+                // View boolean back into the authoritative set.
+                expanded = groupExpansion.isGroupExpanded(groupKey);
+            } else {
+                if (previousGroupKey != null) {
+                    groupExpansion.setGroupExpanded(previousGroupKey, false);
+                }
+                groupKey = null;
+                expanded = false;
+            }
+            collectedGroup = entry.isCollectedGroup();
+            groupNotificationKeys = entry.notificationKeys();
             nativeState = entry.nativeState != null ? entry.nativeState : borrowedNativeState;
             if (group && nativeState != null) {
                 // Group expansion belongs to this host. Do not copy or write the
@@ -1088,10 +1628,22 @@ interface MediaCards {
                 if (row == null) row = new TreeRow(getContext());
                 row.collapsedGroupAction = this::onGroupHeaderClick;
                 row.groupPreview = !expanded;
+                row.collectedChild = collectedGroup;
                 row.bind(child);
                 next.put(child.key, row);
             }
             List<View> views = new ArrayList<>(next.values());
+            removedGroupChildren.clear();
+            removedGroupChildTops.clear();
+            int[] hostLocation = new int[2];
+            int[] removedLocation = new int[2];
+            NotificationStackHostPort.this.getLocationInWindow(hostLocation);
+            for (TreeRow oldChild : children.values()) {
+                if (next.containsValue(oldChild)) continue;
+                oldChild.getLocationInWindow(removedLocation);
+                removedGroupChildren.add(oldChild);
+                removedGroupChildTops.add(removedLocation[1] - hostLocation[1]);
+            }
             childContainer.setAttachedChildren(views);
             if (group) {
                 View appIcon = nativeState == null ? null : nativeState.createNativeGroupAppIcon();
@@ -1101,19 +1653,263 @@ interface MediaCards {
             children.putAll(next);
             updateGroupVisibility();
             bound = true;
+            structureSignature = entry.structureSignature();
+            captureContentAndPresentation(entry);
             if (nativeState != null) {
                 nativeState.logBackgroundState();
             }
         }
 
+        /**
+         * Structural reconciliation for an already existing row. Unchanged
+         * content takes the content-only path; a group reuses its container and
+         * existing children, then only binds added or kind-changed children.
+         */
+        void reconcile(StackEntryModel entry) {
+            if (Objects.equals(structureSignature, entry.structureSignature())) {
+                updateContent(entry);
+                return;
+            }
+            moduleMedia = entry.isModuleMedia();
+            group = !"notification".equals(entry.kind) && !moduleMedia;
+            String previousGroupKey = groupKey;
+            if (group) {
+                groupKey = entry.key;
+                expanded = groupExpansion.isGroupExpanded(groupKey);
+            } else {
+                if (previousGroupKey != null) {
+                    groupExpansion.setGroupExpanded(previousGroupKey, false);
+                }
+                groupKey = null;
+                expanded = false;
+            }
+            collectedGroup = entry.isCollectedGroup();
+            groupNotificationKeys = entry.notificationKeys();
+            nativeState = entry.nativeState != null ? entry.nativeState : borrowedNativeState;
+            if (group && nativeState != null && nativeGroupHeader == null) {
+                bindNativeGroupHeader();
+            }
+            childCount = entry.notificationCount();
+            groupLabel = entry.item == null ? null : entry.item.appLabel;
+            showSummaryContent = !group || entry.children.isEmpty();
+            childContainer.setGroupType("bundle".equals(entry.kind), entry.bundledGroup);
+            bindContent(entry.item, motion.isGroupTransition());
+            if (!group) {
+                structureSignature = entry.structureSignature();
+                bound = true;
+                return;
+            }
+
+            Map<String, TreeRow> next = new LinkedHashMap<>();
+            for (StackEntryModel child : entry.children) {
+                if (child == null || child.key == null || next.containsKey(child.key)) continue;
+                boolean childIsGroup = child.special == null && !child.isModuleMedia()
+                        && !"notification".equals(child.kind);
+                TreeRow row = children.get(child.key);
+                if (row != null && row.group != childIsGroup) row = null;
+                row = row == null ? new TreeRow(getContext()) : row;
+                row.collapsedGroupAction = this::onGroupHeaderClick;
+                row.groupPreview = !expanded;
+                row.collectedChild = collectedGroup;
+                if (row.structureSignature == null) row.bind(child);
+                else row.reconcile(child);
+                next.put(child.key, row);
+            }
+            List<View> views = new ArrayList<>(next.values());
+            removedGroupChildren.clear();
+            removedGroupChildTops.clear();
+            int[] hostLocation = new int[2];
+            int[] removedLocation = new int[2];
+            NotificationStackHostPort.this.getLocationInWindow(hostLocation);
+            for (TreeRow oldChild : children.values()) {
+                if (next.containsValue(oldChild)) continue;
+                oldChild.getLocationInWindow(removedLocation);
+                removedGroupChildren.add(oldChild);
+                removedGroupChildTops.add(removedLocation[1] - hostLocation[1]);
+            }
+            childContainer.setAttachedChildren(views);
+            if (nativeState != null && !childContainer.hasGroupAppIcon()) {
+                View appIcon = nativeState.createNativeGroupAppIcon();
+                if (appIcon != null) childContainer.setGroupAppIcon(appIcon);
+            }
+            children.clear();
+            children.putAll(next);
+            updateGroupVisibility();
+            bound = true;
+            structureSignature = entry.structureSignature();
+            captureContentAndPresentation(entry);
+            if (nativeState != null) nativeState.logBackgroundState();
+        }
+
+        /** Rebind content on rows whose rendered tree is unchanged. */
+        private void updateContent(StackEntryModel entry) {
+            nativeState = entry.nativeState != null ? entry.nativeState : borrowedNativeState;
+            groupNotificationKeys = entry.notificationKeys();
+            groupLabel = entry.item == null ? null : entry.item.appLabel;
+            String nextContent = entry.item == null ? null : entry.item.contentSignature();
+            String nextPresentation = currentPresentationSignature();
+            boolean contentChanged = !Objects.equals(contentSignature, nextContent);
+            boolean presentationChanged = !Objects.equals(presentationSignature, nextPresentation);
+            boolean preview = !group && groupPreview;
+            boolean preserve = motion.isGroupTransition();
+            if (!group || showSummaryContent) {
+                if (contentChanged || preview) {
+                    if (preserve && presentationChanged) pendingPresentation = true;
+                    bindContent(entry.item, preserve);
+                } else if (presentationChanged) {
+                    if (preserve) pendingPresentation = true;
+                    else bindContent(entry.item, false);
+                }
+            } else if (presentationChanged) {
+                if (preserve) pendingPresentation = true;
+                else updateGroupBackground();
+            }
+            contentSignature = nextContent;
+            presentationSignature = nextPresentation;
+            if (group) {
+                updateGroupHeaderText(nativeState == null ? null
+                        : nativeState.groupLayout(expanded));
+            }
+            Set<String> seen = new HashSet<>();
+            for (StackEntryModel child : entry.children) {
+                if (child == null || child.key == null || !seen.add(child.key)) continue;
+                TreeRow row = children.get(child.key);
+                if (row != null) row.updateContent(child);
+            }
+        }
+
+        private void captureContentAndPresentation(StackEntryModel entry) {
+            contentSignature = entry.item == null ? null : entry.item.contentSignature();
+            presentationSignature = currentPresentationSignature();
+            pendingPresentation = false;
+        }
+
+        private String currentPresentationSignature() {
+            if (nativeState == null) return "no-native";
+            String source = nativeState == borrowedNativeState ? "borrowed" : "native";
+            return source + "|" + nativeState.materialStateKey();
+        }
+
+        private void applyPresentation() {
+            if (!pendingPresentation) return;
+            pendingPresentation = false;
+            if (group) {
+                updateGroupBackground();
+            } else {
+                bindContent(currentItem, false);
+            }
+        }
+
         private void setExpanded(boolean value) {
-            if (expanded == value) return;
-            expanded = value;
+            if (!group || groupKey == null) {
+                expanded = value;
+                return;
+            }
+            boolean stored = groupExpansion.isGroupExpanded(groupKey);
+            if (stored == value) {
+                if (expanded != value) applyGroupExpansionFromStore(groupKey, value);
+                return;
+            }
+            groupExpansion.setGroupExpanded(groupKey, value);
+        }
+
+        /**
+         * Native OnGroupExpansionChangeListener consumer. Only the matching
+         * group is projected; unrelated expanded groups keep their set state.
+         */
+        boolean applyGroupExpansionFromStore(String key, boolean value) {
+            boolean changed = false;
+            if (group && key != null && key.equals(groupKey)) {
+                expanded = value;
+                updateGroupVisibility();
+                changed = true;
+            }
+            for (TreeRow child : children.values()) {
+                changed |= child.applyGroupExpansionFromStore(key, value);
+            }
+            return changed;
+        }
+
+        /** Ported bundle branch of ExpandableNotificationRow.setUserExpanded(boolean, boolean). */
+        private void setUserExpanded(boolean value, boolean animate) {
+            setExpanded(value);
+        }
+
+        /** Ported GroupExpansionManager listener consumer: setChildrenExpanded. */
+        private void setChildrenExpanded(boolean value) {
+            childContainer.setChildrenExpanded(value);
+        }
+
+        private void beginGroupExpansionChanging() {
+            groupExpansionChangingPending = true;
+            final android.view.ViewTreeObserver.OnPreDrawListener clear =
+                    new android.view.ViewTreeObserver.OnPreDrawListener() {
+                @Override public boolean onPreDraw() {
+                    groupExpansionChangingPending = false;
+                    getViewTreeObserver().removeOnPreDrawListener(this);
+                    if (!motion.isBusy()) groupExpansionChanging = false;
+                    return true;
+                }
+            };
+            getViewTreeObserver().addOnPreDrawListener(clear);
+            onGroupExpansionAnimationChanged(true);
+        }
+
+        /**
+         * ExpandableNotificationRowInjector.onGroupExpansionAnimationChanged host counterpart.
+         * There is no native row injector here; the changing flag is what gates the state
+         * animator and is cleared when the host motion settles.
+         */
+        private void onGroupExpansionAnimationChanged(boolean changing) {
+            groupExpansionChanging = changing;
+        }
+
+        /** ExpandableNotificationRow.setGroupExpansionChanging; pending pre-draw blocks it. */
+        void setGroupExpansionChanging(boolean changing) {
+            if (groupExpansionChangingPending) return;
+            groupExpansionChanging = changing;
+        }
+
+        /**
+         * StatusBarNotificationPresenter.onExpandClicked host boundary. The current host has
+         * no presenter collapse-others feature; record the click and keep expansion local.
+         */
+        private void onExpandClicked(boolean expand) {
+            TouchTrace.ev("ROW_EXPAND_CLICKED", "key="
+                    + (currentItem == null ? null : currentItem.key)
+                    + " expand=" + expand + " childInGroup=false");
+        }
+
+        /** ExpandableView.OnHeightChangedListener host boundary: host layout is request-driven. */
+        private void notifyHeightChanged() {
+            requestLayout();
         }
 
         private void onGroupHeaderClick() {
+            // Native ExpandableNotificationRow$1.onClick: the group has no special
+            // click-to-list branch (the host has no such mode), so a click whose
+            // shouldShowPublic gate is false continues to toggleExpansionState.
+            if (NotificationRowClickPort.shouldIgnoreToggle(false)) return;
+            NotificationRowClickPort.Outcome click =
+                    NotificationRowClickPort.decide(false, expanded, false, false);
+            if (click == NotificationRowClickPort.Outcome.TOGGLE_EXPANSION) {
+                toggleExpansionState(null, true);
+            }
+        }
+
+        /**
+         * Native bundle branch: isGroupExpanded is read from GroupExpansionManager, then
+         * setUserExpanded(!expanded, true) updates state and the manager listener calls
+         * setChildrenExpanded. The host still owns the tree-motion transition; non-bundle
+         * notification expansion (ExpandHelper/setUserExpanded false branch) is not in this
+         * slice of the phase-5 migration.
+         */
+        private void toggleExpansionState(View source, boolean animate) {
             if (!group) return;
-            boolean requested = !expanded;
+            beginGroupExpansionChanging();
+            boolean requested = groupKey != null
+                    ? !groupExpansion.isGroupExpanded(groupKey) : !expanded;
+            onExpandClicked(requested);
             // Recovery and the geometry transition start together. Press
             // scale is never folded into the StackMotion from snapshot.
             resetPressScale();
@@ -1137,11 +1933,10 @@ interface MediaCards {
                         groupBackgroundToTranslation = 0f;
                     }
                 }
-                motion.begin(requested, lastContentHeight);
+                motion.begin(requested, lastContentHeight, this);
             }
-            setExpanded(requested);
-            updateGroupVisibility();
-            requestLayout();
+            setUserExpanded(requested, animate);
+            notifyHeightChanged();
             Boolean original = nativeState == null ? null : nativeState.isGroupExpanded();
             Log.i(MergeShadeModule.TAG, "local group expansion: requested=" + requested
                     + " actual=" + expanded + " original=" + original);
@@ -1151,6 +1946,7 @@ interface MediaCards {
             content.settleTransition();
             for (TreeRow child : children.values()) child.settleTransitionViews();
             if (group) updateGroupBackground();
+            applyPresentation();
         }
 
         private void onGroupPreviewClick(DataStore.Item item) {
@@ -1186,12 +1982,10 @@ interface MediaCards {
                     ? nativeState.groupLayout(expanded) : null;
             childContainer.setNativeLayout(layout);
             childContainer.setVisibility(group ? VISIBLE : GONE);
-            childContainer.setChildrenExpanded(expanded);
+            setChildrenExpanded(expanded);
             // Compute after applying the new expanded state: the low-priority collapsed
             // branch returns visibleLimit=0 only after childrenExpanded is false.
-            boolean hasCollapsedPreview = !expanded && nativeState != null
-                    && !children.isEmpty()
-                    && childContainer.getMaxAllowedVisibleChildren() > 0;
+            boolean hasCollapsedPreview = hasCollapsedPreview();
             View visibleHeader = nativeGroupHeader != null ? nativeGroupHeader : groupHeader;
             if (nativeGroupHeader != null) applyNativeHeaderSettled();
             else visibleHeader.setVisibility(group && (expanded || !hasCollapsedPreview)
@@ -1202,6 +1996,14 @@ interface MediaCards {
                 childContainer.setOnClickListener(null);
                 childContainer.setClickable(false);
             }
+            updateGroupHeaderText(layout);
+            for (TreeRow child : children.values()) {
+                child.setGroupPreview(group && !expanded);
+            }
+            updateGroupBackground();
+        }
+
+        private void updateGroupHeaderText(NativeRowStatePort.GroupLayout layout) {
             String label = groupLabel == null || groupLabel.isEmpty() ? "" : groupLabel + " · ";
             if (layout != null && !layout.headerText.isEmpty()) label = layout.headerText + " · ";
             String action = expanded ? "折叠通知组" : "展开通知组";
@@ -1211,10 +2013,6 @@ interface MediaCards {
                 nativeGroupInfo.setText(layout != null && !layout.headerText.isEmpty()
                         ? layout.headerText : label + action + " · " + childCount);
             }
-            for (TreeRow child : children.values()) {
-                child.setGroupPreview(group && !expanded);
-            }
-            updateGroupBackground();
         }
 
         private void updateGroupBackground() {
@@ -1240,7 +2038,15 @@ interface MediaCards {
                 // the expansion window, then GONE at settle. Its View height stays
                 // full, while mActualHeight shrinks 256 -> 199 and its visible
                 // superTranslationY moves 0 -> 160 (the first child's slot).
-                boolean keepGroupBackground = !expanded || motion.isGroupTransition();
+                // The recorded MIUI root background stays visible through the
+                // expansion window (bga=1) and only disappears at settle. Hiding
+                // it as soon as isGroupExpanded() flips makes the collapsed
+                // preview glass pop out at the start of the expansion. Keep it
+                // through the owning transition, fading its alpha in sync with
+                // the incoming first-child background, then hide at settle.
+                boolean groupTransitionOwner = motion.isGroupTransition()
+                        && motion.isGroupTransitionOwner(this);
+                boolean keepGroupBackground = !expanded || groupTransitionOwner;
                 if (Boolean.TRUE.equals(glass) && keepGroupBackground) {
                     MiGlassCardPort.apply(glassSurface);
                 } else if (MiGlassCardPort.isActive(glassSurface)) {
@@ -1248,7 +2054,7 @@ interface MediaCards {
                 }
                 View bg = glassSurface.background;
                 bg.setVisibility(keepGroupBackground ? VISIBLE : GONE);
-                if (keepGroupBackground) bg.setAlpha(1f);
+                if (keepGroupBackground && !groupTransitionOwner) bg.setAlpha(1f);
                 boolean visible = bg.getVisibility() == VISIBLE && bg.getAlpha() > 0f;
                 groupHeader.setBackgroundColor(visible ? 0 : 0xff26323d);
                 String signature = "expanded=" + expanded + " busy=" + motion.isGroupTransition()
@@ -1270,8 +2076,24 @@ interface MediaCards {
 
         @Override public boolean isGroupExpandedForStack() { return group && expanded; }
 
+        @Override public boolean ownsGestureTransform() {
+            return swipeDragging || swipeSettling;
+        }
+
         @Override public void applyStackState(ExpandableViewStatePort state) {
+            lastStackAlpha = state.alpha;
+            lastStackX = state.xTranslation;
+            lastStackTranslationY = state.yTranslation;
+            if (swipeDragging || swipeSettling) {
+                TouchTrace.frame("ROW_STACK_APPLY", "xTranslation="
+                        + TouchTrace.fmt(state.xTranslation)
+                        + " trans=" + TouchTrace.fmt(getTranslationX())
+                        + " dragging=" + swipeDragging
+                        + " settling=" + swipeSettling
+                        + " busy=" + motion.isBusy());
+            }
             if (group) {
+                boolean ownGroupTransition = motion.isGroupTransitionOwner(this);
                 // StackMotion owns geometry only for the group root. The
                 // independent press animation owns this scale.
                 setScaleX(groupPressScale);
@@ -1281,13 +2103,13 @@ interface MediaCards {
                 if (groupSurface instanceof NativeRowBackgroundPort) {
                     NativeRowBackgroundPort surface = (NativeRowBackgroundPort) groupSurface;
                     int backgroundHeight = state.height;
-                    if (motion.isGroupTransition() && groupBackgroundFromHeight >= 0
+                    if (ownGroupTransition && groupBackgroundFromHeight >= 0
                             && groupBackgroundToHeight >= 0) {
                         float progress = GroupMotionRolePort.groupElement()
                                 .getInterpolation(motion.fraction());
                         backgroundHeight = Math.round(groupBackgroundFromHeight
                                 + (groupBackgroundToHeight - groupBackgroundFromHeight) * progress);
-                    } else if (motion.isGroupTransition() && groupBackgroundFromHeight >= 0) {
+                    } else if (ownGroupTransition && groupBackgroundFromHeight >= 0) {
                         int target = childContainer.firstChildTargetHeight();
                         if (target > 0) {
                             groupBackgroundToHeight = target;
@@ -1302,7 +2124,7 @@ interface MediaCards {
                     }
                     surface.setNativeActualHeight(backgroundHeight);
                     MiGlassCardPort.updateHeight(surface, backgroundHeight);
-                    if (motion.isGroupTransition() && !Float.isNaN(groupBackgroundToTranslation)) {
+                    if (ownGroupTransition && !Float.isNaN(groupBackgroundToTranslation)) {
                         GroupMotionCurvePort.Curve translationCurve = GroupMotionRolePort.curve(
                                 motion.isTargetExpanded(), GroupMotionRolePort.Scope.TOP_LEVEL,
                                 GroupMotionCurvePort.Property.TRANSLATION_Y, 0, 0);
@@ -1311,6 +2133,40 @@ interface MediaCards {
                         float translationY = groupBackgroundFromTranslation
                                 + (groupBackgroundToTranslation - groupBackgroundFromTranslation) * progress;
                         applySuperTranslationY(surface.background, translationY);
+                    } else if (!expanded) {
+                        // A list refresh can cancel the collapse animation mid-way
+                        // (StackMotionPort.cancelImmediate). The height already
+                        // snaps to the collapsed target, but the glass background
+                        // translation is only written inside the transition branch.
+                        // Leaving that half-way value shifts the preview glass down
+                        // until another manual expand/collapse creates a fresh range.
+                        surface.background.setTranslationY(0f);
+                        applySuperTranslationY(surface.background, 0f);
+                    }
+                    if (ownGroupTransition) {
+                        // The group root glass cross-fades with the first
+                        // child's background: expansion 1 -> 0, collapse 0 -> 1.
+                        if (nativeState != null
+                                && Boolean.TRUE.equals(nativeState.isGlassMaterial())
+                                && !MiGlassCardPort.isActive(surface)) {
+                            MiGlassCardPort.apply(surface);
+                        }
+                        float progress = GroupMotionRolePort.groupElement()
+                                .getInterpolation(motion.fraction());
+                        float alpha = motion.isTargetExpanded() ? 1f - progress : progress;
+                        View groupBackground = surface.background;
+                        groupBackground.setVisibility(VISIBLE);
+                        groupBackground.setAlpha(clamp01(alpha));
+                    } else {
+                        // Settled states. Expanded groups have no shared
+                        // glass; collapsed groups show the full preview glass.
+                        View groupBackground = surface.background;
+                        if (expanded) {
+                            groupBackground.setVisibility(GONE);
+                        } else {
+                            groupBackground.setVisibility(VISIBLE);
+                            groupBackground.setAlpha(1f);
+                        }
                     }
                 }
             }
@@ -1320,6 +2176,212 @@ interface MediaCards {
                     MiGlassCardPort.updateHeight((NativeRowBackgroundPort) fullSurface, state.height);
                 }
             }
+            applyRowExpandState();
+        }
+
+        private void applyRowExpandState() {
+            setAlpha(clamp01(lastStackAlpha * rowExpandAlpha));
+            // Scale the card wrapper, not the row root: the row root's scale is
+            // owned by the long-press/group press animation.
+            View card = group ? groupSurface : fullSurface;
+            if (card != null) {
+                // Native scheduleUpdate maps expandScale through
+                // lerp(0.5, 1, expandScale) for the normal notification center.
+                float scale = PanelRowMotionPort.cardScale(rowExpandScale);
+                card.setScaleX(scale);
+                card.setScaleY(scale);
+            }
+            if (!ownsGestureTransform()) {
+                float xBase = getLayoutDirection() == LAYOUT_DIRECTION_RTL
+                        ? getWidth() / 4f : -getWidth() / 4f;
+                setTranslationX(lastStackX + xBase * (1f - rowExpandTransX));
+            }
+            // Native scheduleUpdate() appearance branch. The common smallTransY
+            // is faded out by T so that T=1 is exactly rowY; the index-dependent
+            // bigTransY is intentionally omitted (it changed spacing on stretch).
+            float half = getHeight() / 2f;
+            setTranslationY(PanelRowMotionPort.translationY(
+                    lastStackTranslationY, half, rowSmallTransY, rowExpandTransY));
+        }
+
+        /**
+         * V1 per-row native visible animation: expandAlpha/expandScale
+         * (showScaleAlphaEase) and expandTransX/expandTransY (showExpandEase)
+         * on appear; hideExpandEase on disappear. delayPer=index/10.
+         */
+        private void animateRowAppearance(boolean show, int index, Runnable onEnd) {
+            final int token = ++rowAppearanceToken;
+            cancelRowAppearanceAnimators();
+            final float target = show ? 1f : 0f;
+            final float startAlpha = rowExpandAlpha;
+            final float startScale = rowExpandScale;
+            final float startX = rowExpandTransX;
+            final float startY = rowExpandTransY;
+            boolean alphaNeeded = Math.abs(target - startAlpha) >= 0.001f
+                    || Math.abs(target - startScale) >= 0.001f;
+            boolean transNeeded = Math.abs(target - startX) >= 0.001f
+                    || Math.abs(target - startY) >= 0.001f;
+            if (!alphaNeeded && !transNeeded) {
+                rowExpandAlpha = target;
+                rowExpandScale = target;
+                rowExpandTransX = target;
+                rowExpandTransY = target;
+                applyRowExpandState();
+                if (onEnd != null) onEnd.run();
+                return;
+            }
+            final int[] remaining = {(alphaNeeded ? 1 : 0) + (transNeeded ? 1 : 0)};
+            final Runnable partDone = () -> {
+                if (token != rowAppearanceToken) return;
+                if (--remaining[0] == 0 && onEnd != null) onEnd.run();
+            };
+            if (alphaNeeded) {
+                MiuixSpringEase.Spring spring = show
+                        ? MiuixSpringEase.panelRowAppear(index,
+                                Math.abs(target - startAlpha), Math.abs(target - startScale))
+                        : MiuixSpringEase.panelRowHide(index,
+                                Math.abs(target - startAlpha), Math.abs(target - startScale));
+                final android.animation.ValueAnimator animator =
+                        android.animation.ValueAnimator.ofFloat(0f, 1f);
+                animator.setDuration(spring.durationMs());
+                animator.setInterpolator(spring);
+                animator.addUpdateListener(a -> {
+                    if (rowExpandAlphaAnimator != a) return;
+                    float f = (Float) a.getAnimatedValue();
+                    rowExpandAlpha = startAlpha + (target - startAlpha) * f;
+                    rowExpandScale = startScale + (target - startScale) * f;
+                    applyRowExpandState();
+                });
+                animator.addListener(new android.animation.AnimatorListenerAdapter() {
+                    @Override public void onAnimationEnd(android.animation.Animator a) {
+                        if (rowExpandAlphaAnimator != a) return;
+                        rowExpandAlphaAnimator = null;
+                        rowExpandAlpha = target;
+                        rowExpandScale = target;
+                        applyRowExpandState();
+                        partDone.run();
+                    }
+                });
+                rowExpandAlphaAnimator = animator;
+                animator.start();
+            }
+            if (transNeeded) {
+                // Native Folme animates the normalized properties
+                // expandTransX/expandTransY (minVisibleChange .004/.001),
+                // then scheduleUpdate maps them to pixel offsets. Keep the
+                // spring amplitudes normalized too; multiplying by row
+                // width/height would shorten the spring independently of the
+                // row's actual travel.
+                MiuixSpringEase.Spring spring = show
+                        ? MiuixSpringEase.panelRowTranslateAppear(index,
+                                Math.abs(target - startX),
+                                Math.abs(target - startY))
+                        : MiuixSpringEase.panelRowTranslateHide(index,
+                                Math.abs(target - startX),
+                                Math.abs(target - startY));
+                final android.animation.ValueAnimator animator =
+                        android.animation.ValueAnimator.ofFloat(0f, 1f);
+                animator.setDuration(spring.durationMs());
+                animator.setInterpolator(spring);
+                animator.addUpdateListener(a -> {
+                    if (rowExpandTranslateAnimator != a) return;
+                    float f = (Float) a.getAnimatedValue();
+                    rowExpandTransX = startX + (target - startX) * f;
+                    rowExpandTransY = startY + (target - startY) * f;
+                    applyRowExpandState();
+                });
+                animator.addListener(new android.animation.AnimatorListenerAdapter() {
+                    @Override public void onAnimationEnd(android.animation.Animator a) {
+                        if (rowExpandTranslateAnimator != a) return;
+                        rowExpandTranslateAnimator = null;
+                        rowExpandTransX = target;
+                        rowExpandTransY = target;
+                        applyRowExpandState();
+                        partDone.run();
+                    }
+                });
+                rowExpandTranslateAnimator = animator;
+                animator.start();
+            }
+        }
+
+        private void cancelRowAppearanceAnimators() {
+            if (rowExpandAlphaAnimator != null) {
+                android.animation.ValueAnimator animator = rowExpandAlphaAnimator;
+                rowExpandAlphaAnimator = null;
+                animator.cancel();
+            }
+            if (rowExpandTranslateAnimator != null) {
+                android.animation.ValueAnimator animator = rowExpandTranslateAnimator;
+                rowExpandTranslateAnimator = null;
+                animator.cancel();
+            }
+        }
+
+        /** Spring the common native changeExpand.smallTransY toward raw input. */
+        private void setRowSmallTarget(float target) {
+            if (Math.abs(target - rowSmallTargetY) < 0.01f) return;
+            rowSmallTargetY = target;
+            if (rowSmallAnimator != null) {
+                android.animation.ValueAnimator animator = rowSmallAnimator;
+                rowSmallAnimator = null;
+                animator.cancel();
+            }
+            final float start = rowSmallTransY;
+            float amplitude = Math.abs(target - start);
+            if (amplitude < 0.01f) {
+                rowSmallTransY = target;
+                applyRowExpandState();
+                return;
+            }
+            MiuixSpringEase.Spring spring =
+                    MiuixSpringEase.panelRowExpandExtra(amplitude);
+            final android.animation.ValueAnimator animator =
+                    android.animation.ValueAnimator.ofFloat(0f, 1f);
+            animator.setDuration(spring.durationMs());
+            animator.setInterpolator(spring);
+            animator.addUpdateListener(a -> {
+                if (rowSmallAnimator != a) return;
+                float f = (Float) a.getAnimatedValue();
+                rowSmallTransY = start + (target - start) * f;
+                applyRowExpandState();
+            });
+            animator.addListener(new android.animation.AnimatorListenerAdapter() {
+                @Override public void onAnimationEnd(android.animation.Animator a) {
+                    if (rowSmallAnimator != a) return;
+                    rowSmallAnimator = null;
+                    rowSmallTransY = target;
+                    applyRowExpandState();
+                }
+            });
+            rowSmallAnimator = animator;
+            animator.start();
+        }
+
+        private void resetRowAppearanceHidden() {
+            rowAppearanceToken++;
+            cancelRowAppearanceAnimators();
+            rowExpandAlpha = 0f;
+            rowExpandScale = 0f;
+            rowExpandTransX = 0f;
+            rowExpandTransY = 0f;
+            applyRowExpandState();
+        }
+
+        /**
+         * Only at full collapse. At the appearance threshold the native
+         * changeExpand smallTransY spring is still carrying its pre-pull
+         * negative value; resetting it there would lose the native top cluster.
+         */
+        private void resetRowSmallHidden() {
+            if (rowSmallAnimator != null) {
+                android.animation.ValueAnimator animator = rowSmallAnimator;
+                rowSmallAnimator = null;
+                animator.cancel();
+            }
+            rowSmallTransY = 0f;
+            rowSmallTargetY = 0f;
+            applyRowExpandState();
         }
 
         /** Targets for the top-level group's native header layer. */
@@ -1333,10 +2395,14 @@ interface MediaCards {
 
         private void applyGroupLayerState(ExpandableViewStatePort state) {
             if (nativeGroupHeader == null) return;
+            if (motion.isGroupTransition() && !motion.isGroupTransitionOwner(this)) {
+                applyNativeHeaderSettled();
+                return;
+            }
             nativeGroupHeader.setAlpha(clamp01(state.layerHeaderAlpha));
             nativeGroupHeader.setTranslationY(state.layerHeaderTranslationY);
             applySuperTranslationY(nativeGroupHeader, state.layerHeaderTranslationY);
-            if (motion.isGroupTransition()) {
+            if (motion.isGroupTransitionOwner(this)) {
                 nativeGroupHeader.setVisibility(VISIBLE);
             } else {
                 nativeGroupHeader.setVisibility(expanded || !hasCollapsedPreview()
@@ -1363,16 +2429,26 @@ interface MediaCards {
          * previews remain owned by NotificationContentViewPort's lifecycle.
          */
         private void applyContentLayerState(ExpandableViewStatePort state) {
-            content.applyGroupPreviewMotion(motion.fraction(), motion.isTargetExpanded());
+            if (!motion.isGroupTransition() || isGroupTransitionMember()) {
+                content.applyGroupPreviewMotion(motion.fraction(), motion.isTargetExpanded());
+            }
             if (!(fullSurface instanceof NativeRowBackgroundPort)) return;
             NativeRowBackgroundPort surface = (NativeRowBackgroundPort) fullSurface;
             surface.background.setScaleX(state.layerBackgroundScaleX);
             surface.background.setScaleY(state.layerBackgroundScaleY);
             applySuperScale(surface.background, state.layerBackgroundScaleX, state.layerBackgroundScaleY);
             surface.background.setAlpha(clamp01(state.layerBackgroundAlpha));
+            boolean oneShotFullContent = !group
+                    && getParent() instanceof NotificationChildrenContainerPort
+                    && motion.isGroupTransition() && isGroupTransitionMember();
+            // Native group layer states still carry content scale, but the
+            // visible content alpha is owned by the 210ms one-shot
+            // NotificationContentView cross-fade for every attached child.
             surface.content.setScaleX(state.layerContentScaleX);
             surface.content.setScaleY(state.layerContentScaleY);
-            surface.content.setAlpha(clamp01(state.layerContentAlpha));
+            if (!oneShotFullContent) {
+                surface.content.setAlpha(clamp01(state.layerContentAlpha));
+            }
         }
 
         /**
@@ -1391,15 +2467,26 @@ interface MediaCards {
             return Math.max(0f, Math.min(1f, value));
         }
 
+        /** A child row follows the group that owns the current transition, never another group. */
+        private boolean isGroupTransitionMember() {
+            if (motion.isGroupTransitionOwner(this)) return true;
+            android.view.ViewParent parent = getParent();
+            while (parent != null) {
+                if (motion.isGroupTransitionOwner(parent)) return true;
+                parent = parent.getParent();
+            }
+            return false;
+        }
+
         private boolean hasCollapsedPreview() {
-            return !expanded && nativeState != null && !children.isEmpty()
+            return !expanded && (nativeState != null || collectedGroup) && !children.isEmpty()
                     && childContainer.getMaxAllowedVisibleChildren() > 0;
         }
 
         /** Header is placed at its settled position; no transition values are applied. */
         private void applyNativeHeaderSettled() {
             if (!group || nativeGroupHeader == null) return;
-            if (motion.isGroupTransition()) {
+            if (motion.isGroupTransitionOwner(this)) {
                 nativeGroupHeader.setVisibility(VISIBLE);
                 return;
             }
@@ -1438,14 +2525,24 @@ interface MediaCards {
             content.select(view);
         }
     private void bindContent(DataStore.Item item) {
+        bindContent(item, false);
+    }
+
+    private void bindContent(DataStore.Item item, boolean preserveGroupTransition) {
         currentItem = item;
+        View contentBeforeRebind = fullContent;
         if (item == null || !showSummaryContent) {
                 content.resetSelection();
                 content.setVisibility(GONE);
                 return;
             }
             content.setVisibility(VISIBLE);
+            if (groupPreview && !group && collectedChild) {
+                showCollectedPreview(item);
+                return;
+            }
             if (groupPreview && !group) {
+                View previewBeforeRebind = compactPreview;
                 NativeRowStatePort.Preview preview = nativeState == null ? null : nativeState.preview();
                 Object nativeModel = nativeState == null ? null : nativeState.singleLineModel();
                 if (nativeModel != null) {
@@ -1463,7 +2560,9 @@ interface MediaCards {
                 }
                 if (nativeModel != null && compactPreviewNative && compactPreview != null
                         && compactPreviewModel == nativeModel) {
-                    nativeState.syncNativeBackground(compactPreview);
+                    if (!preserveGroupTransition || compactPreview != previewBeforeRebind) {
+                        nativeState.syncNativeBackground(compactPreview);
+                    }
                     compactPreview.setMinimumHeight(preview == null ? 0 : preview.height);
                     compactPreview.setOnClickListener(v -> onGroupPreviewClick(item));
                     showContent(compactPreview);
@@ -1502,7 +2601,8 @@ interface MediaCards {
                 && mediaSignatureSame) {
                 fullContent.setOnClickListener(v -> actions.open(item));
                 fullBoundItem = item;
-                showFullContent();
+                showFullContent(preserveGroupTransition
+                        && fullContent == contentBeforeRebind);
             return;
         }
         if (legacyFullContent) releaseLegacyMedia();
@@ -1514,11 +2614,14 @@ interface MediaCards {
                         + item.pkg);
                 fullContent = custom;
                 legacyFullContent = true;
-                showFullContent();
+                showFullContent(preserveGroupTransition
+                        && fullContent == contentBeforeRebind);
                 return;
             }
         }
-        if (mediaCards != null && mediaCards.useLegacyRow(item)) {
+        boolean legacyMediaBody = mediaCards != null && moduleMedia
+                && (mediaCards.style() != ConfigStore.MEDIA_STYLE_TEMPLATE || item.sbn == null);
+        if (legacyMediaBody) {
             try {
                 View legacy = null;
                 if (moduleMedia) {
@@ -1529,13 +2632,13 @@ interface MediaCards {
                         legacy = mediaCards.createMiuiMediaBody(item);
                     }
                 }
-                if (legacy == null) legacy = mediaCards.create(item);
                 if (legacy != null) {
                         Log.i(MergeShadeModule.TAG, "experimental legacy row selected pkg="
                                 + item.pkg + " bigPicture=" + (item.bigPicture != null));
                         fullContent = legacy;
                         legacyFullContent = true;
-                        showFullContent();
+                        showFullContent(preserveGroupTransition
+                                && fullContent == contentBeforeRebind);
                         return;
                     }
                 } catch (RuntimeException e) {
@@ -1566,7 +2669,8 @@ interface MediaCards {
                     nativeRow.setOnClickListener(v -> actions.open(item));
                     fullContent = nativeRow;
                     legacyFullContent = false;
-                    showFullContent();
+                    showFullContent(preserveGroupTransition
+                            && fullContent == contentBeforeRebind);
                     return;
                 }
             } catch (Throwable t) {
@@ -1576,7 +2680,8 @@ interface MediaCards {
             fallbackRow.bind(item, actions);
             fullContent = fallbackRow;
             legacyFullContent = false;
-        showFullContent();
+        showFullContent(preserveGroupTransition
+                && fullContent == contentBeforeRebind);
     }
 
     /** Mirrors MiuiBaseNotifUtil.isCustomViewNotification(Notification). */
@@ -1614,7 +2719,7 @@ interface MediaCards {
         if (wrapper == null || wrapper.miuiAction == null) return;
         if (!MiuiClassicTemplateFactory.hasFreeFormReply(item)) return;
         wrapper.miuiAction.setOnClickListener(v -> {
-            if (!group && item != null && !motion.isBusy()) {
+            if (!group && item != null) {
                 actions.reply(item, TreeRow.this);
             }
         });
@@ -1626,14 +2731,28 @@ interface MediaCards {
             if (button == null) return;
             button.setOnClickListener(v -> {
                 DataStore.Item item = currentItem;
-                if (!group && item != null && !motion.isBusy()) {
+                if (!group && item != null) {
                     actions.manage(item, TreeRow.this);
                 }
             });
         }
 
         private void showFullContent() {
+            showFullContent(false);
+        }
+
+        private void showFullContent(boolean preserveGroupTransition) {
             if (fullContent == null) return;
+            if (preserveGroupTransition) {
+                // StackMotionPort owns these layers until the group transition
+                // settles. Only refresh the existing content and click target;
+                // do not overwrite its animated alpha/visibility/selection.
+                View display = fullSurface instanceof NativeRowBackgroundPort
+                        ? fullSurface : fullContent;
+                display.setOnClickListener(v -> actions.open(currentItem));
+                fullContent.setOnClickListener(v -> actions.open(currentItem));
+                return;
+            }
             View display = fullContent;
             if (!group && nativeState != null && fullContent == nativeRow) {
                 if (fullSurfaceBase != fullContent) {
@@ -1676,9 +2795,10 @@ interface MediaCards {
                     }
                 } else if (legacyBackground != null) {
                     fullContent.setBackground(legacyBackground);
+                }
                 legacyBackground = null;
             }
-        } else if (!group && nativeState == null && legacyFullContent) {
+            else if (!group && nativeState == null && legacyFullContent) {
             if (fullSurfaceBase != fullContent) {
                 fullSurface = NativeRowStatePort.wrapWithFreshBackground(getContext(), fullContent);
                 fullSurfaceBase = fullSurface == null ? null : fullContent;
@@ -1702,6 +2822,30 @@ interface MediaCards {
         }
             display.setOnClickListener(v -> actions.open(currentItem));
             showContent(display);
+        }
+
+        /**
+         * Collected-group rows keep the group's normal child measure/transition
+         * but their closed preview is a blank module-owned card. No title, body,
+         * app icon or action is bound in this mode. An expanded row uses the
+         * regular full notification path above.
+         */
+        private void showCollectedPreview(DataStore.Item item) {
+            if (collectedPreview == null) {
+                CollectedNotificationPreview blank =
+                        new CollectedNotificationPreview(getContext(), dp(20));
+                NativeRowBackgroundPort wrapped =
+                        NativeRowStatePort.wrapWithFreshBackground(getContext(), blank);
+                if (wrapped != null) {
+                    MiGlassCardPort.apply(wrapped);
+                    collectedPreview = wrapped;
+                } else {
+                    blank.setBackgroundColor(0xff26323d);
+                    collectedPreview = blank;
+                }
+            }
+            collectedPreview.setOnClickListener(v -> onGroupPreviewClick(item));
+            showContent(collectedPreview);
         }
 
         private TextView fallbackCompactPreview() {

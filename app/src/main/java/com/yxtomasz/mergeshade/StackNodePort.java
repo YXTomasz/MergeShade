@@ -8,6 +8,7 @@ final class StackNodePort {
     final View view;
     final ExpandableViewStatePort state = new ExpandableViewStatePort();
     String kind;
+    boolean clearable;
     boolean isBundle() { return "bundle".equals(kind); }
     boolean isSection() { return "section".equals(kind); }
 

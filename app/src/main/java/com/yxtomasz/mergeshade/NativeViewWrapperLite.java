@@ -148,7 +148,8 @@ final class NativeViewWrapperLite implements TransformableViewLite {
     }
 
     /**
-     * 把 2025 media 模板的 NotificationRowIconView 改成 MIUI 普通通知 app_icon 的外观/位置：
+     * 把 2025 messaging/media 模板的 NotificationRowIconView 改成 MIUI 普通通知
+     * app_icon 的外观/位置：
      * 普通通知的 app_icon 来自 notification_template_part_app_icon（38dp 方形、无背景无圆角、
      * layout_gravity=START|CENTER_VERTICAL、marginStart=15dp，非 IM 时 setViewRoundCorner(0)）。
      * 2025 模板自带的是 48dp 圆形底+padding 的 NotificationRowIconView。
@@ -161,6 +162,17 @@ final class NativeViewWrapperLite implements TransformableViewLite {
             int marginId = res.getIdentifier("notification_app_icon_margin", "dimen", SYSTEMUI_PKG);
             int size = sizeId != 0 ? res.getDimensionPixelSize(sizeId) : dp(38);
             int margin = marginId != 0 ? res.getDimensionPixelSize(marginId) : dp(15);
+            // AOSP 折叠 messaging 模板的 headerless view row 在顶部预留 16dp 给
+            // NotificationRowIconView；文字块从这段内缩之后开始。FrameLayout 的
+            // CENTER_VERTICAL 会先按整行高度居中，再把 topMargin 直接作为下移量，
+            // 所以只保留内缩的一半，图标中心才会落在文字块中心。展开态图标位于
+            // NotificationHeaderView，不使用这个 FrameLayout 分支。
+            int messagingTopInset = 0;
+            if (messagingTemplate) {
+                int insetId = res.getIdentifier("notification_2025_margin", "dimen", "android");
+                messagingTopInset = insetId != 0
+                        ? res.getDimensionPixelSize(insetId) : dp(16);
+            }
             appIcon.setBackground(null);
             appIcon.setPadding(0, 0, 0, 0);
             setViewRoundCorner(0f, appIcon);
@@ -174,7 +186,7 @@ final class NativeViewWrapperLite implements TransformableViewLite {
                     flp.gravity = android.view.Gravity.START | android.view.Gravity.CENTER_VERTICAL;
                     flp.leftMargin = margin;
                     flp.rightMargin = 0;
-                    flp.topMargin = 0;
+                    flp.topMargin = messagingTopInset / 2;
                     flp.bottomMargin = 0;
                 } else if (lp instanceof ViewGroup.MarginLayoutParams) {
                     ViewGroup.MarginLayoutParams mlp = (ViewGroup.MarginLayoutParams) lp;
@@ -230,7 +242,7 @@ final class NativeViewWrapperLite implements TransformableViewLite {
                 ? display : item.sbn.getNotification());
         if (w != null) {
             w.fillMissingAppIcon(item);
-            if (w.mediaTemplate) w.forcePlatformAppIcon(item);
+            if (w.messagingTemplate || w.mediaTemplate) w.forcePlatformAppIcon(item);
         }
         return w;
     }
@@ -653,6 +665,8 @@ final class NativeViewWrapperLite implements TransformableViewLite {
             if (mediaTemplate) {
                 // NotificationMediaTemplateViewWrapper.onContentUpdated：mActions = 0x102041c
                 msgMediaActions = view.findViewById(0x102041c);
+            }
+            if (messagingTemplate || mediaTemplate) {
                 // app 图标外观不用 2025 模板那套（NotificationRowIconView 自带圆形底+padding+48dp），
                 // 改成 MIUI 普通通知 app_icon 那套：38dp、无背景无圆角、start margin 15dp、
                 // START|CENTER_VERTICAL 垂直居中（notification_template_part_app_icon）。

@@ -54,13 +54,11 @@ final class BounceScrollView extends ScrollView {
     private float miuixSpringStartPos;
 
     private int activePointerId = -1;
-    /** 通知列表模式：BounceScrollView 自己是唯一的纵向拖动 owner（不再由 TreeRow 合成 DOWN 转交）。 */
-    private boolean nsslVerticalOwner;
+    /** 通知列表模式：纵向门槛来自 NSSL TouchPort，本类只执行滚动/越界与动画。 */
+    private boolean nsslTouchRouting;
+    private NotificationStackTouchRouter nsslTouchRouter;
     /** 管理态/模态开启期间禁止新的纵向拦截（长按手未松时，旧 TouchTarget 仍会经过本层）。 */
     private java.util.function.BooleanSupplier nsslVerticalBlocked;
-    private float verticalSlop;
-    private float verticalOwnerDownX;
-    private float verticalOwnerDownY;
     private float lastY;          // 上一帧的 raw Y
     private boolean overTop;      // 正在顶部下拉越界（translationY > 0）
     private boolean overBottom;   // 正在底部上拉越界（translationY < 0）
@@ -278,7 +276,6 @@ final class BounceScrollView extends ScrollView {
 
     BounceScrollView(Context context) {
         super(context);
-        verticalSlop = ViewConfiguration.get(context).getScaledPagingTouchSlop();
         float density = context.getResources().getDisplayMetrics().density;
         maxOver = MAX_OVER_DP * density;
         setOverScrollMode(OVER_SCROLL_NEVER);
@@ -286,9 +283,10 @@ final class BounceScrollView extends ScrollView {
         setClipToPadding(false);
     }
 
-    /** 只有通知列表启用：在 onInterceptTouchEvent 直接接管纵向拖动（NSSL 单一纵向 owner）。 */
-    void setNsslVerticalOwner(boolean enabled) {
-        nsslVerticalOwner = enabled;
+    /** 只有通知列表启用：由 NSSL port 决定纵向 owner，本类不再自行过 slop 抢手势。 */
+    void setNsslTouchRouter(NotificationStackTouchRouter router) {
+        nsslTouchRouter = router;
+        nsslTouchRouting = router != null;
     }
 
     void setNsslVerticalBlocked(java.util.function.BooleanSupplier blocked) {
@@ -381,6 +379,11 @@ final class BounceScrollView extends ScrollView {
         return getScrollY() >= scrollRangeCompat();
     }
 
+    /** Panel-layer handoff requires the stack to have already been at its bottom on DOWN. */
+    boolean isAtBottomForHandoff() {
+        return getScrollY() >= scrollRangeCompat();
+    }
+
     private void cancelAnim() {
         animRunning = false;
         usingFolme = false;
@@ -417,7 +420,7 @@ final class BounceScrollView extends ScrollView {
 
     @Override
     public boolean onInterceptTouchEvent(MotionEvent ev) {
-        if (nsslVerticalOwner && nsslVerticalBlocked != null
+        if (nsslTouchRouting && nsslVerticalBlocked != null
                 && nsslVerticalBlocked.getAsBoolean()) {
             // 长按进入同窗口 ManageLayer 时，原 TouchTarget 还没有清掉；如果这里继续按
             // 纵向拖动接管，余下的 MOVE 会把底下列表滚动。管理态由 TreeRow 的
@@ -426,39 +429,49 @@ final class BounceScrollView extends ScrollView {
         }
         int action = ev.getActionMasked();
         if (action == MotionEvent.ACTION_DOWN) {
+            // Native reads !mScroller.isFinished() before cancelling the animation.
+            boolean wasFlinging = ownFling || flingOverscrolling;
             if (disallowParentIntercept && getParent() != null) {
                 getParent().requestDisallowInterceptTouchEvent(true);
             }
             cancelAnim();
             resetOver();
+            if (nsslTouchRouting && nsslTouchRouter != null) {
+                nsslTouchRouter.onDownWasScrolling(wasFlinging);
+            }
             activePointerId = ev.getPointerId(0);
             lastY = ev.getRawY();
-            verticalOwnerDownX = ev.getRawX();
-            verticalOwnerDownY = ev.getRawY();
             releaseVt();
             vt = VelocityTracker.obtain();
             vt.addMovement(ev);
         } else if (action == MotionEvent.ACTION_MOVE && vt != null) {
             vt.addMovement(ev);
         }
-        boolean intercepted = super.onInterceptTouchEvent(ev);
-        if (!intercepted && nsslVerticalOwner && action == MotionEvent.ACTION_MOVE
-                && activePointerId != -1
-                && ev.findPointerIndex(activePointerId) >= 0) {
-            float dx = ev.getRawX() - verticalOwnerDownX;
-            float dy = ev.getRawY() - verticalOwnerDownY;
-            if (Math.abs(dy) > verticalSlop && Math.abs(dy) >= Math.abs(dx)) {
-                // NSSL 的纵向 owner：不再等 TreeRow 判定后合成 DOWN 转交；同一段原始
-                // MotionEvent 从本层开始处理。起点对齐当前点，避免把 slop 量堆成首帧位移。
+
+        if (nsslTouchRouting) {
+            // Keep ScrollView's own DOWN/UP bookkeeping alive, but never let its
+            // built-in slop test become a second vertical owner. The NSSL port
+            // decides mIsBeingDragged; this class only executes the scroll.
+            if (action == MotionEvent.ACTION_DOWN || action == MotionEvent.ACTION_UP
+                    || action == MotionEvent.ACTION_CANCEL) {
+                super.onInterceptTouchEvent(ev);
+            }
+            boolean intercepted = nsslTouchRouter != null
+                    && nsslTouchRouter.onInterceptTouchEventScroll(ev);
+            if (intercepted && action == MotionEvent.ACTION_MOVE) {
                 lastY = ev.getRawY();
                 if (getParent() != null) {
                     getParent().requestDisallowInterceptTouchEvent(true);
                 }
-                intercepted = true;
             }
+            TouchTrace.ev("BSV_INTERCEPT", TouchTrace.motion(ev) + " result=" + intercepted
+                    + " nsslTouchRouting=true");
+            return intercepted;
         }
+
+        boolean intercepted = super.onInterceptTouchEvent(ev);
         TouchTrace.ev("BSV_INTERCEPT", TouchTrace.motion(ev) + " result=" + intercepted
-                + " nsslVerticalOwner=" + nsslVerticalOwner);
+                + " nsslTouchRouting=false");
         return intercepted;
     }
 
@@ -613,6 +626,20 @@ final class BounceScrollView extends ScrollView {
     public boolean onTouchEvent(MotionEvent ev) {
         int action = ev.getActionMasked();
         TouchTrace.ev("BSV_TOUCH", TouchTrace.motion(ev));
+        if (nsslTouchRouter != null) {
+            if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
+                nsslTouchRouter.endScrollGesture();
+            } else if (action == MotionEvent.ACTION_MOVE && !nsslTouchRouter.isBeingDragged()) {
+                // A gap / non-clickable point does not give a child target to the ScrollView;
+                // after its own DOWN was accepted, ViewGroup marks following events intercepted
+                // without calling onInterceptTouchEvent again. Feed those MOVEs through the same
+                // NSSL gate here so the gap is not a dead strip, and only then start scrolling.
+                if (!nsslTouchRouter.onInterceptTouchEventScroll(ev)) return true;
+                lastY = ev.getRawY();
+                if (getParent() != null) getParent().requestDisallowInterceptTouchEvent(true);
+                TouchTrace.ev("BSV_TOUCH_SCROLL_START", TouchTrace.motion(ev));
+            }
+        }
         switch (action) {
             case MotionEvent.ACTION_DOWN: {
                 if (disallowParentIntercept && getParent() != null) {
@@ -627,6 +654,7 @@ final class BounceScrollView extends ScrollView {
                 releaseVt();
                 vt = VelocityTracker.obtain();
                 vt.addMovement(ev);
+                if (nsslTouchRouter != null) nsslTouchRouter.onScrollTouchDown(ev);
                 return super.onTouchEvent(ev);
             }
             case MotionEvent.ACTION_POINTER_DOWN: {

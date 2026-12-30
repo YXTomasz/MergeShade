@@ -1,12 +1,21 @@
 package com.yxtomasz.mergeshade;
 
 import android.content.Context;
+import android.graphics.Outline;
+import android.graphics.Typeface;
+import android.graphics.drawable.GradientDrawable;
+import android.util.TypedValue;
+import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
+import android.view.ViewOutlineProvider;
+import android.widget.FrameLayout;
+import android.widget.TextView;
 import java.util.ArrayList;
 import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.function.Supplier;
 
 /**
  * Group-owned header and child states. Stable geometry follows the native container
@@ -15,6 +24,10 @@ import java.util.Map;
 final class NotificationChildrenContainerPort extends ViewGroup {
     private View header;
     private View groupAppIcon;
+    private FrameLayout groupNumberFrame;
+    private TextView groupNumber;
+    private final List<View> dividers = new ArrayList<>();
+    private Supplier<View> dividerFactory;
     private int collapsedHeightForIcon;
     private float expandedFirstChildY;
     private final StackMotionPort motion;
@@ -32,6 +45,9 @@ final class NotificationChildrenContainerPort extends ViewGroup {
     private boolean parentHideSensitive;
     private boolean parentInShelf;
     private float parentZTranslation;
+    private int measuredDividerHeight;
+    private float dividerAlpha = 1f;
+    private boolean showDividersWhenExpanded;
 
     NotificationChildrenContainerPort(Context context, View header, StackMotionPort motion) {
         super(context);
@@ -53,12 +69,77 @@ final class NotificationChildrenContainerPort extends ViewGroup {
 
     /** Module-owned copy of the collapsed-group app icon (native injector mAppIcon). */
     void setGroupAppIcon(View icon) {
-        if (groupAppIcon == icon) return;
-        if (groupAppIcon != null && groupAppIcon.getParent() == this) removeView(groupAppIcon);
-        groupAppIcon = icon;
-        if (icon != null) addView(icon, new LayoutParams(
-                LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT));
+        if (groupAppIcon != icon) {
+            if (groupAppIcon != null && groupAppIcon.getParent() == this) removeView(groupAppIcon);
+            groupAppIcon = icon;
+            if (icon != null) addView(icon, new LayoutParams(
+                    LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT));
+        }
+        updateGroupNumberBadge();
         requestLayout();
+    }
+
+    boolean hasGroupAppIcon() {
+        return groupAppIcon != null;
+    }
+
+    /**
+     * Native NotificationChildrenContainerInjectorImpl.mGroupNumberFl: a 34dp
+     * locator frame over the app icon's top-right, containing an 18dp count
+     * circle. It is drawn only for collapsed groups with more than one child.
+     */
+    private void updateGroupNumberBadge() {
+        int count = attachedChildren.size();
+        if (groupAppIcon == null || count <= 1) {
+            if (groupNumberFrame != null) {
+                groupNumberFrame.setAlpha(0f);
+                groupNumberFrame.setVisibility(INVISIBLE);
+            }
+            return;
+        }
+        if (groupNumberFrame == null) createGroupNumberBadge();
+        groupNumber.setText(String.valueOf(count));
+        if (groupNumberFrame.getParent() != this) addView(groupNumberFrame);
+        applyGroupAppIconMotion();
+    }
+
+    private void createGroupNumberBadge() {
+        Context iconContext = groupAppIcon.getContext();
+        int frameSize = ListMetrics.groupNumberFrameSize(iconContext);
+        int badgeSize = ListMetrics.groupNumberSize(iconContext);
+        FrameLayout frame = new FrameLayout(iconContext);
+        frame.setClipChildren(false);
+        frame.setClipToPadding(false);
+
+        TextView number = new TextView(iconContext);
+        number.setTextColor(ListMetrics.groupNumberTextColor(iconContext));
+        number.setTextSize(TypedValue.COMPLEX_UNIT_PX,
+                ListMetrics.groupNumberTextSize(iconContext));
+        number.setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD));
+        number.setGravity(Gravity.CENTER);
+        number.setPadding(0, ListMetrics.groupNumberTextPaddingTop(iconContext), 0, 0);
+        GradientDrawable bg = new GradientDrawable();
+        bg.setShape(GradientDrawable.OVAL);
+        bg.setColor(ListMetrics.groupNumberBgColor(iconContext));
+        number.setBackground(bg);
+        number.setOutlineProvider(new ViewOutlineProvider() {
+            @Override
+            public void getOutline(View view, Outline outline) {
+                outline.setOval(0, 0, view.getWidth(), view.getHeight());
+            }
+        });
+        // Preserve the previous badge's approved circular elevation shadow.
+        number.setElevation(2.5f * iconContext.getResources().getDisplayMetrics().density);
+        frame.addView(number, new FrameLayout.LayoutParams(badgeSize, badgeSize, Gravity.CENTER));
+
+        groupNumberFrame = frame;
+        groupNumber = number;
+        addView(frame, new LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT));
+        requestLayout();
+    }
+
+    void setDividerFactory(Supplier<View> factory) {
+        dividerFactory = factory;
     }
 
     void setGroupType(boolean bundle, boolean bundledGroup) {
@@ -80,29 +161,46 @@ final class NotificationChildrenContainerPort extends ViewGroup {
     }
 
     int getMaxAllowedVisibleChildren() {
-        if (nativeLayout != null && nativeLayout.visibleLimit >= 0) {
-            // Header-only branch of getIntrinsicHeightAosp for minimized groups.
-            if (!childrenExpanded && nativeLayout.lowPriority) return 0;
-            return nativeLayout.visibleLimit;
-        }
-        if (bundle) return childrenExpanded ? 50 : 0;
-        if (childrenExpanded) return 10;
-        return bundledGroup ? 5 : 3;
+        return GroupLimitPort.allowed(nativeLayout == null ? -1 : nativeLayout.visibleLimit,
+                bundle, childrenExpanded, bundledGroup);
     }
 
     void setAttachedChildren(List<View> next) {
         if (groupAppIcon != null && groupAppIcon.getParent() == this) removeView(groupAppIcon);
-        for (View child : new ArrayList<>(attachedChildren)) {
-            if (!next.contains(child)) {
-                removeView(child);
-                states.remove(child);
+        if (groupNumberFrame != null && groupNumberFrame.getParent() == this) {
+            removeView(groupNumberFrame);
+        }
+        List<View> current = new ArrayList<>(attachedChildren);
+        boolean membershipChanged = current.size() != next.size() || !next.containsAll(current);
+        if (membershipChanged) {
+            // Native removeNotification(): detach the divider at the removed
+            // child's index, fade it in the container overlay, then drop it.
+            for (int i = current.size() - 1; i >= 0; i--) {
+                if (!next.contains(current.get(i)) && i < dividers.size()) {
+                    animateRemovedDivider(i);
+                }
+            }
+            for (View divider : new ArrayList<>(dividers)) {
+                if (divider.getParent() == this) removeView(divider);
+            }
+            dividers.clear();
+        }
+        boolean[] keep = ChildOrderPort.keepInPlace(current, next);
+        for (int i = 0; i < current.size(); i++) {
+            View child = current.get(i);
+            boolean desired = next.contains(child);
+            if (!desired) states.remove(child);
+            if (!desired || !keep[i]) {
+                if (child.getParent() == this) removeView(child);
             }
         }
         for (int i = 0; i < next.size(); i++) {
             View child = next.get(i);
             int targetIndex = i + 1; // header is the separate first child
             if (child.getParent() == null || indexOfChild(child) != targetIndex) {
-                if (child.getParent() == this) removeView(child);
+                if (child.getParent() instanceof ViewGroup) {
+                    ((ViewGroup) child.getParent()).removeView(child);
+                }
                 addView(child, targetIndex, new LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT));
             }
             if (!states.containsKey(child)) states.put(child, new ExpandableViewStatePort());
@@ -110,7 +208,57 @@ final class NotificationChildrenContainerPort extends ViewGroup {
         attachedChildren.clear();
         attachedChildren.addAll(next);
         if (groupAppIcon != null) addView(groupAppIcon);
+        updateGroupNumberBadge();
+        ensureDividers(next.size());
         requestLayout();
+    }
+
+    private void animateRemovedDivider(int index) {
+        if (index < 0 || index >= dividers.size()) return;
+        View divider = dividers.remove(index);
+        if (divider.getParent() == this) removeView(divider);
+        android.view.ViewGroupOverlay overlay = getOverlay();
+        if (overlay == null) return;
+        try {
+            overlay.add(divider);
+        } catch (RuntimeException e) {
+            return;
+        }
+        android.animation.TimeInterpolator interpolator;
+        try {
+            Class<?> interpolators = Class.forName(
+                    "com.android.app.animation.Interpolators", false,
+                    divider.getContext().getClassLoader());
+            interpolator = (android.animation.TimeInterpolator)
+                    interpolators.getField("ALPHA_OUT").get(null);
+        } catch (ReflectiveOperationException | RuntimeException e) {
+            interpolator = new android.view.animation.DecelerateInterpolator();
+        }
+        divider.animate().cancel();
+        divider.animate()
+                .alpha(0f)
+                .setDuration(210L)
+                .setInterpolator(interpolator)
+                .setStartDelay(0L)
+                .withEndAction(() -> overlay.remove(divider))
+                .start();
+    }
+
+    private void ensureDividers(int count) {
+        while (dividers.size() > count) {
+            View divider = dividers.remove(dividers.size() - 1);
+            if (divider.getParent() == this) removeView(divider);
+        }
+        while (dividers.size() < count) {
+            View divider = dividerFactory == null ? null : dividerFactory.get();
+            if (divider == null) break;
+            divider.setVisibility(INVISIBLE);
+            divider.setAlpha(0f);
+            dividers.add(divider);
+            addView(divider, new LayoutParams(LayoutParams.MATCH_PARENT,
+                    measuredDividerHeight > 0 ? measuredDividerHeight
+                            : LayoutParams.WRAP_CONTENT));
+        }
     }
 
     int updateNotGoneIndices(int nextIndex) {
@@ -180,6 +328,9 @@ final class NotificationChildrenContainerPort extends ViewGroup {
         int divider = layout == null
                 ? (bundle ? ListMetrics.bundleChildDivider(getContext()) : ListMetrics.paddingBetweenElements(getContext()))
                 : layout.dividerHeight;
+        measuredDividerHeight = Math.max(0, divider);
+        dividerAlpha = layout == null ? 1f : layout.dividerAlpha;
+        showDividersWhenExpanded = layout != null && layout.showDividersWhenExpanded;
         int collapsedMargin = layout == null
                 ? (bundle ? 0 : ListMetrics.groupCollapsedHeaderMargin(getContext())) : layout.collapsedHeaderMargin;
         int expandedMargin = layout == null
@@ -260,7 +411,9 @@ final class NotificationChildrenContainerPort extends ViewGroup {
             y += state.height;
             if (i < limit) heightAccumulator += state.height;
         }
-        if (miui && !childrenExpanded && motion.isGroupTransition()
+        int dividerSpec = MeasureSpec.makeMeasureSpec(measuredDividerHeight, MeasureSpec.EXACTLY);
+        for (View dividerView : dividers) dividerView.measure(childWidth, dividerSpec);
+        if (miui && !childrenExpanded && inOwnerGroupTransition()
                 && attachedChildren.size() > 3) {
             // Native updateState() collapsed MIUI branch:
             //   if (index >= 3 && isGroupExpansionChanging())
@@ -289,9 +442,18 @@ final class NotificationChildrenContainerPort extends ViewGroup {
         }
         if (!childrenExpanded) collapsedHeightForIcon = intrinsicHeight;
         if (groupAppIcon != null) {
-            int iconSize = ListMetrics.groupAppIconSize(getContext());
+            // The overlay lives in the plugin window, whose density differs from
+            // SystemUI's. The copied ImageView keeps the native mAppIcon context, so
+            // resolve the same dp resources in the same density as the native icon.
+            int iconSize = ListMetrics.groupAppIconSize(groupAppIcon.getContext());
             groupAppIcon.measure(MeasureSpec.makeMeasureSpec(iconSize, MeasureSpec.EXACTLY),
                     MeasureSpec.makeMeasureSpec(iconSize, MeasureSpec.EXACTLY));
+        }
+        if (groupNumberFrame != null && groupAppIcon != null) {
+            Context iconContext = groupAppIcon.getContext();
+            int frameSize = ListMetrics.groupNumberFrameSize(iconContext);
+            groupNumberFrame.measure(MeasureSpec.makeMeasureSpec(frameSize, MeasureSpec.EXACTLY),
+                    MeasureSpec.makeMeasureSpec(frameSize, MeasureSpec.EXACTLY));
         }
         setMeasuredDimension(resolveSize(width, widthSpec), resolveSize(intrinsicHeight, heightSpec));
         actualHeight = getMeasuredHeight();
@@ -306,11 +468,20 @@ final class NotificationChildrenContainerPort extends ViewGroup {
 
     private void layoutGroupAppIcon(int width) {
         if (groupAppIcon == null) return;
-        int size = ListMetrics.groupAppIconSize(getContext());
+        Context iconContext = groupAppIcon.getContext();
+        int size = ListMetrics.groupAppIconSize(iconContext);
         int collapsedHeight = collapsedHeightForIcon > 0 ? collapsedHeightForIcon : intrinsicHeight;
-        int left = Math.min(ListMetrics.groupAppIconMargin(getContext()), Math.max(0, width - size));
+        int left = Math.min(ListMetrics.groupAppIconMargin(iconContext), Math.max(0, width - size));
         int top = Math.max(0, (collapsedHeight - size) / 2);
         groupAppIcon.layout(left, top, left + size, top + size);
+        if (groupNumberFrame != null) {
+            int frameSize = ListMetrics.groupNumberFrameSize(iconContext);
+            int frameLeft = groupAppIcon.getRight()
+                    - ListMetrics.groupNumberMarginEnd(iconContext) - frameSize;
+            int frameTop = groupAppIcon.getTop() + ListMetrics.groupNumberMarginTop(iconContext);
+            groupNumberFrame.layout(frameLeft, frameTop,
+                    frameLeft + frameSize, frameTop + frameSize);
+        }
         applyGroupAppIconMotion();
     }
 
@@ -319,7 +490,8 @@ final class NotificationChildrenContainerPort extends ViewGroup {
         float expandedY = expandedFirstChildY > 0f ? expandedFirstChildY : firstChildTargetY();
         float alpha;
         float y;
-        if (!motion.isGroupTransition()) {
+        boolean ownTransition = inOwnerGroupTransition();
+        if (!ownTransition) {
             alpha = childrenExpanded ? 0f : 1f;
             y = childrenExpanded ? expandedY : 0f;
         } else {
@@ -342,7 +514,15 @@ final class NotificationChildrenContainerPort extends ViewGroup {
         }
         groupAppIcon.setAlpha(Math.max(0f, Math.min(1f, alpha)));
         groupAppIcon.setTranslationY(y);
-        groupAppIcon.setVisibility(alpha <= 0f && !motion.isGroupTransition() ? INVISIBLE : VISIBLE);
+        groupAppIcon.setVisibility(alpha <= 0f && !ownTransition ? INVISIBLE : VISIBLE);
+        if (groupNumberFrame != null) {
+            float badgeAlpha = attachedChildren.size() > 1
+                    ? Math.max(0f, Math.min(1f, alpha)) : 0f;
+            groupNumberFrame.setAlpha(badgeAlpha);
+            groupNumberFrame.setTranslationY(y);
+            groupNumberFrame.setVisibility(badgeAlpha <= 0f && !ownTransition
+                    ? INVISIBLE : VISIBLE);
+        }
     }
 
     /**
@@ -359,13 +539,21 @@ final class NotificationChildrenContainerPort extends ViewGroup {
         for (int i = 0; i < attachedViewIndexes.length; i++) {
             attachedViewIndexes[i] = indexOfChild(attachedChildren.get(i));
         }
-        int overlayIndex = groupAppIcon == null ? -1 : indexOfChild(groupAppIcon);
-        if (overlayIndex >= 0) {
-            return ChildDrawingOrderPort.orderWithOverlay(childCount, headerIndex,
-                    overlayIndex, attachedViewIndexes, drawingPosition);
+        int[] overlayIndexes;
+        if (groupAppIcon == null) {
+            overlayIndexes = new int[0];
+        } else if (groupNumberFrame == null) {
+            overlayIndexes = new int[]{ indexOfChild(groupAppIcon) };
+        } else {
+            overlayIndexes = new int[]{
+                    indexOfChild(groupAppIcon), indexOfChild(groupNumberFrame) };
         }
-        return ChildDrawingOrderPort.order(childCount, headerIndex,
-                attachedViewIndexes, drawingPosition);
+        int[] extraIndexes = new int[dividers.size()];
+        for (int i = 0; i < extraIndexes.length; i++) {
+            extraIndexes[i] = indexOfChild(dividers.get(i));
+        }
+        return ChildDrawingOrderPort.orderAll(childCount, headerIndex, overlayIndexes,
+                attachedViewIndexes, extraIndexes)[drawingPosition];
     }
 
     /** Final geometry: visible limit, actual height and child bottom clipping. */
@@ -376,23 +564,69 @@ final class NotificationChildrenContainerPort extends ViewGroup {
         }
         applyGroupAppIconMotion();
         int visibleBottom = Math.max(0, actualHeight - clipBottomAmount);
+        boolean ownTransition = inOwnerGroupTransition();
+        // Native TransformState/ViewClippingUtil.setClippingDeactivated walks
+        // up from the transforming child content and turns off clipChildren on
+        // every parent up to (not including) the group root row. Without this
+        // the container still cuts the first child's full card while it fades
+        // above the shrinking single-line row.
+        boolean shouldClipChildren = !ownTransition;
+        if (getClipChildren() != shouldClipChildren) {
+            setClipChildren(shouldClipChildren);
+        }
         for (View child : attachedChildren) {
             ExpandableViewStatePort target = states.get(child);
             target.location = parentLocation;
             target.hideSensitive = parentHideSensitive;
             target.inShelf = parentInShelf;
             target.zTranslation = childrenExpanded ? parentZTranslation : 0f;
-            ExpandableViewStatePort state = motion.resolveChild(child, target,
-                    attachedChildren.indexOf(child), attachedChildren.size());
-            boolean outsideVisibleBounds = state.yTranslation >= visibleBottom;
+            ExpandableViewStatePort state = motion.isGroupTransition() && !ownTransition
+                    ? target.copy()
+                    : motion.resolveChild(child, target,
+                            attachedChildren.indexOf(child), attachedChildren.size());
+            // Native child-in-group rows drop mClipToActualHeight while the
+            // owning group transforms their content; clipping them to the
+            // shrinking display height cuts the first child's full card.
+            state.clipToActualHeight = GroupClipPort.clipsToActualHeight(ownTransition);
             // Viewport/actual geometry hides immediately. The group visible-limit
             // fade stays on its linear alpha track until the transition ends.
-            state.hidden = outsideVisibleBounds
-                    || (!motion.isGroupTransition() && target.excludedByLimit);
+            state.hidden = GroupClipPort.hidden(Math.round(state.yTranslation),
+                    visibleBottom, target.excludedByLimit, ownTransition);
             if (state.hidden) state.alpha = 0f;
-            state.clipBottomAmount = state.hidden ? 0 : Math.max(0, Math.min(state.height,
-                    Math.round(state.yTranslation + state.height - visibleBottom)));
+            state.clipBottomAmount = GroupClipPort.clipBottom(Math.round(state.yTranslation),
+                    state.height, visibleBottom, state.hidden, ownTransition);
             motion.layoutAndApply(child, state, getWidth(), target.height);
+            // Native updateChildrenClipping() keeps the row in layout but marks
+            // it INVISIBLE when it is hidden and the group is not fading through
+            // an expansion/collapse window. Animation-owned children must stay
+            // VISIBLE so alpha/translation can finish their native track.
+            child.setVisibility(state.hidden && !ownTransition ? INVISIBLE : VISIBLE);
+            int index = attachedChildren.indexOf(child);
+            if (index >= 0 && index < dividers.size()) {
+                View divider = dividers.get(index);
+                divider.layout(0, 0, getWidth(), measuredDividerHeight);
+                divider.setTranslationY(state.yTranslation - measuredDividerHeight);
+                // Native ViewState gates divider alpha with
+                // mShowDividersWhenExpanded (MIUI group expansion has it off).
+                float alpha = childrenExpanded && showDividersWhenExpanded
+                        && state.alpha != 0f ? dividerAlpha : 0f;
+                divider.setAlpha(alpha);
+                divider.setVisibility(alpha > 0f ? VISIBLE : INVISIBLE);
+            }
         }
+    }
+
+    /**
+     * Native groups wrap this container in their background port before
+     * putting it into TreeRow. Walk up to the TreeRow owner instead of
+     * comparing only the immediate parent.
+     */
+    private boolean inOwnerGroupTransition() {
+        android.view.ViewParent parent = getParent();
+        while (parent != null) {
+            if (motion.isGroupTransitionOwner(parent)) return true;
+            parent = parent.getParent();
+        }
+        return false;
     }
 }

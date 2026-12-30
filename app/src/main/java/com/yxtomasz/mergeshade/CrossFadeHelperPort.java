@@ -16,6 +16,16 @@ final class CrossFadeHelperPort {
     private CrossFadeHelperPort() {
     }
 
+    /** Device Interpolators.ALPHA_IN, reused by the classic wrapper one-shot fades. */
+    static PathInterpolator alphaIn() {
+        return ALPHA_IN;
+    }
+
+    /** Device Interpolators.ALPHA_OUT, reused by the classic wrapper one-shot fades. */
+    static PathInterpolator alphaOut() {
+        return ALPHA_OUT;
+    }
+
     static void fadeIn(View view, float fadeInAmount, boolean remap) {
         view.animate().cancel();
         if (view.getVisibility() == View.INVISIBLE) view.setVisibility(View.VISIBLE);

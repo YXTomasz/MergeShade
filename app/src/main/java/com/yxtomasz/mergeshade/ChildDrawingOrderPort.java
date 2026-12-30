@@ -5,34 +5,55 @@ final class ChildDrawingOrderPort {
     private ChildDrawingOrderPort() { }
 
     /**
-     * Draw children from bottom to top (reverse attached order), then the
-     * header. Every attached child index must appear exactly once.
+     * Full index permutation with native dividers treated as lower layers.
+     * Extras draw first, then attached children bottom-to-top, then the header
+     * and the collapsed-group overlays (app icon, then group number badge).
      */
-    static int order(int childCount, int headerIndex, int[] attachedViewIndexes,
-                     int drawingPosition) {
-        if (headerIndex >= 0 && drawingPosition == childCount - 1) return headerIndex;
-        int fromBottom = attachedViewIndexes.length - 1 - drawingPosition;
-        if (fromBottom >= 0 && fromBottom < attachedViewIndexes.length) {
-            return attachedViewIndexes[fromBottom];
-        }
-        return drawingPosition;
+    static int[] orderAll(int childCount, int headerIndex, int overlayIndex,
+                          int[] attachedViewIndexes, int[] extraIndexes) {
+        return orderAll(childCount, headerIndex,
+                overlayIndex < 0 ? new int[0] : new int[]{overlayIndex},
+                attachedViewIndexes, extraIndexes);
     }
 
-    /**
-     * Same reversed child order with one extra overlay (the collapsed app
-     * icon). The overlay draws last so it stays above the preview rows.
-     */
-    static int orderWithOverlay(int childCount, int headerIndex, int overlayIndex,
-                                int[] attachedViewIndexes, int drawingPosition) {
-        if (drawingPosition < attachedViewIndexes.length) {
-            return attachedViewIndexes[attachedViewIndexes.length - 1 - drawingPosition];
+    /** Same ordering with multiple overlays drawn above the header, in argument order. */
+    static int[] orderAll(int childCount, int headerIndex, int[] overlayIndexes,
+                          int[] attachedViewIndexes, int[] extraIndexes) {
+        int[] result = new int[childCount];
+        boolean[] used = new boolean[childCount];
+        int out = 0;
+        if (extraIndexes != null) {
+            for (int index : extraIndexes) {
+                if (index >= 0 && index < childCount && !used[index]) {
+                    used[index] = true;
+                    result[out++] = index;
+                }
+            }
         }
-        if (drawingPosition == attachedViewIndexes.length) {
-            return headerIndex >= 0 ? headerIndex : overlayIndex;
+        if (attachedViewIndexes != null) {
+            for (int i = attachedViewIndexes.length - 1; i >= 0; i--) {
+                int index = attachedViewIndexes[i];
+                if (index >= 0 && index < childCount && !used[index]) {
+                    used[index] = true;
+                    result[out++] = index;
+                }
+            }
         }
-        if (drawingPosition == attachedViewIndexes.length + 1 && overlayIndex >= 0) {
-            return overlayIndex;
+        if (headerIndex >= 0 && headerIndex < childCount && !used[headerIndex]) {
+            used[headerIndex] = true;
+            result[out++] = headerIndex;
         }
-        return drawingPosition;
+        if (overlayIndexes != null) {
+            for (int overlayIndex : overlayIndexes) {
+                if (overlayIndex >= 0 && overlayIndex < childCount && !used[overlayIndex]) {
+                    used[overlayIndex] = true;
+                    result[out++] = overlayIndex;
+                }
+            }
+        }
+        for (int i = 0; i < childCount && out < childCount; i++) {
+            if (!used[i]) result[out++] = i;
+        }
+        return result;
     }
 }

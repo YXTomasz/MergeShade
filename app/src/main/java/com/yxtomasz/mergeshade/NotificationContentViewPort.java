@@ -38,6 +38,7 @@ final class NotificationContentViewPort extends FrameLayout {
             // card. On collapse the old full card stays above the new compact
             // preview so its shrink/fade remains visible for the whole window.
             if (outgoing != null && outgoing != next) {
+                GroupContentFadePort.reset(outgoing);
                 removeView(outgoing);
                 outgoing = null;
             }
@@ -67,8 +68,16 @@ final class NotificationContentViewPort extends FrameLayout {
                     : GroupPreviewMotionPort.isPreviewSurface(outgoing) ? outgoing : null;
             if (preview != null) bringChildToFront(preview);
             applyGroupPreviewMotion(motion.fraction(), motion.isTargetExpanded());
+            View fullSurface = !GroupPreviewMotionPort.isPreviewSurface(selected) ? selected
+                    : !GroupPreviewMotionPort.isPreviewSurface(outgoing) ? outgoing : null;
+            if (fullSurface != null) {
+                GroupContentFadePort.apply(motion.isTargetExpanded(), fullSurface);
+            }
         } else if (next != null) {
             GroupPreviewMotionPort.reset(next);
+            GroupContentFadePort.reset(previous);
+            GroupContentFadePort.reset(outgoing);
+            GroupContentFadePort.reset(next);
         }
         requestLayout();
     }
@@ -76,11 +85,12 @@ final class NotificationContentViewPort extends FrameLayout {
     /** Drive the native HybridNotificationView title/text fade in the shared frame. */
     void applyGroupPreviewMotion(float fraction, boolean expanding) {
         if (!motion.isGroupTransition()) return;
-        GroupPreviewMotionPort.apply(expanding,
-                GroupPreviewMotionPort.transformationAmount(fraction), selected, outgoing);
+        GroupPreviewMotionPort.apply(expanding, selected, outgoing);
     }
 
     void resetSelection() {
+        GroupContentFadePort.reset(selected);
+        GroupContentFadePort.reset(outgoing);
         if (outgoing != null) {
             if (outgoing != selected && outgoing.getParent() == this) removeView(outgoing);
             outgoing = null;
@@ -92,6 +102,8 @@ final class NotificationContentViewPort extends FrameLayout {
 
     /** Called once by the local transition owner when its last frame is done. */
     void settleTransition() {
+        GroupContentFadePort.reset(selected);
+        GroupContentFadePort.reset(outgoing);
         if (outgoing != null) {
             if (outgoing != selected && outgoing.getParent() == this) removeView(outgoing);
             outgoing = null;

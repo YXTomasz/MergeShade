@@ -62,6 +62,10 @@ final class MiuixSpringEase {
     static final float MIN_VISIBLE_SCALE = 0.004f;
     /** ViewProperty.ALPHA / TRANSITION_ALPHA 的 getMinVisibleChange()。 */
     static final float MIN_VISIBLE_ALPHA = 0.00390625f;
+    /** MiuiPanelAnimValueObjectImpl EXPAND_TRANS_X 的 minVisibleChange。 */
+    private static final float MIN_VISIBLE_PANEL_TRANS_X = 0.004f;
+    /** MiuiPanelAnimValueObjectImpl EXPAND_TRANS_Y 的 minVisibleChange。 */
+    private static final float MIN_VISIBLE_PANEL_TRANS_Y = 0.001f;
     /** EquilibriumChecker.VELOCITY_THRESHOLD_MULTIPLIER。 */
     private static final double VELOCITY_THRESHOLD_MULTIPLIER = 16.666666d;
     private static final double THRESHOLD_MULTIPLIER = 0.75d;
@@ -99,6 +103,21 @@ final class MiuixSpringEase {
     /** mExitMiniBarTranslationEase = EaseManager.getStyle(-2, {0.9, 0.2})。 */
     static Spring exitMiniBar(float... amplitudeMvcPairs) {
         return create(0.9f, 0.2f, amplitudeMvcPairs);
+    }
+
+    /** BrightnessSliderController mirror hide: EASE_SLIDE_HIDE_COLOR_ALPHA = spring(0.9, 0.2). */
+    static Spring brightnessMirrorHide(float... amplitudeMvcPairs) {
+        return create(0.9f, 0.2f, amplitudeMvcPairs);
+    }
+
+    /** BrightnessSliderController mirror show: EASE_SLIDE_SHOW_COLOR_ALPHA = spring(0.95, 0.45). */
+    static Spring brightnessMirrorShow(float... amplitudeMvcPairs) {
+        return create(0.95f, 0.45f, amplitudeMvcPairs);
+    }
+
+    /** ControlCenterHeaderExpandController date alpha/translation ease: spring(0.9, 0.25). */
+    static Spring headerControl(float... amplitudeMvcPairs) {
+        return create(0.9f, 0.25f, amplitudeMvcPairs);
     }
 
     /** ExpandableNotificationRowInjector.touchEase = getStyle(-2, {1.0, 1.0})。 */
@@ -157,6 +176,52 @@ final class MiuixSpringEase {
     /** GroupCollapseEvent 的默认插值器：damping .99 / response .7。 */
     static Spring groupCollapse(float... amplitudeMvcPairs) {
         return create(0.99f, 0.7f, amplitudeMvcPairs);
+    }
+
+    /**
+     * MiuiPanelAnimValueObjectImpl.setIndex(): delayPer=index/10.
+     * showScaleAlphaEase: damping lerp(.8,.9,t), response lerp(.4,.6,t).
+     * Used for the per-notification expandAlpha branch of the panel visible
+     * animation. V1 currently drives alpha only; scale uses the same ease but
+     * still has a separate owner in TreeRow.
+     */
+    static Spring panelRowAppear(int index, float alphaAmplitude, float scaleAmplitude) {
+        float t = Math.min(1f, Math.max(0f, index / 10f));
+        return create(groupLerp(0.8f, 0.9f, t), groupLerp(0.4f, 0.6f, t),
+                alphaAmplitude, MIN_VISIBLE_SCALE,
+                scaleAmplitude, MIN_VISIBLE_SCALE);
+    }
+
+    /** hideExpandEase: damping lerp(.8,.9,t), response lerp(.25,.2,t). */
+    static Spring panelRowHide(int index, float alphaAmplitude, float scaleAmplitude) {
+        float t = Math.min(1f, Math.max(0f, index / 10f));
+        return create(groupLerp(0.8f, 0.9f, t), groupLerp(0.25f, 0.2f, t),
+                alphaAmplitude, MIN_VISIBLE_SCALE,
+                scaleAmplitude, MIN_VISIBLE_SCALE);
+    }
+
+    /**
+     * showExpandEase: damping lerp(.8,.95,t), response lerp(.3,.35,t).
+     * Native expands expandTransX/Y from 0 to 1 at appearance.
+     */
+    static Spring panelRowTranslateAppear(int index, float xAmplitude, float yAmplitude) {
+        float t = Math.min(1f, Math.max(0f, index / 10f));
+        return create(groupLerp(0.8f, 0.95f, t), groupLerp(0.3f, 0.35f, t),
+                xAmplitude, MIN_VISIBLE_PANEL_TRANS_X,
+                yAmplitude, MIN_VISIBLE_PANEL_TRANS_Y);
+    }
+
+    /** hideExpandEase: damping lerp(.8,.9,t), response lerp(.25,.2,t). */
+    static Spring panelRowTranslateHide(int index, float xAmplitude, float yAmplitude) {
+        float t = Math.min(1f, Math.max(0f, index / 10f));
+        return create(groupLerp(0.8f, 0.9f, t), groupLerp(0.25f, 0.2f, t),
+                xAmplitude, MIN_VISIBLE_PANEL_TRANS_X,
+                yAmplitude, MIN_VISIBLE_PANEL_TRANS_Y);
+    }
+
+    /** MiuiPanelAnimValueObjectImpl.EXPAND_TRANS_Y_EASE = spring(0.9, 0.3). */
+    static Spring panelRowExpandExtra(float amplitude) {
+        return create(0.9f, 0.3f, amplitude, MIN_VISIBLE_PIXELS);
     }
 
     /**

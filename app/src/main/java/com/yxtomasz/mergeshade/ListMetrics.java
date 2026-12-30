@@ -30,6 +30,17 @@ final class ListMetrics {
         }
     }
 
+    private static int color(Context c, String name, int fallback) {
+        if (c == null) return fallback;
+        try {
+            Resources res = c.getResources();
+            int id = res.getIdentifier(name, "color", SYSTEMUI_PKG);
+            if (id != 0) return res.getColor(id, null);
+        } catch (Throwable ignored) {
+        }
+        return fallback;
+    }
+
     /**
      * 原 NotificationStackScrollLayout.initView：
      * mPaddingBetweenElements = max(0, notification_divider_height)。
@@ -51,6 +62,11 @@ final class ListMetrics {
     /** 通知列表所在 shade 内容列的横向 margin。 */
     static int shadeContentMarginH(Context c) {
         return dimen(c, "notification_shade_content_margin_horizontal", 16f);
+    }
+
+    /** Native NSSL.mMinimumPaddings / mSidePaddings (notification_side_paddings). */
+    static int notificationSidePadding(Context c) {
+        return Math.max(0, dimen(c, "notification_side_paddings", 14f));
     }
 
     /** 子通知容器内最小间距。 */
@@ -117,5 +133,43 @@ final class ListMetrics {
 
     static int groupAppIconMargin(Context c) {
         return Math.max(0, dimen(c, "notification_app_icon_margin", 15f));
+    }
+
+    // ---- NotificationChildrenContainerInjectorImpl.mGroupNumberFl ----
+    static int groupNumberFrameSize(Context c) {
+        return Math.max(1, dimen(c, "notification_group_number_fl_size", 34f));
+    }
+
+    /** Native resource is -11dp: the 34dp frame overlaps the 38dp app icon. */
+    static int groupNumberMarginEnd(Context c) {
+        return dimen(c, "notification_group_number_fl_margin_end", -11f);
+    }
+
+    static int groupNumberMarginTop(Context c) {
+        return dimen(c, "notification_group_number_fl_margin_top", -11f);
+    }
+
+    static int groupNumberSize(Context c) {
+        return Math.max(1, dimen(c, "notification_group_number_size", 18f));
+    }
+
+    static int groupNumberTextSize(Context c) {
+        return Math.max(1, dimen(c, "notification_group_number_text_size", 12f));
+    }
+
+    static int groupNumberTextPaddingTop(Context c) {
+        return dimen(c, "notification_group_number_text_padding_top", 1f);
+    }
+
+    static int groupNumberBgColor(Context c) {
+        return color(c, "miui_group_number_bg_color", 0xF2EEEEEE);
+    }
+
+    static int groupNumberTextColor(Context c) {
+        return color(c, "miui_group_number_text_color", 0x99000000);
+    }
+
+    static int groupNumberShadowElevation(Context c) {
+        return Math.max(0, dimen(c, "notification_group_number_shadow_elevation", 6f));
     }
 }

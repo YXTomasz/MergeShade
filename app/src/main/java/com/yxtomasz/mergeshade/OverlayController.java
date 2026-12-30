@@ -1,9 +1,12 @@
 package com.yxtomasz.mergeshade;
 
 import android.content.Context;
+import android.app.KeyguardManager;
+import android.content.Intent;
 import android.graphics.PixelFormat;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.SystemClock;
 import android.util.DisplayMetrics;
 import android.util.Log;
 import android.view.Gravity;
@@ -18,14 +21,16 @@ import java.lang.reflect.Field;
 
 import java.util.List;
 
-/**
- * 负责把通知列表挂到插件控制中心窗口（ControlCenterWindowViewImpl）的左侧区域，
+    /**
+     * 负责把通知列表挂到插件控制中心窗口（ControlCenterWindowViewImpl）的左侧区域，
  * 跟随窗口尺寸变化更新宽度，并定期从 DataStore 刷新数据。
  */
 final class OverlayController {
     private static final String TAG = MergeShadeModule.TAG;
     private static final String PLUGIN_PKG = "miui.systemui.plugin";
     private static final String PANEL_CONTAINER_ID = "main_panel_container";
+    /** Wait this long for SystemUI's NodeSpecBuilder before collecting a fresh important item. */
+    private static final long NATIVE_TREE_GRACE_MS = 1200L;
 
     private static final OverlayController INSTANCE = new OverlayController();
 
@@ -43,35 +48,56 @@ final class OverlayController {
     private View windowView;
     private View panelContainer;
     private boolean pluginReady;
-    private boolean refreshScheduled;
+    private final RefreshDispatchGate refreshGate = new RefreshDispatchGate();
+    private String lastNativeLagKey;
+    /** Native control-center stretch in px, mirrored to the whole overlay. */
+    private float nativeStretchY;
+    private boolean nativeStretchActive;
+    /** True after the control center fully collapsed reset was projected once. */
+    private boolean panelCollapseResetDone;
+    /** After a dismiss animation, poll the snapshot until the system actually removed that key. */
+    private String fastDismissKey;
+    private long fastDismissDeadline;
+    private int fastDismissAttempts;
     private boolean attachScheduled;
     private int lastLoggedHeight = -1;
 
     private volatile float lastExpansion;
+    private ControlCenterExpandHandoff expandHandoff;
+    private ControlCenterWindowTouchBridge controlCenterTouchBridge;
+    /** Native status-bar clock view, the start point of the large-clock pull-down animation. */
+    private View statusBarClockView;
+    /** True while our big clock is shown and the original status-bar clock is force-hidden. */
+    private boolean statusBarClockSuppressed;
+    private long statusBarClockLastLookup;
+    /**
+     * A horizontal gesture was handed to ControlCenterWindowViewImpl and its native hierarchy
+     * (ShadeSwitch) now owns the window transition. Suppress local appearance animations while
+     * that sibling transition runs. Vertical ExpandController handoffs must not set this:
+     * their list animation is the native appearance-threshold callback, not a progress mirror.
+     */
+    private boolean touchExpandMirroring;
     private volatile boolean panelVisibleFlag;
     private volatile boolean panelAppearance;
     private boolean panelExpanded;
+    /**
+     * Row entry/reflow animations belong to a fully visible, settled notification
+     * list. While the panel is hidden or still expanding, updates must land on
+     * their final geometry so opening the panel never replays list animations.
+     */
+    private boolean suppressNextRowAnimation;
     private boolean consumingManageOutside;
+    /** Last observed lockscreen state; overlay column must stay hidden while locked. */
+    private boolean keyguardLocked;
+    private boolean keyguardStateKnown;
 
-    // 固定边距：SystemUI 启动后第一次附加窗口时从配置同步读取一次，之后永不改变
-    // （检测结果只写配置文件，不参与当前进程布局；重启 SystemUI 后才会用新值）
+    // SystemUI 启动后第一次附加窗口时从配置同步读取一次，之后固定使用。
     private boolean startupConfigLoaded;
-    private int marginLandscape = -1;
-    private int marginPortrait = -1;
 
-    // 首次启动 App 触发的边距检测：横屏/竖屏各一次，仅写配置，不改当前布局
-    private volatile boolean detectPending;
-    /** 折叠通知是否始终显示标题栏（配置项，启动读一次，App 改时通过广播刷新）。 */
-    private volatile boolean showGroupHeaderAlways = false;
-    /** 长按通知进入管理态时，标题后是否显示 " [APP名]"（配置项，启动读一次）。 */
-    private volatile boolean showAppNameOnLongPress = false;
-    /** 底部退出策略：true=手势开始时未到底部的这次滑动不触发退出；false=原有底部越界即退出。 */
-    private volatile boolean bottomExitOnlyAtBottom = true;
     /** 状态栏下滑任意位置是否进入控制中心（启动时读一次配置，固定使用）。 */
     private volatile boolean fullStatusBarControlCenter;
     /** 通知页左上角时间右侧是否显示通知总数量（启动读一次，固定使用）。 */
     private volatile boolean showNotificationCount = false;
-    private boolean experimentalStack = true;
     /** 越界拖动阻尼系数（通知移动距离 / 手指越界距离），系统默认 0.4；越大越跟手。 */
     private volatile float overscrollDragFactor = (float) ConfigStore.DEFAULT_OVERSCROLL_DRAG_FACTOR;
     /** App「触摸测试记录」开关：true 时在通知标题旁显示录制按钮（启动读一次）。 */
@@ -79,46 +105,10 @@ final class OverlayController {
     private float lastTraceExpansionQuant = -1f;
     /** IM 头像显示方式：0=不显示 / 1=APP图标位置 / 2=右侧（启动读一次，改后重启 SystemUI 生效）。 */
     private volatile int avatarDisplayMode = ConfigStore.AVATAR_MODE_ICON;
-    /** 富样式实验开关（启动时读一次配置，固定使用）。 */
-    private volatile boolean richButtons = true;
-    private volatile boolean richReply = true;
-    private volatile boolean richPicture = true;
-    private volatile boolean richMedia = true;
-    private volatile boolean richProgress = true;
-    private volatile boolean richInbox = true;
-    private volatile boolean richMessaging = true;
     private volatile int mediaControlStyle = ConfigStore.MEDIA_STYLE_MINIMAL;
-    private int savedMarginLandscape = -1;
-    private int savedMarginPortrait = -1;
-    private int savedListInsetLandscape = -1;
-    private int savedListInsetPortrait = -1;
-    private int detectMarginRetries;
-    private int detectLayoutRetries;
-    // 边距检测的稳定门：展开动画未结束时右侧日期中心还会移动，候选值要隔 250ms 读到两次一致才采信。
-    private int detectStableTop = Integer.MIN_VALUE;
-    private int detectStableDateCenter = Integer.MIN_VALUE;
-    private int lastTopMeasureDateCenter = -1;
-    private Runnable detectMarginTask;
-    private volatile boolean restartScheduled;
-    private boolean detectReceiverRegistered;
+    private boolean moduleReceiverRegistered;
     // 右侧控制中心面板宽度：启动后第一次量到就固定（同一设备横竖屏相同），之后不再变化
     private int fixedPanelWidth = -1;
-    private final java.util.concurrent.ExecutorService configIO =
-            java.util.concurrent.Executors.newSingleThreadExecutor(r -> {
-                Thread t = new Thread(r, "MergeShade-config-io");
-                t.setDaemon(true);
-                return t;
-            });
-
-    // 顶部对齐（只在下拉展开后测一次）：日期文本中心 Y、右侧第一行卡片顶部 Y
-    // 启动时从配置文件读到的固定上边距（-1 表示还没固定过：此时才允许做一次对齐并写回）
-    private int topMarginLandscape = -1;
-    private int topMarginPortrait = -1;
-    /** 左侧通知列表顶部额外缩进（px），使第一个顶层通知块对齐右侧原生第一块磁贴；横竖屏各一份。 */
-    private int listInsetLandscape = -1;
-    private int listInsetPortrait = -1;
-    private boolean listInsetCalibratedLandscape;
-    private boolean listInsetCalibratedPortrait;
     private int lastLayoutW = -1;
     private int lastLayoutH = -1;
 
@@ -143,8 +133,20 @@ final class OverlayController {
     private final Runnable refreshTask = new Runnable() {
         @Override
         public void run() {
-            refreshScheduled = false;
+            refreshGate.beginRun();
             refreshNow();
+        }
+    };
+
+    private final Runnable fastDismissRecovery = new Runnable() {
+        @Override
+        public void run() {
+            if (fastDismissKey == null) return;
+            String key = fastDismissKey;
+            fastDismissKey = null;
+            NotificationOverlayView ov = overlay;
+            if (ov != null) ov.recoverPendingSwipeDismiss(key);
+            scheduleRefresh();
         }
     };
 
@@ -157,13 +159,10 @@ final class OverlayController {
             if (w > 0 && h > 0 && (w != lastLayoutW || h != lastLayoutH)) {
                 lastLayoutW = w;
                 lastLayoutH = h;
-                Log.i(TAG, "window size changed " + w + "x" + h
-                        + " detectPending=" + detectPending
-                        + " savedMargins=" + savedMarginLandscape + "/" + savedMarginPortrait
-                        + " savedInsets=" + savedListInsetLandscape + "/" + savedListInsetPortrait);
-                // 仅窗口尺寸/方向变化时更新布局位置（边距始终用启动时固定值，不会被配置改动触发）
+                Log.i(TAG, "window size changed " + w + "x" + h);
+                // 仅窗口尺寸/方向变化时按原生控制中心当前布局更新通知层位置
                 updateLayout();
-                // 尺寸/方向变化：等布局稳定后重新对齐顶部；待检测时也在此后检测
+                // 尺寸/方向变化：等布局稳定后重新同步面板宽度
                 main.removeCallbacks(realignTask);
                 main.postDelayed(realignTask, 350);
             }
@@ -172,11 +171,12 @@ final class OverlayController {
                 Log.i(TAG, "window height=" + h);
                 if (h <= 0 && overlay != null) {
                     // 插件窗口被折叠到 0 高：退出管理态并隐藏
-                    panelExpanded = false;
-                    panelAppearance = false;
-                    overlay.cancelManageMode();
-                    overlay.animatePanelOut();
-                }
+                panelExpanded = false;
+                panelAppearance = false;
+                overlay.dismissModalForPanelClose();
+                overlay.animatePanelOut();
+                overlay.hidePanelContainerWhenListGone();
+            }
             }
         }
     };
@@ -204,6 +204,46 @@ final class OverlayController {
         });
     }
 
+    /** Lockscreen check uses the platform KeyguardManager bound to the overlay's SystemUI context. */
+    private boolean readKeyguardLocked() {
+        NotificationOverlayView ov = overlay;
+        if (ov == null) return false;
+        try {
+            KeyguardManager km = (KeyguardManager) ov.getContext()
+                    .getSystemService(Context.KEYGUARD_SERVICE);
+            return km != null && km.isKeyguardLocked();
+        } catch (Throwable t) {
+            Log.w(TAG, "keyguard state read failed", t);
+            return false;
+        }
+    }
+
+    /**
+     * The overlay list is owned by MergeShade and must not appear on the lockscreen. Native
+     * lockscreen notifications remain untouched; only our self-drawn column is hidden.
+     * Called on attach, appearance callbacks and screen/lock broadcasts.
+     */
+    void refreshKeyguardVisibility() {
+        NotificationOverlayView ov = overlay;
+        if (ov == null) return;
+        boolean locked = readKeyguardLocked();
+        if (keyguardStateKnown && locked == keyguardLocked) return;
+        keyguardStateKnown = true;
+        keyguardLocked = locked;
+        Log.i(TAG, "keyguard state: locked=" + locked);
+        if (locked) {
+            if (ov.isManaging()) ov.dismissModalForPanelClose();
+            ov.resetHiddenState();
+            setOriginalStatusBarClockHidden(false);
+            panelExpanded = false;
+            // Lockscreen shade callbacks are not our notification-center expansion. Drop
+            // those cached flags so unlocking cannot replay a stale animatePanelIn.
+            panelAppearance = false;
+            panelVisibleFlag = false;
+        }
+        refreshHeaderClipTrigger();
+    }
+
     void onWindowAttached(View wv) {
         if (wv == null) return;
         Log.i(TAG, "plugin window attached: " + wv.getClass().getName()
@@ -211,18 +251,17 @@ final class OverlayController {
         if (overlay != null && overlay.getParent() == wv) {
             updateLayout();
             scheduleRefresh();
-            if (detectPending) armDetectRetry(300);
             return;
         }
         try {
             windowView = wv;
+            expandHandoff = ControlCenterExpandHandoff.bindFromWindow(wv);
+            controlCenterTouchBridge = ControlCenterWindowTouchBridge.bind(wv);
             Context ctx = wv.getContext();
             DataStore.setContext(ctx);
             // SystemUI 启动后第一次附加窗口：同步读一次配置，之后本进程固定使用
             loadConfigAtStartup(wv, ctx);
-            registerDetectReceiver(wv, ctx);
-            detectMarginRetries = 0;
-            detectLayoutRetries = 0;
+            registerModuleReceiver(wv, ctx);
             lastLayoutW = -1;
             lastLayoutH = -1;
             int id = 0;
@@ -242,12 +281,35 @@ final class OverlayController {
 
                 @Override
                 public void onDismiss(DataStore.Item item) {
-                    DataStore.cancel(item);
+                    if (item != null && item.key != null) {
+                        fastDismissKey = item.key;
+                        fastDismissDeadline = SystemClock.uptimeMillis() + 1200L;
+                        fastDismissAttempts = 0;
+                        main.removeCallbacks(fastDismissRecovery);
+                        main.postDelayed(fastDismissRecovery, 1200L);
+                        DataStore.cancel(item);
+                    } else {
+                        DataStore.cancel(item);
+                        scheduleRefresh();
+                    }
+                }
+
+                @Override
+                public void onDismissGroup(java.util.List<String> notificationKeys) {
+                    DataStore.cancelKeys(notificationKeys);
                     scheduleRefresh();
                 }
 
                 @Override
                 public void onDismissAll() {
+                    // Delay DataStore.cancelAll until the staggered native-style
+                    // clear-all animation has finished its last (topmost) row.
+                    if (overlay != null && overlay.startClearAllAnimation(() -> {
+                        DataStore.cancelAll();
+                        scheduleRefresh();
+                    })) {
+                        return;
+                    }
                     DataStore.cancelAll();
                     scheduleRefresh();
                 }
@@ -291,8 +353,60 @@ final class OverlayController {
                 }
 
                 @Override
-                public void onSwitchToNotificationCenterRequested() {
-                    ShadeSwitchTrigger.switchToNativeNotificationCenter();
+                public boolean beginExpandDrag() {
+                    if (expandHandoff == null || !expandHandoff.isAvailable()) {
+                        expandHandoff = ControlCenterExpandHandoff.bindFromWindow(windowView);
+                    }
+                    if (expandHandoff == null || !expandHandoff.isAvailable()) return false;
+                    TouchTrace.ev("NSSL_EXPAND_BEGIN", expandHandoff.state());
+                    return true;
+                }
+
+                @Override
+                public void changeExpand(float deltaY, float distanceFromDown,
+                                         boolean finalChange) {
+                    if (expandHandoff == null) return;
+                    expandHandoff.change(deltaY, distanceFromDown, finalChange);
+                    TouchTrace.frame("NSSL_EXPAND_MOVE", "deltaY="
+                            + TouchTrace.fmt(deltaY) + " distance="
+                            + TouchTrace.fmt(distanceFromDown) + " final=" + finalChange
+                            + " " + expandHandoff.state());
+                }
+
+                @Override
+                public void finishExpandDrag(float velocityY) {
+                    if (expandHandoff == null) {
+                        return;
+                    }
+                    expandHandoff.finish(velocityY);
+                    boolean appearing = expandHandoff.appearance();
+                    NotificationOverlayView ov = overlay;
+                    if (ov != null && appearing != panelExpanded) {
+                        // The native appearance callback normally arrives while the finger is
+                        // still down, at the same threshold as the control-center rows. If the
+                        // release lands before its posted animation work runs, settle that same
+                        // transition once here; the posted callback will then see the target
+                        // state and not restart the animation.
+                        if (!appearing) ov.dismissModalForPanelClose();
+                        panelExpanded = appearing;
+                        if (appearing) ov.animatePanelIn();
+                        else ov.animatePanelOut();
+                    }
+                    TouchTrace.ev("NSSL_EXPAND_END", "velocityY="
+                            + TouchTrace.fmt(velocityY) + " appearing=" + appearing + " "
+                            + expandHandoff.state());
+                    refreshHeaderClipTrigger();
+                }
+
+                @Override
+                public float maxExpandVelocity() {
+                    return expandHandoff != null
+                            ? expandHandoff.maxVelocity() : Float.MAX_VALUE;
+                }
+
+                @Override
+                public boolean forwardToControlCenterPanel(MotionEvent event) {
+                    return OverlayController.this.forwardToControlCenterPanel(event);
                 }
 
                 @Override
@@ -300,18 +414,18 @@ final class OverlayController {
                     scheduleRefresh();
                 }
             });
-            overlay.setShowGroupHeaderAlways(showGroupHeaderAlways);
-            overlay.setShowAppNameOnLongPress(showAppNameOnLongPress);
-            overlay.setBottomExitOnlyAtBottom(bottomExitOnlyAtBottom);
             overlay.setOverscrollDragFactor(overscrollDragFactor);
             overlay.setTouchLogEnabled(touchLogEnabled);
             overlay.setAvatarDisplayMode(avatarDisplayMode);
-            overlay.setRichOptions(richButtons, richReply, richPicture, richMedia, richProgress, richInbox, richMessaging);
             overlay.setMediaControlStyle(mediaControlStyle);
             overlay.setShowNotificationCount(showNotificationCount);
-            overlay.setExperimentalStack(experimentalStack);
+            overlay.initNotificationStack();
             overlay.setTopClipRequestListener(requested -> refreshHeaderClipTrigger());
             overlay.resetHiddenState();
+            nativeStretchY = 0f;
+            nativeStretchActive = false;
+        panelCollapseResetDone = true;
+        overlay.setPanelStretchTranslationY(0f);
             panelExpanded = false;
 
             int index = panelContainer != null
@@ -322,15 +436,16 @@ final class OverlayController {
             attachForegroundHeaderLayer(wv, overlay, lp);
             wv.addOnLayoutChangeListener(layoutListener);
             overlay.post(this::updateLayout);
+            refreshKeyguardVisibility();
             refreshHeaderClipTrigger();
-            if (panelAppearance) {
+            if (!keyguardLocked) syncHeaderClockExpansion(overlay, lastExpansion);
+            if (panelAppearance && !keyguardLocked) {
                 panelExpanded = true;
                 overlay.post(overlay::animatePanelIn);
             }
             scheduleRefresh();
             Log.i(TAG, "overlay attached: panelId=" + id + " panelFound=" + (panelContainer != null)
                     + " index=" + index + " width=" + lp.width);
-            if (detectPending) armDetectRetry(300);
         } catch (Throwable t) {
             Log.e(TAG, "attach overlay failed", t);
         }
@@ -357,6 +472,17 @@ final class OverlayController {
         overlay = null;
         panelContainer = null;
         windowView = null;
+        setOriginalStatusBarClockHidden(false);
+        statusBarClockView = null;
+        statusBarClockSuppressed = false;
+        statusBarClockLastLookup = 0L;
+        expandHandoff = null;
+        controlCenterTouchBridge = null;
+        touchExpandMirroring = false;
+        fastDismissKey = null;
+        nativeStretchY = 0f;
+        nativeStretchActive = false;
+        panelCollapseResetDone = true;
         panelExpanded = false;
         Log.i(TAG, "overlay detached");
     }
@@ -385,7 +511,7 @@ final class OverlayController {
             layer.setClipChildren(false);
             layer.setClipToPadding(false);
             int sidePad = dp(rootFrame.getContext(), 2);
-            layer.setPadding(sidePad, 0, sidePad, 0);
+            layer.setPadding(sidePad + ov.getLeftEdgeExtensionPx(), 0, sidePad, 0);
             // 与原生顶部文字/图标处在同一顶层层级；Z 仅用于根视图内部的绘制/命中顺序，无背景无阴影。
             layer.setTranslationZ(1000f);
 
@@ -403,7 +529,7 @@ final class OverlayController {
             FrameLayout.LayoutParams llp = headerLayerParams(overlayLp);
             layer.setVisibility(View.INVISIBLE);
             layer.setAlpha(0f);
-            layer.setPivotX(0f);
+            layer.setPivotX(ov.getLeftEdgeExtensionPx());
             layer.setPivotY(0f);
             rootFrame.addView(layer, llp);
             rootFrame.bringChildToFront(layer);
@@ -441,9 +567,13 @@ final class OverlayController {
         FrameLayout.LayoutParams lp = (FrameLayout.LayoutParams) raw;
         int width = overlayLp.width > 0 ? overlayLp.width : ViewGroup.LayoutParams.MATCH_PARENT;
         int left = Math.max(0, overlayLp.leftMargin);
+        int sidePad = dp(layer.getContext(), 2);
+        int leftPad = sidePad + (overlay != null ? overlay.getLeftEdgeExtensionPx() : 0);
+        int rightPad = sidePad;
         if (lp.width == width && lp.height == ViewGroup.LayoutParams.MATCH_PARENT
                 && lp.leftMargin == left && lp.topMargin == 0 && lp.bottomMargin == 0
-                && lp.gravity == (Gravity.TOP | Gravity.START)) return;
+                && lp.gravity == (Gravity.TOP | Gravity.START)
+                && layer.getPaddingLeft() == leftPad && layer.getPaddingRight() == rightPad) return;
         lp.width = width;
         lp.height = ViewGroup.LayoutParams.MATCH_PARENT;
         lp.gravity = Gravity.TOP | Gravity.START;
@@ -451,6 +581,7 @@ final class OverlayController {
         lp.topMargin = 0;
         lp.bottomMargin = 0;
         layer.setLayoutParams(lp);
+        layer.setPadding(leftPad, layer.getPaddingTop(), rightPad, layer.getPaddingBottom());
     }
 
     /**
@@ -493,7 +624,9 @@ final class OverlayController {
         float sy = ov.getScaleY();
         float tx = ov.getTranslationX() + ancestorTx;
         float ty = ov.getTranslationY() + ancestorTy;
-        if (layer.getPivotX() != 0f) layer.setPivotX(0f);
+        if (layer.getPivotX() != ov.getLeftEdgeExtensionPx()) {
+            layer.setPivotX(ov.getLeftEdgeExtensionPx());
+        }
         if (layer.getPivotY() != 0f) layer.setPivotY(0f);
         if (layer.getScaleX() != sx) layer.setScaleX(sx);
         if (layer.getScaleY() != sy) layer.setScaleY(sy);
@@ -520,21 +653,101 @@ final class OverlayController {
     }
 
     void scheduleNativeListRefresh() {
-        if (experimentalStack) scheduleRefresh();
+        scheduleRefresh();
+    }
+
+    /**
+     * Native BrightnessSliderController.mirrorLifecycle changed.
+     * The native rows/header and the window blur are already driven by this exact lifecycle
+     * (SpreadRowsAnimator / MainPanelHeaderController / BlurController).  Our notification
+     * column is outside that row tree, so mirror the same hide/show transition here.
+     */
+    void onBrightnessMirrorState(boolean hidden) {
+        NotificationOverlayView ov = overlay;
+        Log.i(TAG, "brightness mirror state hidden=" + hidden + " overlay=" + (ov != null));
+        if (ov != null) ov.animateBrightnessMirror(hidden);
     }
 
     void scheduleRefresh() {
         if (!pluginReady) return;
+        if (!isPanelFullyExpanded()) {
+            // The change arrived while the panel was hidden or still expanding.
+            // Even if the task itself is delayed (native capture, touch gate),
+            // its first render must be the already-settled list.
+            suppressNextRowAnimation = true;
+        }
+        // 合并同一窗口内的多次原生绑定/监听请求。已经有一个待执行任务时，
+        // 新请求只等待该任务读取最新快照，不能把 220ms deadline 不断后移。
+        if (!refreshGate.request()) return;
         main.removeCallbacks(refreshTask);
-        // 尾部防抖：通知监听器短时间密集回调（例如媒体状态刷新风暴）时合并成一次快照/重建，
-        // 避免每 ~130ms 重建整张列表导致 View/Animator 大量分配。代价是通知出现最多晚约 0.22s。
-        main.postDelayed(refreshTask, 220);
+        long delay = fastDismissKey != null
+                && SystemClock.uptimeMillis() < fastDismissDeadline ? 16L : 220L;
+        main.postDelayed(refreshTask, delay);
+    }
+
+    private boolean isPanelFullyExpanded() {
+        return panelExpanded && panelAppearance && lastExpansion >= 0.999f && !keyguardLocked;
+    }
+
+    /**
+     * Native control-center stretch callback (px, already the same value the
+     * plugin's header container consumes). Mirrors it to the whole overlay so
+     * the module header and list share one panel-level transform.
+     */
+    void onStretchHeightChanged(float stretch) {
+        if (keyguardLocked) return;
+        applyNativeStretch(stretch);
+        syncRowExpandInputs();
+    }
+
+    /**
+     * Raw expand height supplies the common smallTransY offset from the
+     * native changeExpand formula. The index-dependent bigTransY term stays
+     * out of this branch so overscroll cannot change row spacing.
+     */
+    private void syncRowExpandInputs() {
+        NotificationOverlayView ov = overlay;
+        if (ov != null && expandHandoff != null) {
+            ov.setRowExpandInputs(expandHandoff.expandHeight());
+        }
+    }
+
+    private void applyNativeStretch(float stretch) {
+        float value = Math.max(0f, stretch);
+        nativeStretchY = value;
+        boolean active = value > 0.5f;
+        if (active != nativeStretchActive) {
+            nativeStretchActive = active;
+            Log.i(TAG, "native stretch active=" + active + " value=" + value);
+        }
+        NotificationOverlayView ov = overlay;
+        if (ov != null) ov.setPanelStretchTranslationY(value);
     }
 
     /** 原生控制中心展开比例变化（仅记录，供排查）。 */
     void onExpansionChanged(final float expansion) {
         float prev = lastExpansion;
         lastExpansion = expansion;
+        syncRowExpandInputs();
+        if (expansion > 0.0001f) {
+            panelCollapseResetDone = false;
+        }
+        // Do not query KeyguardManager from this per-frame expansion callback: that is a
+        // binder call to system_server and a continuous drag/animation would send dozens of
+        // them per second (ActivityManager killed SystemUI for "Too many Binders to SYSTEM").
+        // The keyguard state is refreshed by the screen broadcasts and by the two low-rate
+        // appearance/visibility callbacks instead.
+        if (keyguardLocked) {
+            applyNativeStretch(0f);
+            refreshHeaderClipTrigger();
+            return;
+        }
+        NotificationOverlayView ov = overlay;
+        if (ov != null) syncHeaderClockExpansion(ov, expansion);
+        if (touchExpandMirroring && ov != null) {
+            // Only the horizontal hierarchy handoff owns the window transform per frame.
+            ov.setPanelExpansionFromNative(expansion);
+        }
         if (TouchTrace.isRecording()) {
             float quant = Math.round(expansion * 20f) / 20f;
             if (quant != lastTraceExpansionQuant) {
@@ -553,15 +766,42 @@ final class OverlayController {
         if (prev >= 0.98f && expansion < 0.95f) {
             Log.i(TAG, "native expansion dropped " + prev + " -> " + expansion);
         }
+        if (expansion <= 0.0001f && !panelAppearance) {
+            if (ov != null) {
+                // The list has no scale/alpha entrance of its own now: hide it
+                // on the native zero-expansion frame, before the group reset
+                // projects its collapsed state.
+                ov.setPanelExpansionFromNative(0f);
+            }
+            maybeResetForPanelCollapse();
+        }
         refreshHeaderClipTrigger();
     }
 
     /** 原生面板「出现态」切换（hook 回调，主线程）：true=真正展开显示，false=预拉/收起。 */
     void onAppearanceChanged(final boolean appearing) {
+        refreshKeyguardVisibility();
+        if (keyguardLocked) {
+            applyNativeStretch(0f);
+            Log.i(TAG, "keyguard locked: suppress self-drawn list appearance");
+            refreshHeaderClipTrigger();
+            return;
+        }
         panelAppearance = appearing;
+        if (appearing) {
+            panelCollapseResetDone = false;
+        }
         TouchTrace.ev("PANEL_APPEARANCE", "appearing=" + appearing
                 + " visible=" + panelVisibleFlag + " expansion=" + TouchTrace.fmt(lastExpansion));
         Log.i(TAG, "panel appearance=" + appearing);
+        if (touchExpandMirroring) {
+            // A horizontal handoff is following the native ShadeSwitch transition (which is
+            // inherited through the overlay's ancestors). Do not start a second transition.
+            // Vertical ExpandController drags do not set this flag: they must cover the
+            // native appearance threshold with the same in/out animation as other opens.
+            refreshHeaderClipTrigger();
+            return;
+        }
         if (appearing) {
             main.removeCallbacks(realignTask);
             main.postDelayed(realignTask, 420);
@@ -576,9 +816,15 @@ final class OverlayController {
                     ov.animatePanelIn();
                 }
             } else {
-                ov.cancelManageMode();
-                panelExpanded = false;
-                ov.animatePanelOut();
+                ov.dismissModalForPanelClose();
+                if (panelExpanded) {
+                    panelExpanded = false;
+                    ov.animatePanelOut();
+                }
+                if (lastExpansion <= 0.0001f) {
+                    ov.setPanelExpansionFromNative(0f);
+                    maybeResetForPanelCollapse();
+                }
             }
             refreshHeaderClipTrigger();
         });
@@ -624,10 +870,24 @@ final class OverlayController {
     }
 
     void onPanelVisibleChanged(final boolean visible) {
+        refreshKeyguardVisibility();
+        if (keyguardLocked) {
+            applyNativeStretch(0f);
+            Log.i(TAG, "keyguard locked: suppress self-drawn list visible");
+            refreshHeaderClipTrigger();
+            return;
+        }
+        if (!visible) applyNativeStretch(0f);
         panelVisibleFlag = visible;
         TouchTrace.ev("PANEL_VISIBLE", "visible=" + visible + " appearance=" + panelAppearance);
         Log.i(TAG, "panel visible=" + visible);
+        if (!visible) setOriginalStatusBarClockHidden(false);
+        if (touchExpandMirroring) {
+            refreshHeaderClipTrigger();
+            return;
+        }
         if (visible) {
+            if (overlay != null) syncHeaderClockExpansion(overlay, lastExpansion);
             main.removeCallbacks(realignTask);
             main.postDelayed(realignTask, 420);
             main.postDelayed(realignTask, 900);
@@ -642,14 +902,90 @@ final class OverlayController {
                 }
             } else {
                 panelAppearance = false;
-                ov.cancelManageMode();
+                ov.dismissModalForPanelClose();
                 if (panelExpanded) {
                     panelExpanded = false;
+                    ov.animatePanelOut();
                 }
-                ov.animatePanelOut();
+                ov.setPanelExpansionFromNative(0f);
+                ov.hidePanelContainerWhenListGone();
+                maybeResetForPanelCollapse();
             }
             refreshHeaderClipTrigger();
         });
+    }
+
+    /**
+     * Native collapses groups only when the notification stack's own expanded
+     * height reaches zero: NotificationStackScrollLayout.setExpandedHeight()
+     * calls setIsExpanded(false), whose change branch calls collapseGroups().
+     * Bind that one-time reset to the control-center collapse signal instead of
+     * this module's shorter list-out animation. A reversed open never reaches
+     * zero and therefore keeps the group expanded, matching native.
+     */
+    private void maybeResetForPanelCollapse() {
+        if (panelCollapseResetDone) return;
+        NotificationOverlayView ov = overlay;
+        if (ov == null) return;
+        panelCollapseResetDone = true;
+        ov.onPanelFullyCollapsed();
+        Log.i(TAG, "panel collapsed reset: expansion=" + lastExpansion
+                + " visible=" + panelVisibleFlag);
+    }
+
+    /** Hook from ControlCenterExpandController.notifyExpansionChanged's receiver. */
+    void onControlCenterExpandController(Object controller) {
+        if (controller == null) return;
+        if (expandHandoff != null && expandHandoff.target() == controller) return;
+        ControlCenterExpandHandoff bound =
+                ControlCenterExpandHandoff.fromController(controller, windowView);
+        if (bound != null) {
+            expandHandoff = bound;
+            Log.i(TAG, "ControlCenterExpandController handoff bound: " + bound.state());
+        }
+    }
+
+    /**
+     * Stage 4 horizontal delegate: replay the original DOWN/pre-MOVEs/current MOVE to the
+     * ControlCenter hierarchy's external-touch entry. Its MainPanelTouchController then cancels
+     * the expand gesture / sets allowInterceptSwitchEvent or invokes its own switch flow.
+     * Vertical empty-area and content gestures never use this path.
+     */
+    boolean forwardToControlCenterPanel(MotionEvent event) {
+        ControlCenterWindowTouchBridge bridge = controlCenterTouchBridge;
+        if (bridge == null) {
+            bridge = ControlCenterWindowTouchBridge.bind(windowView);
+            controlCenterTouchBridge = bridge;
+        }
+        if (bridge == null) return false;
+        int action = event.getActionMasked();
+        if (action == MotionEvent.ACTION_DOWN) touchExpandMirroring = true;
+        float heldExpansion = lastExpansion;
+        bridge.dispatch(event);
+        if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
+            touchExpandMirroring = false;
+            NotificationOverlayView ov = overlay;
+            if (ov != null) {
+                // onExpandFinish writes the final 0/1 synchronously. Restore the last
+                // finger-followed value, then let the existing visual shell settle from it.
+                ov.setPanelExpansionFromNative(heldExpansion);
+                boolean appearing = expandHandoff != null && expandHandoff.appearance();
+                if (appearing) {
+                    panelExpanded = true;
+                    ov.animatePanelIn();
+                } else {
+                    panelExpanded = false;
+                    ov.animatePanelOut();
+                    ov.hidePanelContainerWhenListGone();
+                }
+            }
+            TouchTrace.ev("CC_PANEL_NATIVE_END", "action="
+                    + TouchTrace.actionName(action) + " held="
+                    + TouchTrace.fmt(heldExpansion) + " state="
+                    + (expandHandoff == null ? "unbound" : expandHandoff.state()));
+            refreshHeaderClipTrigger();
+        }
+        return true;
     }
 
     private void refreshNow() {
@@ -668,16 +1004,64 @@ final class OverlayController {
         }
         if (ov.isBusy()) {
             // 有卡片正在跟手拖动/滑出/回弹，等动画结束再重建列表，避免打断手势
+            refreshGate.retain();
             main.removeCallbacks(refreshTask);
             main.postDelayed(refreshTask, 80);
             return;
         }
         try {
             List<DataStore.Item> items = DataStore.snapshot();
-            ov.setItems(items);
+            String pendingNativeKey = StackEntryModel.pendingNativeCaptureKey(
+                    NativeListBridge.models(), items, System.currentTimeMillis(),
+                    NATIVE_TREE_GRACE_MS);
+            if (pendingNativeKey != null) {
+                // The notification listener snapshot arrived before SystemUI
+                // captured the rebuilt native tree. Rendering now would show
+                // the new item as a tail "更多通知" placeholder for one frame.
+                if (!pendingNativeKey.equals(lastNativeLagKey)) {
+                    lastNativeLagKey = pendingNativeKey;
+                    Log.i(TAG, "refresh deferred: waiting for native tree capture key="
+                            + pendingNativeKey);
+                }
+                refreshGate.retain();
+                main.removeCallbacks(refreshTask);
+                main.postDelayed(refreshTask, 32L);
+                return;
+            }
+            lastNativeLagKey = null;
+            boolean animateRows = !suppressNextRowAnimation && isPanelFullyExpanded();
+            suppressNextRowAnimation = false;
+            ov.setItems(items, animateRows);
             Log.i(TAG, "refresh: " + items.size() + " items, listener=" + DataStore.hasListener());
             updateLayout();
             refreshHeaderClipTrigger();
+            if (fastDismissKey != null) {
+                if (!DataStore.isTrackedNotificationKey(fastDismissKey)) {
+                    fastDismissKey = null;
+                    main.removeCallbacks(fastDismissRecovery);
+                    fastDismissAttempts = 0;
+                } else if (SystemClock.uptimeMillis() < fastDismissDeadline) {
+                    // The swipe-out animation is already complete. Keep polling per frame
+                    // until the asynchronous SystemUI removal reaches the snapshot, so the
+                    // native reflow/refill starts immediately instead of after the 220ms
+                    // coalescing debounce.
+                    if (fastDismissAttempts < 6) {
+                        fastDismissAttempts++;
+                        refreshGate.retain();
+                        main.removeCallbacks(refreshTask);
+                        main.postDelayed(refreshTask, 16L);
+                    }
+                    // At most six self-scheduled snapshot polls: after a removal callback the
+                    // normal snapshot clears this immediately. Bounding the fallback avoids
+                    // issuing an unbounded getActiveNotifications/getCurrentRanking binder
+                    // burst if the system keeps a key listed for longer; the 1.2s recovery
+                    // timer remains the final fallback.
+                } else {
+                    String key = fastDismissKey;
+                    fastDismissKey = null;
+                    ov.recoverPendingSwipeDismiss(key);
+                }
+            }
         } catch (Throwable t) {
             Log.e(TAG, "refresh failed", t);
         }
@@ -719,7 +1103,7 @@ final class OverlayController {
         }
     }
 
-    /** 展开/旋转稳定后：只在 App 请求过检测（detectPending）时才测一次；位置本身完全由配置决定。 */
+    /** 展开/旋转稳定后同步当前面板宽度；通知层位置直接跟随原生控制中心布局。 */
     private void realignNow() {
         View wv = windowView;
         NotificationOverlayView ov = overlay;
@@ -731,7 +1115,6 @@ final class OverlayController {
             // 首次量到面板宽度：只校准一次布局（之后固定，不再随任何布局过程变化）
             updateLayout();
         }
-        maybeDetectMargin(wv);
     }
 
     /** 同步读取一次配置（仅 SystemUI 启动后第一次附加窗口时），此后本进程固定使用缓存值。 */
@@ -748,50 +1131,18 @@ final class OverlayController {
             Log.w(TAG, "startup config fetch failed", t);
         }
         if (cfg != null) {
-            marginLandscape = cfg.optInt(ConfigStore.KEY_LANDSCAPE, -1);
-            marginPortrait = cfg.optInt(ConfigStore.KEY_PORTRAIT, -1);
-            topMarginLandscape = cfg.optInt(ConfigStore.KEY_TOP_LANDSCAPE, -1);
-            topMarginPortrait = cfg.optInt(ConfigStore.KEY_TOP_PORTRAIT, -1);
-            listInsetLandscape = cfg.optInt(ConfigStore.KEY_LIST_INSET_LANDSCAPE, -1);
-            listInsetPortrait = cfg.optInt(ConfigStore.KEY_LIST_INSET_PORTRAIT, -1);
-            listInsetCalibratedLandscape = cfg.optBoolean(
-                    ConfigStore.KEY_LIST_INSET_CALIBRATED_LANDSCAPE, false);
-            listInsetCalibratedPortrait = cfg.optBoolean(
-                    ConfigStore.KEY_LIST_INSET_CALIBRATED_PORTRAIT, false);
-            savedMarginLandscape = marginLandscape;
-            savedMarginPortrait = marginPortrait;
-            // 只在 App 主动发过检测请求时才会进入检测；配置缺值不自动触发
-            detectPending = cfg.optBoolean(ConfigStore.KEY_DETECT_REQUESTED, false);
-            showGroupHeaderAlways = cfg.optBoolean(ConfigStore.KEY_SHOW_GROUP_HEADER_ALWAYS, false);
-            showAppNameOnLongPress = cfg.optBoolean(ConfigStore.KEY_SHOW_APP_NAME_ON_LONG_PRESS, false);
-            bottomExitOnlyAtBottom = cfg.optBoolean(ConfigStore.KEY_BOTTOM_EXIT_ONLY_AT_BOTTOM, true);
             fullStatusBarControlCenter = cfg.optBoolean(ConfigStore.KEY_CONTROL_CENTER_FULL_STATUSBAR, false);
             showNotificationCount = cfg.optBoolean(ConfigStore.KEY_SHOW_NOTIFICATION_COUNT, false);
-        // 旧通知列表不再作为运行路径；实验列表是唯一通知列表。
-        experimentalStack = true;
             overscrollDragFactor = (float) cfg.optDouble(ConfigStore.KEY_OVERSCROLL_DRAG_FACTOR,
                     ConfigStore.DEFAULT_OVERSCROLL_DRAG_FACTOR);
             avatarDisplayMode = cfg.optInt(ConfigStore.KEY_AVATAR_DISPLAY_MODE, ConfigStore.AVATAR_MODE_ICON);
-            richButtons = cfg.optBoolean(ConfigStore.KEY_RICH_BUTTON, true);
-            richReply = cfg.optBoolean(ConfigStore.KEY_RICH_REPLY, true);
-            richPicture = cfg.optBoolean(ConfigStore.KEY_RICH_PICTURE, true);
-            richMedia = cfg.optBoolean(ConfigStore.KEY_RICH_MEDIA, true);
-            richProgress = cfg.optBoolean(ConfigStore.KEY_RICH_PROGRESS, true);
-            richInbox = cfg.optBoolean(ConfigStore.KEY_RICH_INBOX, true);
-            richMessaging = cfg.optBoolean(ConfigStore.KEY_RICH_MESSAGING, true);
             mediaControlStyle = ConfigStore.normalizeMediaStyle(
                     cfg.optInt(ConfigStore.KEY_MEDIA_CONTROL_STYLE, ConfigStore.MEDIA_STYLE_MINIMAL));
-            Log.i(TAG, "startup config fixed: left=" + marginLandscape
-                    + " top=" + topMarginLandscape
-                    + " listInset=" + listInsetLandscape + "/" + listInsetPortrait
-                    + " calibrated=" + listInsetCalibratedLandscape + "/" + listInsetCalibratedPortrait
-                    + " detectPending=" + detectPending
-                    + " fullStatusBarCC=" + fullStatusBarControlCenter
+            Log.i(TAG, "startup config fixed: fullStatusBarCC=" + fullStatusBarControlCenter
                     + " showCount=" + showNotificationCount
                     + " cost=" + (android.os.SystemClock.uptimeMillis() - t0) + "ms");
         } else {
-            Log.w(TAG, "startup config unavailable: fixed fallback, no detection");
-            detectPending = false;
+            Log.w(TAG, "startup config unavailable: using defaults");
         }
     }
 
@@ -800,10 +1151,10 @@ final class OverlayController {
         return fullStatusBarControlCenter;
     }
 
-    /** 监听 App 首次启动的检测请求广播：只把「待检测」打开，不改当前进程已固定的边距。 */
-    private void registerDetectReceiver(View wv, Context ctx) {
-        if (detectReceiverRegistered) return;
-        detectReceiverRegistered = true;
+    /** 监听 App 的探测、重启与触摸记录显示广播。 */
+    private void registerModuleReceiver(View wv, Context ctx) {
+        if (moduleReceiverRegistered) return;
+        moduleReceiverRegistered = true;
         try {
             Context base = ctx;
             if (wv != null) {
@@ -829,14 +1180,17 @@ final class OverlayController {
                 @Override
                 public void onReceive(Context c, android.content.Intent intent) {
                     if (intent == null) return;
-                    if (ConfigBridge.ACTION_DETECT.equals(intent.getAction())) {
-                        onDetectRequested();
-                    } else if (ConfigBridge.ACTION_CANCEL_DETECT.equals(intent.getAction())) {
-                        onDetectCancelled();
-                    } else if (ConfigBridge.ACTION_PING.equals(intent.getAction())) {
+                    String action = intent.getAction();
+                    if (Intent.ACTION_SCREEN_OFF.equals(action)
+                            || Intent.ACTION_SCREEN_ON.equals(action)
+                            || Intent.ACTION_USER_PRESENT.equals(action)) {
+                        main.post(OverlayController.this::refreshKeyguardVisibility);
+                        return;
+                    }
+                    if (ConfigBridge.ACTION_PING.equals(action)) {
                         // 权限页/作用域检测：模块在 SystemUI 内回写 pong 时间戳（证明已激活且在作用域内）。
                         ConfigBridge.markPong(c, System.currentTimeMillis());
-                    } else if (ConfigBridge.ACTION_REBOOT_SYSTEM.equals(intent.getAction())) {
+                    } else if (ConfigBridge.ACTION_REBOOT_SYSTEM.equals(action)) {
                         try {
                             android.os.PowerManager pm = (android.os.PowerManager)
                                     c.getSystemService(Context.POWER_SERVICE);
@@ -844,10 +1198,10 @@ final class OverlayController {
                         } catch (Throwable t) {
                             Log.e(TAG, "reboot system failed", t);
                         }
-                    } else if (ConfigBridge.ACTION_RESTART_SYSTEMUI.equals(intent.getAction())) {
+                    } else if (ConfigBridge.ACTION_RESTART_SYSTEMUI.equals(action)) {
                         Log.i(TAG, "restart SystemUI requested by app");
                         android.os.Process.killProcess(android.os.Process.myPid());
-                    } else if (ConfigBridge.ACTION_TOUCH_LOG_VISIBILITY.equals(intent.getAction())) {
+                    } else if (ConfigBridge.ACTION_TOUCH_LOG_VISIBILITY.equals(action)) {
                         final boolean enabled = intent.getBooleanExtra("enabled", false);
                         touchLogEnabled = enabled;
                         main.post(() -> {
@@ -859,21 +1213,22 @@ final class OverlayController {
                 }
             };
             android.content.IntentFilter f = new android.content.IntentFilter();
-            f.addAction(ConfigBridge.ACTION_DETECT);
-            f.addAction(ConfigBridge.ACTION_CANCEL_DETECT);
             f.addAction(ConfigBridge.ACTION_RESTART_SYSTEMUI);
             f.addAction(ConfigBridge.ACTION_PING);
             f.addAction(ConfigBridge.ACTION_REBOOT_SYSTEM);
             f.addAction(ConfigBridge.ACTION_TOUCH_LOG_VISIBILITY);
+            f.addAction(Intent.ACTION_SCREEN_OFF);
+            f.addAction(Intent.ACTION_SCREEN_ON);
+            f.addAction(Intent.ACTION_USER_PRESENT);
             if (android.os.Build.VERSION.SDK_INT >= 33) {
                 app.registerReceiver(r, f, Context.RECEIVER_EXPORTED);
             } else {
                 app.registerReceiver(r, f);
             }
-            Log.i(TAG, "detect receiver registered");
+            Log.i(TAG, "module receiver registered");
         } catch (Throwable t) {
-            detectReceiverRegistered = false;
-            Log.w(TAG, "register detect receiver failed", t);
+            moduleReceiverRegistered = false;
+            Log.w(TAG, "register module receiver failed", t);
         }
     }
 
@@ -882,295 +1237,40 @@ final class OverlayController {
      * 这样权限检测页的 ACTION_PING、重启菜单在 SystemUI 重启后即可响应，无需先手动展开一次控制中心。
      */
     void registerEarlyReceiver(Context ctx) {
-        registerDetectReceiver(null, ctx);
+        registerModuleReceiver(null, ctx);
     }
 
-    /** App 首次启动广播：进入待检测（横/竖屏各检测一次），不修改已固定的布局边距。 */
-    private void onDetectRequested() {
-        if (!startupConfigLoaded) return; // 窗口尚未附加：之后 loadConfigAtStartup 会从配置读到标记
-        // App 首次启动会重置配置文件里的边距：本进程沿用启动时的固定值不动，重新记录两个方向
-        savedMarginLandscape = -1;
-        savedMarginPortrait = -1;
-        savedListInsetLandscape = -1;
-        savedListInsetPortrait = -1;
-        detectMarginRetries = 0;
-        detectLayoutRetries = 0;
-        detectStableTop = Integer.MIN_VALUE;
-        detectStableDateCenter = Integer.MIN_VALUE;
-        lastTopMeasureDateCenter = -1;
-        restartScheduled = false;
-        // 检测由 App 在前台发起（此时控制中心已收起）：清掉旧进程残留的展开状态，
-        // 防止旋转/收起动画的旧值让测量在面板没有真正展开时触发。
-        lastExpansion = 0f;
-        panelAppearance = false;
-        panelExpanded = false;
-        detectPending = true;
-        Log.i(TAG, "detect requested by App: pending landscape & portrait (layout stays fixed="
-                + marginLandscape + "/" + marginPortrait + ")");
-        armDetectRetry(300);
-    }
-
-    /** App 超时或用户改为手动填值：丢弃内存里的待检测状态和已排队的重测任务。 */
-    private void onDetectCancelled() {
-        detectPending = false;
-        detectMarginRetries = 0;
-        detectLayoutRetries = 0;
-        detectStableTop = Integer.MIN_VALUE;
-        detectStableDateCenter = Integer.MIN_VALUE;
-        lastTopMeasureDateCenter = -1;
-        if (detectMarginTask != null) main.removeCallbacks(detectMarginTask);
-        Log.i(TAG, "detect cancelled by App: pending=false (layout stays fixed="
-                + marginLandscape + "/" + topMarginLandscape + ")");
-    }
-
-    /**
-     * 检测未完成时保持一个轻量轮询：不依赖之后是否还有 appearance / expansion / realign 回调。
-     * 尤其是测完一个方向、旋转到另一个方向后，之前只靠 UI 事件驱动，回调没来检测就断在半路。
-     */
-    private void armDetectRetry(long delayMs) {
-        if (detectMarginTask != null) main.removeCallbacks(detectMarginTask);
-        detectMarginTask = () -> {
-            View current = windowView;
-            if (current != null) maybeDetectMargin(current);
-        };
-        main.postDelayed(detectMarginTask, delayMs);
-    }
-
-    /** 当前方向的固定右边距（仅使用启动时读到的值；未记录时用 20dp 兜底，永不在运行中跟配置变化）。 */
+    /** 当前方向原生控制中心卡片列距窗口右边的实际间距；读取失败时退回系统尺寸/20dp。 */
     private int activeMargin(Context ctx, View wv) {
-        boolean landscape = wv.getWidth() >= wv.getHeight();
-        int m = landscape ? marginLandscape : marginPortrait;
-        return m > 0 ? m : dp(ctx, 20);
-    }
-
-    /**
-     * 首次启动 App 后的边距检测：横屏、竖屏各测一次，只写入配置文件；
-     * 当前 SystemUI 布局保持启动时固定值不变。两个方向都记录后清除标记；由 App 弹出 toast 并在 3s 后发出重启请求。
-     */
-    private void maybeDetectMargin(final View wv) {
-        if (!detectPending || restartScheduled) return;
-        if (!panelAppearance) { armDetectRetry(300); return; }
-        if (wv.getWidth() <= 0 || wv.getHeight() <= 0) { armDetectRetry(300); return; }
-        // 只在面板完全展开、没有越界跟手时测量（坐标稳定）
-        if (lastExpansion < 0.99f) { armDetectRetry(300); return; }
-        final boolean landscape = wv.getWidth() >= wv.getHeight();
-        final int have = landscape ? savedMarginLandscape : savedMarginPortrait;
-        final int haveListInset = landscape ? savedListInsetLandscape : savedListInsetPortrait;
-        if (have > 0 && haveListInset >= 0) {
-            detectMarginRetries = 0;
-            // 当前方向已经测完，但另一个方向还没测：继续轮询。切换横竖屏时 UI 的 appearance/expansion
-            // 回调可能不会再来一次，只靠 realignTask 触发会让检测在这里悄悄停住。
-            armDetectRetry(400);
-            return;
-        }
-        final int w = wv.getWidth();
-        int maxRight = findPanelMaxRight(wv);
-        int left = (maxRight > 0 && maxRight <= w) ? (w - maxRight) : -1;
-        int top = measureTopMargin(wv);
-        if (left <= 0 || left > w / 5 || top <= 0) {
-            if (++detectMarginRetries <= 8) {
-                armDetectRetry(180);
-            } else {
-                Log.w(TAG, "detect margins failed after retries left=" + left + " top=" + top);
-                detectMarginRetries = 0;
-                armDetectRetry(800);
-            }
-            return;
-        }
-        // 控制中心展开/入场动画期间右侧日期中心还在移动，此时算出的 top 只是动画中间态（日志里
-        // 曾有 244 这种“收敛得很快但并不是 217”的读数）。同一个候选 top + dateCenter 隔 250ms
-        // 连续读到两次一致，才允许应用和保存。
-        if (top != detectStableTop || lastTopMeasureDateCenter != detectStableDateCenter) {
-            detectStableTop = top;
-            detectStableDateCenter = lastTopMeasureDateCenter;
-            armDetectRetry(250);
-            return;
-        }
-        // 先让本进程的固定布局采用刚测到的 left/top，再重排通知层，等布局稳定后测
-        // 左侧第一个顶层通知块与右侧原生第一块磁贴的顶部差值，作为列表顶部额外缩进。否则首次安装
-        // （配置仍为 -1）时会在 fallback 布局上测到错误的缩进。
-        boolean fixedChanged = false;
-        if (landscape) {
-            if (marginLandscape != left) { marginLandscape = left; fixedChanged = true; }
-            if (topMarginLandscape != top) { topMarginLandscape = top; fixedChanged = true; }
-        } else {
-            if (marginPortrait != left) { marginPortrait = left; fixedChanged = true; }
-            if (topMarginPortrait != top) { topMarginPortrait = top; fixedChanged = true; }
-        }
-        if (fixedChanged) {
-            // 必须先让候选 top 真正生效，下一轮量到的 title/date 和 listInset 才是同一套布局。
-            // 达到重试上限也不能掉到下面的测量：否则会把「未应用的 top」和「旧布局量出的 listInset」
-            // 拼成一对保存（上次 154 + 171 就是这样写坏的）。
-            updateLayout();
-            if (++detectLayoutRetries <= 5) {
-                Log.i(TAG, "detect: applied provisional left=" + left + " top=" + top
-                        + " to fixed layout before measuring listInset");
-                armDetectRetry(450);
-            } else {
-                Log.w(TAG, "detect: top margin did not settle after retries; skip saving this round top=" + top);
-                detectLayoutRetries = 0;
-                armDetectRetry(800);
-            }
-            return;
-        }
-        detectLayoutRetries = 0;
-        int listInset = measureListInset(wv);
-        if (listInset < 0) {
-            if (++detectMarginRetries <= 8) {
-                armDetectRetry(180);
-            } else {
-                detectMarginRetries = 0;
-                armDetectRetry(800);
-            }
-            return;
-        }
-        detectMarginRetries = 0;
-        detectStableTop = Integer.MIN_VALUE;
-        detectStableDateCenter = Integer.MIN_VALUE;
-        if (landscape) savedMarginLandscape = left;
-        else savedMarginPortrait = left;
-        if (landscape) savedListInsetLandscape = listInset;
-        else savedListInsetPortrait = listInset;
-        final boolean complete = savedMarginLandscape > 0 && savedMarginPortrait > 0
-                && savedListInsetLandscape >= 0 && savedListInsetPortrait >= 0;
-        if (complete) restartScheduled = true;
-        Log.i(TAG, "detected margins (" + (landscape ? "landscape" : "portrait") + ") left=" + left
-                + " top=" + top + " listInset=" + listInset + " maxRight=" + maxRight + " w=" + w
-                + " (saved only; current layout fixed " + marginLandscape + "/" + topMarginLandscape + ")");
-        final Context appCtx;
+        // Read the native control-center card column's real right inset from
+        // the window edge. In the current layout main_panel is [2245,0]-[3128,2136]
+        // inside a 3200px window -> 72px = 26dp. This is the same outer edge the
+        // right-side control center uses; do not confuse it with the 14dp
+        // MiuiQSContainer.sideMargins applied inside that column.
         try {
-            Context c = wv.getContext();
-            appCtx = c.getApplicationContext() != null ? c.getApplicationContext() : c;
+            View main = findMainPanel(wv);
+            if (main != null && main.getWidth() > 0) {
+                int[] mainLoc = new int[2];
+                int[] wvLoc = new int[2];
+                main.getLocationInWindow(mainLoc);
+                wv.getLocationInWindow(wvLoc);
+                int gap = (wvLoc[0] + wv.getWidth())
+                        - (mainLoc[0] + main.getWidth());
+                if (gap > 0 && gap < wv.getWidth() / 3) return gap;
+            }
         } catch (Throwable t) {
-            if (complete) restartScheduled = false;
-            armDetectRetry(500);
-            return;
-        }
-        final int fLeft = left, fTop = top, fListInset = listInset;
-        configIO.execute(() -> {
-            boolean ok = ConfigBridge.saveMargins(appCtx, landscape, fLeft, fTop, fListInset, complete);
-            Log.i(TAG, "save margins (" + (landscape ? "landscape" : "portrait")
-                    + ") left=" + fLeft + " top=" + fTop + " listInset=" + fListInset
-                    + " clearDetect=" + complete + " to config: " + ok);
-            if (complete && ok) {
-                Log.i(TAG, "both directions detected and saved; waiting for App to restart SystemUI after its 3s toast");
-            }
-        });
-        if (!complete) armDetectRetry(400);
-    }
-
-    /**
-     * 测上边距：让复刻区标题「通知」的中心对齐原生日期文本中心时的 topMargin 值。
-     * 用当前已生效的 header offset 加 title/date 中心的差值，并按 delta 计算。
-     */
-    private int measureTopMargin(View wv) {
-        try {
-            View root = wv.getRootView();
-            if (root == null) root = wv;
-            int[] wvLoc = new int[2];
-            wv.getLocationInWindow(wvLoc);
-            int dateId = root.getResources().getIdentifier(
-                    "normal_control_center_date_view", "id", "com.android.systemui");
-            View date = dateId != 0 ? root.findViewById(dateId) : null;
-            if (date == null && dateId != 0) date = findGlobalViewById(dateId);
-            if (date == null || date.getVisibility() != View.VISIBLE || date.getHeight() <= 0) {
-                return -1;
-            }
-            int[] l = new int[2];
-            date.getLocationInWindow(l);
-            int dateCenterY = l[1] - wvLoc[1] + date.getHeight() / 2;
-            NotificationOverlayView ov = overlay;
-            if (ov == null) return -1;
-            int titleCenter = ov.getTitleCenterWindowY();
-            // 全高叠加层之后叠加层自己的 LP.topMargin 恒为 0，标题栏位置由
-            // NotificationOverlayView 内部的 headerTopOffsetPx 决定。必须用当前生效的 offset 作基准；
-            // 读 LP.topMargin 会把「相对当前位置的差值」当成「绝对值」，反复校准会来回跳动。
-            int curTop = ov.getHeaderTopOffsetPx();
-            if (titleCenter <= 0 || dateCenterY <= 0) return -1;
-            lastTopMeasureDateCenter = dateCenterY;
-            int top = curTop + (dateCenterY - titleCenter);
-            Log.i(TAG, "measureTopMargin curTop=" + curTop + " titleCenter=" + titleCenter
-                    + " dateCenter=" + dateCenterY + " -> top=" + top);
-            return top > 0 ? top : -1;
-        } catch (Throwable t) {
-            Log.w(TAG, "measureTopMargin failed", t);
-            return -1;
-        }
-    }
-
-    /**
-     * 读取右侧原生 main_panel 第一块磁贴的窗口顶部 Y。
-     * 只读：MergeShade 不再写 main_panel.translationY。
-     * 滚动/顶部回弹（RecyclerView 非 IDLE，或仍能向上滚）时返回 -1，避免把瞬时位移当基准。
-     */
-    private int measureNativeTileBaseTop(View wv) {
-        try {
-            View panel = findMainPanel(wv);
-            if (!(panel instanceof ViewGroup)) return -1;
-            if (!isNativePanelIdle(panel)) return -1;
-            ViewGroup vg = (ViewGroup) panel;
-            View first = null;
-            for (int i = 0; i < vg.getChildCount(); i++) {
-                View c = vg.getChildAt(i);
-                if (c.getHeight() > 0 && c.getVisibility() == View.VISIBLE) {
-                    first = c;
-                    break;
-                }
-            }
-            if (first == null) return -1;
-            int[] loc = new int[2];
-            first.getLocationInWindow(loc);
-            return loc[1] > 0 ? loc[1] : -1;
-        } catch (Throwable t) {
-            Log.w(TAG, "measureNativeTileBaseTop failed", t);
-            return -1;
-        }
-    }
-
-    /** 右侧原生磁贴必须处于顶部且不在拖动/回弹状态，才能作为左侧 inset 的参照。 */
-    private boolean isNativePanelIdle(View panel) {
-        try {
-            if (panel.canScrollVertically(-1)) return false;
-        } catch (Throwable ignored) {
+            Log.w(TAG, "activeMargin read main_panel failed", t);
         }
         try {
-            java.lang.reflect.Method getScrollState = panel.getClass().getMethod("getScrollState");
-            Object state = getScrollState.invoke(panel);
-            if (state instanceof Integer) return ((Integer) state) == 0; // RecyclerView.SCROLL_STATE_IDLE
-        } catch (Throwable ignored) {
-            // 非 RecyclerView 或隐藏实现：退回“两次位置相同”的稳定性检查。
-        }
-        return true;
-    }
-
-    private int maxListInset(Context ctx) {
-        DisplayMetrics dm = ctx.getResources().getDisplayMetrics();
-        return Math.max(1, Math.round(Math.min(dm.widthPixels, dm.heightPixels) * 0.75f));
-    }
-
-    /**
-     * 测列表缩进：wantedInset = 当前 inset + 原生右侧磁贴顶部 - 左侧第一个顶层通知块顶部。
-     * 只影响左侧通知列表内部，不修改右侧 main_panel。
-     */
-    private int measureListInset(View wv) {
-        try {
-            NotificationOverlayView ov = overlay;
-            if (ov == null) return -1;
-            int leftTop = ov.getFirstCardTopContentWindowY();
-            if (leftTop <= 0 || leftTop >= wv.getHeight()) return -1;
-            int nativeTop = measureNativeTileBaseTop(wv);
-            if (nativeTop <= 0) return -1;
-            int current = ov.getListTopInset();
-            int wanted = Math.max(0, Math.min(maxListInset(wv.getContext()),
-                    current + nativeTop - leftTop));
-            Log.i(TAG, "measureListInset leftBlockTop=" + leftTop + " nativeTileTop=" + nativeTop
-                    + " currentInset=" + current + " -> inset=" + wanted
-                    + " landscape=" + (wv.getWidth() >= wv.getHeight()));
-            return wanted;
-        } catch (Throwable t) {
-            Log.w(TAG, "measureListInset failed", t);
-            return -1;
-        }
+            int side = wv.getResources().getDimensionPixelSize(
+                    wv.getResources().getIdentifier("notification_side_paddings",
+                            "dimen", "com.android.systemui"));
+            int pad = wv.getResources().getDimensionPixelSize(
+                    wv.getResources().getIdentifier("qs_panel_header_padding",
+                            "dimen", "com.android.systemui"));
+            if (side > 0 && pad > 0) return side + pad;
+        } catch (Throwable ignored) { }
+        return dp(ctx, 26);
     }
 
     private View findMainPanel(View wv) {
@@ -1189,36 +1289,126 @@ final class OverlayController {
         }
     }
 
-    /** 跨所有 SystemUI 窗口（含 shade header 等独立窗口）查找视图。 */
-    private static View findGlobalViewById(int id) {
-        if (id == 0) return null;
+    /** Resolve the native status-bar clock; cached across frames, re-created on window changes. */
+    private View findStatusBarClockView() {
+        if (statusBarClockView != null && statusBarClockView.isAttachedToWindow()
+                && statusBarClockView.getHeight() > 0) {
+            return statusBarClockView;
+        }
+        long now = SystemClock.uptimeMillis();
+        if (statusBarClockLastLookup != 0L && now - statusBarClockLastLookup < 500L) {
+            return null;
+        }
+        statusBarClockLastLookup = now;
         try {
+            Context ctx = windowView != null ? windowView.getContext()
+                    : (overlay != null ? overlay.getContext() : null);
+            if (ctx == null) return null;
+            int id = ctx.getResources().getIdentifier("clock", "id", "com.android.systemui");
+            // Fallback for the current SystemUI build if the sibling resource table is not
+            // visible from the plugin context: id/clock was 0x7f0b027d in its resources.
+            if (id == 0) id = 0x7f0b027d;
+            int screenW = ctx.getResources().getDisplayMetrics().widthPixels;
+            int screenH = ctx.getResources().getDisplayMetrics().heightPixels;
+            java.util.List<View> candidates = new java.util.ArrayList<>();
             Class<?> wmg = Class.forName("android.view.WindowManagerGlobal");
             Object inst = wmg.getMethod("getInstance").invoke(null);
             Field f = wmg.getDeclaredField("mViews");
             f.setAccessible(true);
             Object viewsObj = f.get(inst);
-            if (viewsObj instanceof java.util.List) {
-                java.util.List<?> views = (java.util.List<?>) viewsObj;
-                for (int i = views.size() - 1; i >= 0; i--) {
-                    Object o = views.get(i);
-                    if (!(o instanceof View)) continue;
-                    View r = ((View) o).findViewById(id);
-                    if (r != null && r.getVisibility() == View.VISIBLE) return r;
-                }
+            java.util.List<?> roots = (java.util.List<?>) viewsObj;
+            View best = null;
+            for (int i = roots.size() - 1; i >= 0; i--) {
+                Object o = roots.get(i);
+                if (!(o instanceof View)) continue;
+                collectViewsById((View) o, id, candidates);
             }
-        } catch (Throwable ignored) {
+            for (View c : candidates) {
+                int[] loc = new int[2];
+                c.getLocationOnScreen(loc);
+                boolean inTopLeft = c.getHeight() > 0 && loc[0] >= 0 && loc[1] >= 0
+                        && loc[0] <= screenW / 2 && loc[1] <= screenH / 4;
+                Log.i(TAG, "clock candidate root=" + c.getRootView().getClass().getSimpleName()
+                        + " view=" + c.getClass().getSimpleName() + " vis=" + c.getVisibility()
+                        + " xy=" + loc[0] + "," + loc[1] + " w=" + c.getWidth()
+                        + " h=" + c.getHeight()
+                        + " inTopLeft=" + inTopLeft);
+                if (inTopLeft && c.getRootView().getClass().getName().contains("StatusBar")) {
+                    best = c;
+                    break;
+                }
+                if (inTopLeft && best == null) best = c;
+            }
+            if (best != null) {
+                statusBarClockView = best;
+                int[] loc = new int[2];
+                best.getLocationOnScreen(loc);
+                Log.i(TAG, "clock pull-down source: " + best.getClass().getSimpleName()
+                        + " root=" + best.getRootView().getClass().getSimpleName()
+                        + " xy=" + loc[0] + "," + loc[1] + " w=" + best.getWidth()
+                        + " h=" + best.getHeight()
+                        + " id=0x" + Integer.toHexString(id));
+            } else {
+                Log.i(TAG, "clock pull-down source not found id=0x" + Integer.toHexString(id)
+                        + " candidates=" + candidates.size());
+            }
+        } catch (Throwable t) {
+            Log.w(TAG, "find status bar clock failed", t);
         }
-        return null;
+        return statusBarClockView;
     }
 
-    /** 检测完成并写入配置后重启 SystemUI，使固定边距在下次启动时生效。 */
-    private void restartSystemUi() {
-        try {
-            Log.i(TAG, "restart SystemUI for fixed margins");
-            android.os.Process.killProcess(android.os.Process.myPid());
-        } catch (Throwable t) {
-            Log.w(TAG, "restart SystemUI failed", t);
+    private static void collectViewsById(View view, int id, java.util.List<View> out) {
+        if (view == null) return;
+        if (view.getId() == id) out.add(view);
+        if (view instanceof ViewGroup) {
+            ViewGroup group = (ViewGroup) view;
+            for (int i = 0; i < group.getChildCount(); i++) {
+                collectViewsById(group.getChildAt(i), id, out);
+            }
+        }
+    }
+
+    private void syncHeaderClockExpansion(NotificationOverlayView ov, float expansion) {
+        if (ov == null) return;
+        View clock = findStatusBarClockView();
+        int x = 0;
+        int y = 0;
+        int w = 0;
+        if (clock != null) {
+            int[] loc = new int[2];
+            clock.getLocationOnScreen(loc);
+            x = loc[0];
+            // Use the native status-bar clock's vertical center: our large TextView keeps its
+            // fixed (taller) layout height and scales around its own center; aligning top edges
+            // would make the p=0 glyph visibly higher than the small status-bar clock.
+            y = loc[1] + clock.getHeight() / 2;
+            w = clock.getWidth();
+        }
+        ov.setHeaderClockExpansion(expansion, x, y, w);
+        setOriginalStatusBarClockHidden(expansion > 0.0001f);
+    }
+
+    /**
+     * While our large clock is visible, hide the original status-bar clock immediately and
+     * on its own (not as part of the status-bar alpha fade). Keep forcing it INVISIBLE while
+     * expansion>0 because the native status bar may still run its own fade/restore animator.
+     * Only restore when we were the one that hid it; p=0 no-ops in normal collapsed state.
+     */
+    private void setOriginalStatusBarClockHidden(boolean hidden) {
+        View clock = statusBarClockView;
+        if (hidden) {
+            statusBarClockSuppressed = true;
+            if (clock != null) {
+                if (clock.getVisibility() != View.INVISIBLE) clock.setVisibility(View.INVISIBLE);
+                if (clock.getAlpha() != 0f) clock.setAlpha(0f);
+            }
+        } else if (statusBarClockSuppressed) {
+            statusBarClockSuppressed = false;
+            if (clock != null) {
+                clock.setAlpha(1f);
+                clock.setVisibility(View.VISIBLE);
+            }
         }
     }
 
@@ -1236,56 +1426,35 @@ final class OverlayController {
         }
     }
 
-    /** 右侧面板 main_panel 可见子视图的最右边缘（相对 wv 左边）。仅首次检测时调用一次。 */
-    private int findPanelMaxRight(View wv) {
-        try {
-            View panel = findMainPanel(wv);
-            if (!(panel instanceof ViewGroup)) return -1;
-            ViewGroup vg = (ViewGroup) panel;
-            // 用布局坐标（getLeft/getRight 链，不含动画 translation/scale）：
-            // 展开动画中窗口坐标会偏移（实测 420ms 时偏 38px），布局值始终稳定。
-            int base = relativeLeft(vg, wv);
-            int maxRight = -1;
-            for (int i = 0; i < vg.getChildCount(); i++) {
-                View c = vg.getChildAt(i);
-                if (c.getWidth() <= 0 || c.getHeight() <= 0) continue;
-                int right = base + c.getRight();
-                if (right > maxRight) maxRight = right;
-            }
-            return maxRight;
-        } catch (Throwable t) {
-            return -1;
-        }
-    }
-
     private FrameLayout.LayoutParams buildLayoutParams(View wv) {
         Context ctx = wv.getContext();
         DisplayMetrics dm = ctx.getResources().getDisplayMetrics();
         int w = wv.getWidth() > 0 ? wv.getWidth() : dm.widthPixels;
-        // 左边距 = 配置里记录的右侧卡片右边距（首次下拉时检测一次并持久化，不动态测量）
+        // 通知层左缘直接跟随右侧原生控制中心卡片列的实际右边距
         int margin = activeMargin(ctx, wv);
-        // 宽度用屏幕尺寸、固定边距与启动时固定的面板宽度计算，不依赖动画中途的面板实时布局
+        // 宽度用屏幕尺寸、原生卡片列右边距与启动时固定的面板宽度计算，不依赖动画中途的面板实时布局
         int panelWidth = fixedPanelWidth > 0 ? fixedPanelWidth : dp(ctx, 330);
         int panelLeft = w - margin - panelWidth;
         if (panelLeft < w * 0.35f) panelLeft = Math.round(w * 0.70f);
         int available = Math.max(dp(ctx, 220), panelLeft - margin * 2);
-        int width = Math.min(available, dp(ctx, 520));
+        int contentWidth = Math.min(available, dp(ctx, 520));
+        // 容器向左扩到屏幕边缘，但内容列的位置/宽度保持原样：
+        // 多出的 leftExtension 由 overlay 内部 root 的左侧 padding 抵消。
+        int leftExtension = Math.max(0, margin - dp(ctx, 2));
+        int width = contentWidth + leftExtension;
         FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(width, ViewGroup.LayoutParams.MATCH_PARENT);
         lp.gravity = Gravity.TOP | Gravity.START;
-        // root 自身左 padding 2dp，这里扣掉后卡片的视觉左缘正好等于 margin
-        lp.leftMargin = Math.max(0, margin - dp(ctx, 2));
-        // 位置完全由配置决定（SystemUI 启动读一次，之后进程内固定）；配置缺值才用默认值，绝不临时去测
-        boolean landscape = wv.getWidth() >= wv.getHeight();
-        int fixedTop = landscape ? topMarginLandscape : topMarginPortrait;
-        int top = fixedTop > 0 ? fixedTop : dp(ctx, 18);
-        // 叠加层自身铺满整个窗口高度，标题栏通过内部 topMargin 放在配置位置；列表视口
-        // 因此可以从窗口顶边一直到窗口底边（顶部/底部被原生模糊覆盖也照常作为背景）。
+        // overlay 本身贴屏幕左边；原模块左缘（margin - 2dp）改由 root 内部左侧 padding 承担。
+        lp.leftMargin = 0;
+        // Static native MiuiNotificationHeaderView geometry starts at the window
+        // top; the clock block is placed by its own bottom/side constraints, so
+        // no top offset is applied.
+        // 叠加层自身铺满整个窗口高度；标题栏和列表顶部留白由 NotificationOverlayView
+        // 按原生 header 高度与间距计算，不再使用已移除的边距配置。
         lp.topMargin = 0;
         lp.bottomMargin = 0;
-        // 只改左侧通知列表内部的上方留白；右侧原生磁贴完全不动。旧配置缺值按 0，运行时会按右侧实测校准。
         if (overlay != null) {
-            overlay.setHeaderTopOffset(top);
-            overlay.setListTopInset(Math.max(0, landscape ? listInsetLandscape : listInsetPortrait));
+            overlay.setLeftEdgeExtension(leftExtension);
         }
         return lp;
     }

@@ -28,6 +28,10 @@ final class MiGlassCardPort {
     private static final WeakHashMap<View, Boolean> ACTIVE = new WeakHashMap<>();
     private static final WeakHashMap<View, Drawable> ORIGINAL_BACKGROUND = new WeakHashMap<>();
     private static final WeakHashMap<View, int[]> LAST_SDF = new WeakHashMap<>();
+    private static final WeakHashMap<View, Long> LAST_SDF_AT = new WeakHashMap<>();
+    private static volatile boolean lastModalWindowBlurOk;
+    private static volatile boolean lastPassWindowBlur;
+    private static volatile float lastModalWindowBlurRatio = -1f;
     private static final WeakHashMap<View, Boolean> MODAL_ACTIVE = new WeakHashMap<>();
     private static final WeakHashMap<View, Drawable> MODAL_ORIGINAL = new WeakHashMap<>();
     private static final WeakHashMap<View, int[]> MODAL_LAST_SDF = new WeakHashMap<>();
@@ -84,30 +88,6 @@ final class MiGlassCardPort {
         return sysuiContext != null ? sysuiContext : fallback;
     }
 
-    static void logBlurEnvironment(View start, String label) {
-        try {
-            View v = start;
-            while (v != null) {
-                String mode = "?", radius = "?", scale = "?";
-                try {
-                    mode = String.valueOf(v.getClass()
-                            .getMethod("getMiBackgroundBlurMode").invoke(v));
-                    radius = String.valueOf(v.getClass()
-                            .getMethod("getMiBackgroundBlurRadius").invoke(v));
-                    scale = String.valueOf(v.getClass()
-                            .getMethod("getMiBackgroundBlurScaleRatio").invoke(v));
-                } catch (Throwable ignored) { }
-                Log.i(TAG, label + " view=" + v.getClass().getSimpleName()
-                        + " size=" + v.getWidth() + "x" + v.getHeight()
-                        + " bgMode=" + mode + " bgRadius=" + radius + " bgScale=" + scale);
-                android.view.ViewParent parent = v.getParent();
-                v = parent instanceof View ? (View) parent : null;
-            }
-        } catch (Throwable t) {
-            Log.w(TAG, "blur environment probe unavailable", t);
-        }
-    }
-
     /** Copy the notification-window root blur ratio/radius so list→modal glass does not jump. */
     static boolean copyBlurEnvironment(View source, View target) {
         if (source == null || target == null) return false;
@@ -145,6 +125,8 @@ final class MiGlassCardPort {
      */
     static boolean applyModalWindowBlur(View root) {
         if (root == null) return false;
+        lastModalWindowBlurOk = false;
+        lastPassWindowBlur = false;
         Context context = sysuiContext != null ? sysuiContext : root.getContext();
         try {
             ClassLoader loader = sysuiLoader != null ? sysuiLoader
@@ -159,11 +141,13 @@ final class MiGlassCardPort {
             if (root.isAttachedToWindow()) {
                 boolean pass = Boolean.TRUE.equals(blur.getMethod(
                         "getPassWindowBlurEnabledCompat", View.class).invoke(null, root));
+                lastPassWindowBlur = pass;
                 if (!pass) {
                     invokeStatic(blur, "setPassWindowBlurEnabledCompat",
                             new Class<?>[]{View.class, boolean.class}, root, true);
                     invokeStatic(blur, "setMiBackgroundBlurModeCompat",
                             new Class<?>[]{int.class, View.class}, 1, root);
+                    lastPassWindowBlur = true;
                 }
                 // 原生 applyModalContainerBlur 的 blend 分支：通知栏窗口本身已被模糊；
                 // 独立 modal 窗口必须把 NotificationShade 排除出自己的模糊采样，否则
@@ -177,6 +161,7 @@ final class MiGlassCardPort {
             Class<?> glass = Class.forName("com.miui.systemui.util.MiGlassCompat", false, loader);
             invokeStatic(glass, "setMiGlassBlurRadius",
                     new Class<?>[]{View.class, int.class, int.class}, root, radius, radius);
+            lastModalWindowBlurOk = true;
             Log.i(TAG, "MiGlass modal window blur applied (NotificationShade excluded) radius=" + radius);
             return true;
         } catch (Throwable t) {
@@ -276,6 +261,7 @@ final class MiGlassCardPort {
     }
 
     static void setModalWindowBlurRatio(View frameLayer, float ratio, boolean useMaxScale) {
+        lastModalWindowBlurRatio = Math.max(0f, Math.min(1f, ratio));
         if (frameLayer == null) return;
         ModalShadeState state = MODAL_SHADES.get(frameLayer);
         if (state == null) return;
@@ -364,6 +350,7 @@ final class MiGlassCardPort {
                     new Class<?>[]{int.class, View.class}, TYPE_GLASS, background);
             ACTIVE.put(wrapper, Boolean.TRUE);
             LAST_SDF.remove(background);
+            LAST_SDF_AT.remove(background);
             Log.i(TAG, "MiGlass card apply: view=" + background.getClass().getSimpleName()
                     + " width=" + background.getWidth() + " height=" + background.getHeight()
                     + " params=" + params.length);
@@ -378,70 +365,6 @@ final class MiGlassCardPort {
         }
     }
 
-    /**
-     * Apply the same normal-row GLASS recipe directly to a modal
-     * ModalNotificationRow. Modal rows cannot be wrapped in the cloned
-     * NotificationBackgroundView (ModalWindowViewPort needs the row itself),
-     * so the row keeps a transparent rounded 24dp outline and MiGlass draws
-     * the normal native material over it.
-     */
-    static boolean applyToModalRow(View row) {
-        if (row == null) return false;
-        if (MODAL_ACTIVE.containsKey(row)) return true;
-        Context context = row.getContext();
-        Context nativeContext = sysuiContext != null ? sysuiContext : context;
-        try {
-            ClassLoader loader = sysuiLoader != null ? sysuiLoader : context.getClassLoader();
-            Class<?> glass = Class.forName("com.miui.systemui.util.MiGlassCompat", false, loader);
-            Drawable original = row.getBackground();
-            MODAL_ORIGINAL.put(row, original);
-            invokeStatic(glass, "setMiViewMaterialTypeCompat",
-                    new Class<?>[]{int.class, View.class}, 0, row);
-            GradientDrawable transparent = new GradientDrawable();
-            transparent.setShape(GradientDrawable.RECTANGLE);
-            transparent.setColor(0);
-            transparent.setCornerRadius(24f * nativeContext.getResources().getDisplayMetrics().density);
-            row.setBackground(transparent);
-            row.setClipToOutline(true);
-
-            int color1 = resourceId(nativeContext, "notification_element_blend_shade_color_1", "color", 0x7f060bc6);
-            int color2 = resourceId(nativeContext, "notification_element_blend_shade_color_2", "color", 0x7f060bc7);
-            int mode1 = resourceId(nativeContext, "notification_element_blend_shade_mode_1", "integer", 0x7f0c011c);
-            int mode2 = resourceId(nativeContext, "notification_element_blend_shade_mode_2", "integer", 0x7f0c011d);
-            Class<?> util = Class.forName(
-                    "com.android.systemui.statusbar.notification.utils.NotificationUtil", false, loader);
-            Method blend = util.getMethod("applyElementViewBlend", Context.class, View.class,
-                    boolean.class, int.class, int.class, int.class, int.class, boolean.class);
-            blend.invoke(null, nativeContext, row, false,
-                    nativeContext.getColor(color1), nativeContext.getResources().getInteger(mode1),
-                    nativeContext.getColor(color2), nativeContext.getResources().getInteger(mode2), false);
-            float[] params = normalGlassParams(nativeContext, loader);
-            if (params == null) throw new IllegalStateException("notification_glass_params_normal unavailable");
-            invokeStatic(glass, "setMiGlassCompat", new Class<?>[]{View.class, float[].class}, row, params);
-            invokeStatic(glass, "setMiViewMaterialTypeCompat",
-                    new Class<?>[]{int.class, View.class}, TYPE_GLASS, row);
-            MODAL_ACTIVE.put(row, Boolean.TRUE);
-            updateModalHeight(row, row.getWidth(), row.getHeight());
-            Log.i(TAG, "MiGlass modal apply: class=" + row.getClass().getSimpleName()
-                    + " width=" + row.getWidth() + " height=" + row.getHeight()
-                    + " params=" + params.length);
-            return true;
-        } catch (Throwable t) {
-            MODAL_ACTIVE.remove(row);
-            Log.w(TAG, "MiGlass modal apply unavailable", t);
-            Drawable original = MODAL_ORIGINAL.remove(row);
-            if (original != null) {
-                try { row.setBackground(original); row.setClipToOutline(false); } catch (Throwable ignored) { }
-            }
-            return false;
-        }
-    }
-
-    /**
-     * The native group-collapse button has its own glass effect
-     * (GroupCollapseButtonGlassEffect), not the notification-card recipe.
-     * Replay that exact sequence on a module-owned fixed button.
-     */
     static boolean applyToCollapseButton(View button) {
         if (button == null || FIXED_ACTIVE.containsKey(button)) return button != null;
         Context context = button.getContext();
@@ -662,12 +585,28 @@ final class MiGlassCardPort {
                     new Class<?>[]{View.class, float.class, float.class},
                     background, (float) width, (float) actualHeight);
             LAST_SDF.put(background, new int[]{width, actualHeight});
+            LAST_SDF_AT.put(background, android.os.SystemClock.uptimeMillis());
             Log.i(TAG, "MiGlass card SDF w=" + width + " h=" + actualHeight
                     + " bg=" + background.getWidth() + "x" + background.getHeight()
                     + " wrapper=" + wrapper.getWidth() + "x" + wrapper.getHeight());
         } catch (Throwable t) {
             Log.w(TAG, "MiGlass card SDF update unavailable", t);
         }
+    }
+
+    /** Temporary 30fps modal glass trace values. */
+    static String traceState(NativeRowBackgroundPort wrapper) {
+        View bg = wrapper == null ? null : wrapper.background;
+        boolean active = wrapper != null && ACTIVE.containsKey(wrapper);
+        int[] sdf = bg == null ? null : LAST_SDF.get(bg);
+        Long at = bg == null ? null : LAST_SDF_AT.get(bg);
+        long age = at == null ? -1L : Math.max(0L, android.os.SystemClock.uptimeMillis() - at);
+        return "glassActive=" + active
+                + " sdf=" + (sdf == null ? "null" : sdf[0] + "x" + sdf[1])
+                + " sdfAgeMs=" + age
+                + " blurOk=" + lastModalWindowBlurOk
+                + " pass=" + lastPassWindowBlur
+                + " ratio=" + lastModalWindowBlurRatio;
     }
 
     /** Native NotificationRowGlassEffect.clear order, then restore the saved drawable. */

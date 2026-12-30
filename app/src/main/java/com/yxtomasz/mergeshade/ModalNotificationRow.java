@@ -20,8 +20,6 @@ class ModalNotificationRow extends FrameLayout {
     private int mExpandedHeight;
     private boolean mIsRowInModalState;
     private NativeRowBackgroundPort mGlassBackground;
-    private int mGlassLogW;
-    private int mGlassLogH;
     /** 原生 miniBar 子 view（heads_up_mini_window_bar 的 R.id.mini_window_bar）及其 marginBottom。 */
     private View mMiniBar;
     private int mMiniBarMarginBottom;
@@ -99,17 +97,7 @@ class ModalNotificationRow extends FrameLayout {
             int h = getActualHeight() > 0 ? getActualHeight() : getHeight();
             mGlassBackground.setNativeActualHeight(h);
             MiGlassCardPort.updateHeight(mGlassBackground, h);
-            if (getWidth() > 0 && h > 0
-                    && (mGlassLogW != getWidth() || mGlassLogH != h)) {
-                mGlassLogW = getWidth();
-                mGlassLogH = h;
-                View bg = mGlassBackground.background;
-                android.util.Log.i(MergeShadeModule.TAG, "modal glass bg state w=" + getWidth()
-                        + " h=" + getHeight() + " actualH=" + h + " bg=" + bg.getWidth()
-                        + "x" + bg.getHeight() + " bgActual=" + mGlassBackground.nativeActualHeight()
-                        + " vis=" + bg.getVisibility() + " alpha=" + bg.getAlpha()
-                        + " attached=" + bg.isAttachedToWindow() + " bgParent=" + bg.getParent());
-            }
+
         }
         if (mMiniBar != null) {
             // FrameLayout 布局会把 miniBar 的 top 重新摆到一个奇怪的位置（实测 top=474，row 高 503，
@@ -215,6 +203,9 @@ class ModalNotificationRow extends FrameLayout {
     }
 
     boolean hasGlassBackground() { return mGlassBackground != null; }
+
+    /** Temporary diagnostic accessor for the 30fps modal glass trace. */
+    NativeRowBackgroundPort getGlassBackgroundForTrace() { return mGlassBackground; }
 
     void setIsRowInModalState(boolean v) { mIsRowInModalState = v; }
     boolean isRowInModalState() { return mIsRowInModalState; }

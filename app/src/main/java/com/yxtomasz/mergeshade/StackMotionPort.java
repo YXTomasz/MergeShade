@@ -13,6 +13,8 @@ import android.view.animation.LinearInterpolator;
 import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.HashSet;
+import java.util.Set;
 
 /**
  * Local view geometry and group layer transition. It owns the only write path
@@ -31,9 +33,12 @@ final class StackMotionPort {
             new IdentityHashMap<>();
     private final IdentityHashMap<View, ExpandableViewStatePort> from =
             new IdentityHashMap<>();
+    /** Views whose ADD AnimationEvent gives them a synthetic zero-height/fade-in start. */
+    private final Set<View> reflowAddedViews = new HashSet<>();
     private ValueAnimator animation;
     private boolean pending;
     private boolean reflow;
+    private View groupTransitionOwner;
     private boolean reflowNeeded;
     private long reflowDurationMs;
     private StackStateAnimatorPort.Transition reflowTransition;
@@ -42,6 +47,11 @@ final class StackMotionPort {
     private int fromContentHeight;
     private int targetContentHeight;
     private int frameLines;
+
+    /** Last geometry actually written to the row; null before its first apply. */
+    ExpandableViewStatePort displayedState(View view) {
+        return presented.get(view);
+    }
     private long generation;
     private Runnable onSettled;
 
@@ -75,6 +85,19 @@ final class StackMotionPort {
     /** True only for the group expand/collapse transition, never for gap refill. */
     boolean isGroupTransition() {
         return isBusy() && !reflow;
+    }
+
+    /**
+     * Only the group whose expand/collapse started this transition owns the
+     * per-group child, header, icon and glass animations. Other groups may
+     * move as stack rows, but must not replay the group choreography.
+     */
+    boolean isGroupTransitionOwner(Object view) {
+        return view != null && view == groupTransitionOwner && isGroupTransition();
+    }
+
+    View groupTransitionOwnerView() {
+        return groupTransitionOwner;
     }
 
     boolean isReflow() {
@@ -114,13 +137,14 @@ final class StackMotionPort {
     }
 
     /** Capture the displayed geometry before the local logical state changes. */
-    void begin(boolean expanded, int visibleContentHeight) {
+    void begin(boolean expanded, int visibleContentHeight, View owner) {
         ValueAnimator old = animation;
         animation = null;
         if (old != null) old.cancel();
         generation++;
         pending = true;
         reflow = false;
+        groupTransitionOwner = owner;
         reflowNeeded = false;
         reflowTransition = null;
         targetExpanded = expanded;
@@ -150,6 +174,7 @@ final class StackMotionPort {
         generation++;
         pending = true;
         reflow = true;
+        groupTransitionOwner = null;
         reflowNeeded = false;
         reflowTransition = StackStateAnimatorPort.prepare(events, additionalDelayMs);
         reflowDurationMs = Math.max(1L, reflowTransition.durationMs
@@ -158,6 +183,15 @@ final class StackMotionPort {
         fraction = 0f;
         frameLines = 0;
         from.clear();
+        reflowAddedViews.clear();
+        if (events != null) {
+            for (AnimationEventPort event : events) {
+                if (event != null && event.animationType == AnimationEventPort.ADD
+                        && event.changingView instanceof View) {
+                    reflowAddedViews.add((View) event.changingView);
+                }
+            }
+        }
         for (Map.Entry<View, ExpandableViewStatePort> entry : presented.entrySet()) {
             from.put(entry.getKey(), entry.getValue().copy());
         }
@@ -264,8 +298,9 @@ final class StackMotionPort {
     /** Resolve a child of NotificationChildrenContainerPort with its live row role. */
     ExpandableViewStatePort resolveChild(View view, ExpandableViewStatePort target,
                                          int index, int total) {
-        // Top-level refill does not run the group's per-child choreography.
-        if (reflow) return target.copy();
+        // Group children follow the same view-resize/remove reflow as top-level
+        // rows; they must not snap to their new y while their siblings yield.
+        if (reflow) return resolveReflow(view, target);
         return resolve(view, target, GroupMotionRolePort.Scope.CHILD_ROW, index, total);
     }
 
@@ -280,7 +315,24 @@ final class StackMotionPort {
         ExpandableViewStatePort result = target.copy();
         if (!isBusy()) return result;
         ExpandableViewStatePort start = from.get(view);
-        if (start == null) return result;
+        if (start == null && reflowAddedViews.contains(view)) {
+            // Native ADD AnimationEvent: the new row fades/expands in from zero height.
+            // (VIEW_RESIZE alone has no ADD event and keeps its old direct-target path.)
+            start = target.copy();
+            start.alpha = 0f;
+            start.height = 0;
+            start.stackClipTopAmount = 0;
+            start.viewportClipTopAmount = 0;
+            start.clipBottomAmount = 0;
+        }
+        if (start == null) {
+            // Newly added rows have no previous snapshot. They still mean the
+            // reflow target changed; otherwise startIfPending() sees no change
+            // and leaves the host stuck at the previous (much shorter) content
+            // height when startup data finishes arriving.
+            reflowNeeded = true;
+            return result;
+        }
         AnimationFilterPort filter = reflowTransition == null
                 ? null : reflowTransition.filter;
         if (filter == null) return result;
@@ -444,7 +496,7 @@ final class StackMotionPort {
             view.layout(0, 0, width, display.height);
         }
         apply(view, display);
-        if (isBusy() || targetHeight > display.height) {
+        if (display.clipToActualHeight && (isBusy() || targetHeight > display.height)) {
             // During a transition a row may carry content measured for its
             // target height (for example the compact preview while the old
             // full card is fading above it). Clip drawing to the displayed
@@ -457,7 +509,18 @@ final class StackMotionPort {
 
     /** Property-only write used when scrolling changes clipping without a layout pass. */
     void apply(View view, ExpandableViewStatePort display) {
+        boolean ownsGestureTransform = view instanceof ExpandableViewStatePort.StateTarget
+                && ((ExpandableViewStatePort.StateTarget) view).ownsGestureTransform();
+        float gestureTranslationX = ownsGestureTransform ? view.getTranslationX() : 0f;
+        float gestureAlpha = ownsGestureTransform ? view.getAlpha() : 0f;
         display.applyToView(view);
+        if (ownsGestureTransform) {
+            // Media progress/text refreshes can request a layout every 250 ms while a card
+            // is being horizontally swiped. Reapply the swipe-owned transform after the
+            // general stack state pass so that refresh does not flash the row to x=0.
+            view.setTranslationX(gestureTranslationX);
+            view.setAlpha(gestureAlpha);
+        }
         presented.put(view, display.copy());
     }
 
@@ -475,6 +538,8 @@ final class StackMotionPort {
         from.clear();
         reflowTransition = null;
         reflow = false;
+        reflowAddedViews.clear();
+        groupTransitionOwner = null;
         reflowNeeded = false;
         presented.clear();
         if (wasBusy && onSettled != null) onSettled.run();
