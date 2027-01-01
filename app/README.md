@@ -10,7 +10,7 @@ MergeShade 唯一的 Gradle 子模块（`com.android.application`），同时包
 - `build.gradle`
   - namespace / applicationId：`com.yxtomasz.mergeshade`
   - minSdk 29 / compileSdk 36 / targetSdk 36
-  - versionCode 26123001 / versionName 2.0.0
+  - versionCode 27010101 / versionName 2.0.1
   - Java 17
   - 依赖只有编译期 `io.github.libxposed:api:102.0.0` 与 `androidx.annotation:annotation:1.8.2`，运行时不打包 Compose/Miuix
 - 构建产物：`build/outputs/apk/debug/app-debug.apk`（`gradle assembleDebug`）

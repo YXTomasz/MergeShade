@@ -2,9 +2,12 @@ package com.yxtomasz.mergeshade;
 
 import android.app.Notification;
 import android.content.Context;
+import android.content.res.Configuration;
+import android.content.res.Resources;
 import android.graphics.Color;
 import android.graphics.Outline;
 import android.graphics.drawable.Drawable;
+import android.graphics.drawable.GradientDrawable;
 import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
@@ -30,6 +33,9 @@ import java.lang.reflect.Method;
 final class NativeViewWrapperLite implements TransformableViewLite {
     private static final String TAG = MergeShadeModule.TAG;
     private static final String SYSTEMUI_PKG = "com.android.systemui";
+    /** 模块卡片固定为深色；MIUI action 按钮按原生夜间资源着色。 */
+    private static final int DARK_CARD_ACTION_BG = 0x1AFFFFFF;
+    private static final int DARK_CARD_ACTION_TEXT = 0xE6FFFFFF;
 
     final View view;
     final Context ctx;
@@ -1196,18 +1202,69 @@ final class NativeViewWrapperLite implements TransformableViewLite {
             if (subText != null) subText.setTextColor(
                     hasProgressbar(notification) ? cProgress : cTime);
             if (time != null) time.setTextColor(cTime);
+            if (miuiAction instanceof TextView) {
+                applyDarkCardActionStyle((TextView) miuiAction);
+            }
             if (hasActions && actionsContainer != null) {
                 View actions = find("actions");
                 if (actions instanceof ViewGroup) {
                     ViewGroup g = (ViewGroup) actions;
                     for (int i = 0; i < g.getChildCount(); i++) {
                         View child = g.getChildAt(i);
-                        if (child instanceof TextView) ((TextView) child).setTextColor(cText);
+                        if (child instanceof TextView) {
+                            applyDarkCardActionStyle((TextView) child);
+                        }
                     }
                 }
             }
         } catch (Throwable t) {
             android.util.Log.w(TAG, "native wrapper colors failed", t);
+        }
+    }
+
+    /**
+     * 原生 action 按钮的背景和文字会跟随系统日/夜资源；模块卡片固定为深色柔光玻璃，
+     * 日间直接沿用原生资源会得到深色底、深色字。保留原生背景形状和 padding，只把颜色
+     * 固定为原生夜间值。
+     */
+    private static void applyDarkCardActionStyle(TextView action) {
+        if (action == null) return;
+        int left = action.getPaddingLeft();
+        int top = action.getPaddingTop();
+        int right = action.getPaddingRight();
+        int bottom = action.getPaddingBottom();
+        try {
+            Context context = action.getContext();
+            Configuration config = new Configuration(
+                    context.getResources().getConfiguration());
+            config.uiMode = (config.uiMode & ~Configuration.UI_MODE_NIGHT_MASK)
+                    | Configuration.UI_MODE_NIGHT_YES;
+            Context night = context.createConfigurationContext(config);
+            Resources resources = night.getResources();
+            int textId = resources.getIdentifier(
+                    "notification_action_text_color", "color", SYSTEMUI_PKG);
+            action.setTextColor(textId != 0
+                    ? resources.getColor(textId, night.getTheme())
+                    : DARK_CARD_ACTION_TEXT);
+            int bgId = resources.getIdentifier(
+                    "notification_action_bg", "drawable", SYSTEMUI_PKG);
+            Drawable bg = bgId != 0
+                    ? resources.getDrawable(bgId, night.getTheme()) : null;
+            if (bg == null) {
+                GradientDrawable fallback = new GradientDrawable();
+                fallback.setColor(DARK_CARD_ACTION_BG);
+                fallback.setCornerRadius(
+                        action.getResources().getDisplayMetrics().density * 20f);
+                bg = fallback;
+            }
+            action.setBackground(bg);
+            action.setPadding(left, top, right, bottom);
+            android.util.Log.i(TAG, "dark action style id=" + action.getId()
+                    + " bg=" + bg.getClass().getSimpleName()
+                    + " padding=" + left + "," + top + "," + right + "," + bottom);
+        } catch (Throwable t) {
+            android.util.Log.w(TAG, "dark action style failed", t);
+            action.setTextColor(DARK_CARD_ACTION_TEXT);
         }
     }
 

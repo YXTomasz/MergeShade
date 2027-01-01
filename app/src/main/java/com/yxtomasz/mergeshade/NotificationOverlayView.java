@@ -2711,7 +2711,7 @@ public final class NotificationOverlayView extends FrameLayout {
 
     /**
      * 普通（未展开）回复卡片的右侧按钮：按 MIUI 原生 Notification.Action 文本按钮样式：
-     * notification_action_bg（20dp 圆角、14dp 横向 padding、#1affffff 填充）、
+     * notification_action_bg（20dp 圆角、14dp 横向 padding；模块深色玻璃使用原生夜间资源）、
      * 13.09sp 中等字重、notification_action_text_color、上下 7dp padding、minHeight 29.09dp。
      * 文字来自回复 action 的 title（常规为“回复”）。
      */
@@ -2739,10 +2739,14 @@ public final class NotificationOverlayView extends FrameLayout {
         try {
             Context sc = ctx.createPackageContext("com.android.systemui",
                     Context.CONTEXT_INCLUDE_CODE | Context.CONTEXT_IGNORE_SECURITY);
-            Resources sr = sc.getResources();
+            Configuration config = new Configuration(sc.getResources().getConfiguration());
+            config.uiMode = (config.uiMode & ~Configuration.UI_MODE_NIGHT_MASK)
+                    | Configuration.UI_MODE_NIGHT_YES;
+            Context night = sc.createConfigurationContext(config);
+            Resources sr = night.getResources();
             int bgId = sr.getIdentifier("notification_action_bg", "drawable", "com.android.systemui");
             if (bgId != 0) {
-                Drawable bg = sr.getDrawable(bgId, sc.getTheme());
+                Drawable bg = sr.getDrawable(bgId, night.getTheme());
                 if (bg != null) {
                     btn.setBackground(bg);
                     Rect pad = new Rect();
@@ -2753,7 +2757,7 @@ public final class NotificationOverlayView extends FrameLayout {
                 }
             }
             int colorId = sr.getIdentifier("notification_action_text_color", "color", "com.android.systemui");
-            if (colorId != 0) btn.setTextColor(sr.getColor(colorId, sc.getTheme()));
+            if (colorId != 0) btn.setTextColor(sr.getColor(colorId, night.getTheme()));
             int textSizeId = sr.getIdentifier("notification_action_text_size", "dimen", "com.android.systemui");
             if (textSizeId != 0) btn.setTextSize(TypedValue.COMPLEX_UNIT_PX, sr.getDimensionPixelSize(textSizeId));
             int minHId = sr.getIdentifier("notification_action_list_height", "dimen", "com.android.systemui");
